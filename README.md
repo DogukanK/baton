@@ -19,6 +19,10 @@
 </p>
 
 <p align="center">
+  <a href="https://www.claudeai.directory/launches/baton" target="_blank" rel="noopener"><img src="https://www.claudeai.directory/badge/baton" alt="baton - Listed on Claude AI Directory" width="220" height="54" /></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/DogukanK/baton/releases/latest"><b>Download for macOS</b></a>
   &nbsp;·&nbsp; <a href="#install">Install</a>
   &nbsp;·&nbsp; <a href="#how-it-works">How it works</a>
