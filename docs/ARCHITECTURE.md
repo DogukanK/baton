@@ -1,0 +1,52 @@
+# How baton works
+
+baton is a single Go binary. `baton daemon` hosts the menu bar item and the poll loop. Every other subcommand works on the same files directly, so the CLI works with or without the daemon running.
+
+## Packages
+
+| Package | Job |
+|---|---|
+| `cmd/baton` | argument parsing and output; no logic |
+| `internal/app` | wires everything: add, switch, poll, handoff, import, install. `App` is the one object the CLI and the menu call |
+| `internal/engine` | pure decisions: when to switch, which account is best, whether Desktop may restart now. No I/O, so it's where most tests live |
+| `internal/state` | `~/.baton/*.json` (accounts, state, usage, settings), with file locks |
+| `internal/keychain` | the login Keychain through `/usr/bin/security`, plus an in-memory fake for tests |
+| `internal/codeauth` | Claude Code's Keychain item, `~/.claude.json`, and the lock Claude Code itself uses |
+| `internal/desktop` | Claude Desktop's login files, snapshots, cookie decryption, quit and relaunch |
+| `internal/sessions` | Code tab sessions: which are busy, and merging them across accounts |
+| `internal/oauth` | usage, profile and token refresh against Anthropic's OAuth endpoints |
+| `internal/chats` | read-only claude.ai client and the Markdown rendering for handoff |
+| `internal/doctor` | checks every assumption above against the installed Claude apps |
+| `internal/ui` | the systray menu and notifications (cgo) |
+
+## Data
+
+Everything lives in `~/.baton/` (mode 0700). Secrets live in the Keychain, never in these files.
+
+- `accounts.json`: email, account and org ids, alias, disabled flag
+- `state.json`: active account for Code and for Desktop, a pending Desktop switch, backoffs, the last update check
+- `update/`: a release download while it is checked; deleted right after
+- `usage.json`: last usage reading per account
+- `settings.json`: threshold, poll interval, idle time, chat handoff on or off
+- `desktop/<account uuid>/`: that account's saved Desktop login
+- `backups/`: the first `baton add` saves Claude Code's login in the Keychain as `backup:<time>` and copies Desktop's login to `backups/<time>/desktop`. A Desktop login baton can't file under an account is copied to `backups/<time>-unsaved-<account uuid>` before a switch replaces it; those copies are kept 30 days
+- Keychain, service `baton`, account `<account uuid>:<org uuid>:code`: that account's Claude Code token
+
+An account is the pair of account id and org id, because limits are per subscription and one login can sit in several orgs.
+
+## A switch
+
+1. **Decide.** Each tick the daemon reads usage for every enabled account. If the active account crosses the threshold (default 95%), the engine picks the account with the most room. A cooldown and a hysteresis margin stop it from flapping; at a real limit the margin is dropped. A refused or failed reading keeps its last numbers until the window's reset time, because usage only grows inside a window. `baton hook`, run by Claude Code's `StopFailure` hook, marks the active account full the moment a turn stops on a limit.
+2. **Code, right away.** Under Claude Code's own lock, baton saves the live token back to the account it belongs to, writes the target's token into Claude Code's Keychain item, and updates `~/.claude.json`. Running Claude Code sessions pick it up on their next request.
+3. **Desktop, when it's safe.** Desktop has to restart to change accounts, so the switch waits until no Code tab session is busy, Desktop is in the background or you haven't touched the keyboard or mouse for a minute, the current Desktop account is actually out of room, and the advance notice has passed. A switch you start yourself skips the out-of-room condition. You can postpone it or force it from the menu.
+4. **Desktop swap.** baton quits Desktop, saves its login files to the old account's snapshot, restores the target's snapshot, merges Code tab sessions so both accounts see all of them, and relaunches.
+
+Every write goes to a temp file and is renamed into place. The first time baton changes a login it backs up what was there.
+
+## Chat handoff
+
+Off by default. When it's on, baton decrypts the previous account's saved Desktop cookies in memory, lists its recent chats from claude.ai, and renders the one you pick to Markdown with a short instruction to continue it. The text goes to the clipboard and `~/.baton/handoff/`. It never sends anything, and the HTTP client refuses every method but GET.
+
+## Fragile parts
+
+baton depends on undocumented internals of Claude Code and Claude Desktop: the Keychain item name, Desktop's file layout and cookie encryption, and the usage endpoint. `baton doctor` checks each one. When a Desktop check fails, Desktop switching pauses entirely, forced switches included, until `baton doctor` passes. When Desktop is newer than the version baton was tested with, only automatic Desktop switching pauses. Code switching keeps working in both cases.

@@ -1,0 +1,537 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/DogukanK/baton/internal/codeauth"
+	"github.com/DogukanK/baton/internal/desktop"
+	"github.com/DogukanK/baton/internal/engine"
+	"github.com/DogukanK/baton/internal/paths"
+	"github.com/DogukanK/baton/internal/sessions"
+	"github.com/DogukanK/baton/internal/state"
+)
+
+const (
+	desktopQuitTimeout = 30 * time.Second
+	desktopBackoff     = 10 * time.Minute
+	foreignDesktopMsg  = "Desktop is signed in to an account baton doesn't manage. Log in to Claude Code with that account too, then run baton add."
+)
+
+var (
+	errNoActiveCode = errors.New("baton doesn't know which account Claude Code is on. Run baton add first.")
+	errNoCandidate  = errors.New("No other account has room right now. Pick one yourself: baton switch <n|email|alias>.")
+	// errDesktopPaused is also TryDesktop's reason while a doctor check pauses Desktop switching.
+	errDesktopPaused = errors.New("Desktop switching is paused because a check failed. Run baton doctor.")
+)
+
+// updateState re-reads state under the store lock, applies f and saves, so a concurrent change is not clobbered.
+func (a *App) updateState(f func(st *state.State)) error {
+	unlock, err := a.Store.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	st, err := a.Store.State()
+	if err != nil {
+		return err
+	}
+	f(&st)
+	return a.Store.SaveState(st)
+}
+
+// byUUID finds the saved account for a Desktop login uuid, preferring prefer when it matches.
+func byUUID(accts []state.Account, uuid string, prefer *state.AccountKey) (state.AccountKey, bool) {
+	if prefer != nil && prefer.AccountUUID == uuid {
+		return *prefer, true
+	}
+	for _, x := range accts {
+		if x.Key.AccountUUID == uuid {
+			return x.Key, true
+		}
+	}
+	return state.AccountKey{}, false
+}
+
+// SwitchCode is the user's switch (menu or CLI): it moves Claude Code to `to` now and marks Desktop to follow once
+// it is safe to restart, without waiting for Desktop's account to run out. Works whether or not auto-switch is on.
+// The pre-switch hook can refuse the switch; the post-switch hook runs once it is done, after the store lock is
+// released.
+func (a *App) SwitchCode(ctx context.Context, to state.AccountKey) error {
+	return a.switchCode(ctx, to, nil)
+}
+
+// autoFrom is where an automatic switch saw Claude Code when it decided to leave.
+type autoFrom struct {
+	code       state.AccountKey
+	lastSwitch time.Time
+}
+
+// errMovedMeanwhile: Claude Code was switched after auto-switch read the state, so its decision is stale.
+var errMovedMeanwhile = errors.New("Claude Code was switched meanwhile")
+
+// switchCode is SwitchCode, or with auto set an automatic switch: that one goes ahead only if Claude Code is still
+// where auto saw it, and its Desktop switch waits for Desktop's account to run out.
+func (a *App) switchCode(ctx context.Context, to state.AccountKey, auto *autoFrom) error {
+	unlock, err := a.Store.Lock()
+	if err != nil {
+		return err
+	}
+	var from *state.AccountKey // set once Claude Code has moved
+	err = a.switchCodeLocked(ctx, to, auto, &from)
+	unlock()
+	if err == nil && from != nil {
+		a.runHook("post-switch", *from, to) // logged; the switch already happened
+	}
+	return err
+}
+
+func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *autoFrom, from **state.AccountKey) error {
+	accts, err := a.Store.Accounts()
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(accts, func(x state.Account) bool { return x.Key == to })
+	if i < 0 {
+		return errors.New("that account isn't saved in baton. Run baton list to see your accounts.")
+	}
+	target := accts[i]
+	if target.Unhealthy {
+		return peopleErr{a.displayName(to) + " needs to sign in again. Log in to Claude Code with it, then run baton add.",
+			"account " + to.AccountUUID + " needs to sign in again"}
+	}
+	st, err := a.Store.State()
+	if err != nil {
+		return err
+	}
+	if st.ActiveCode == nil {
+		return errNoActiveCode
+	}
+	if auto != nil && (*st.ActiveCode != auto.code || !st.LastSwitch.Equal(auto.lastSwitch)) {
+		return errMovedMeanwhile
+	}
+	if *st.ActiveCode != to {
+		if err := a.runHook("pre-switch", *st.ActiveCode, to); err != nil {
+			return fmt.Errorf("%w, so Claude Code didn't switch", err)
+		}
+		// A refreshed login the daemon couldn't save yet must reach the Keychain first: the saved copy's
+		// refresh token is already dead, and installing it would log Claude Code out.
+		if err := a.saveUnsavedLocked(to); err != nil {
+			return fmt.Errorf("baton couldn't save account %s's latest login to the Keychain, so it won't switch to it yet. Try again in a minute. (%w)", to.AccountUUID, err)
+		}
+		if hasUnsaved(to) { // the menu bar app holds it: switching from here would install a dead login
+			return fmt.Errorf("baton's menu bar app hasn't saved %s's latest login yet, so it won't switch to it. Try again in a minute; if it keeps happening, log in to that account in Claude Code and run baton add.", a.displayName(to))
+		}
+		// Swap re-sends a signal it held as it returns; keep holding until state.json names the new account.
+		release := codeauth.HoldSignals()
+		defer release()
+		swap := a.swap
+		if swap == nil {
+			swap = codeauth.Swap
+		}
+		err := swap(a.KC, *st.ActiveCode, to, target.OAuthAccount)
+		if errors.Is(err, codeauth.ErrSwapInterrupted) {
+			return errors.Join(errSwapped, err)
+		}
+		if err != nil && !errors.Is(err, codeauth.ErrJournalCleanup) { // a leftover journal is cleared by the next Recover
+			return err
+		}
+		a.forgetUnsaved(*st.ActiveCode, to) // Swap saved from's live login and installed to's: anything pending is older
+		a.logf("switched Claude Code from %s to %s", st.ActiveCode.AccountUUID, to.AccountUUID)
+		*from = st.ActiveCode
+		st.ActiveCode, st.LastSwitch = &to, time.Now()
+		st.NotifiedAllExhausted = false
+	}
+	if !st.DesktopDisabled {
+		cur, cerr := desktop.CurrentAccountUUID()
+		if st.ActiveDesktop == nil && cur != "" {
+			if k, ok := byUUID(accts, cur, nil); ok {
+				st.ActiveDesktop = &k
+			}
+		}
+		used := st.ActiveDesktop != nil || cur != "" || cerr != nil // unreadable config: let TryDesktop report it
+		switch {
+		// Desktop's login is per account, not per org, so Desktop on to's account is already there. Not when a
+		// failed switch left Desktop quit and half-restored: then its login is put back first.
+		case st.ActiveDesktop != nil && st.ActiveDesktop.AccountUUID == to.AccountUUID && !st.RelaunchDesktop:
+			st.ClearPending()
+		case target.HasDesktop || used:
+			if st.PendingDesktop == nil || *st.PendingDesktop != to { // a new target gets a fresh notice
+				st.PendingSince, st.PendingManual, st.NoticeSince = time.Now(), false, time.Time{}
+			}
+			st.PendingDesktop, st.PendingReason = &to, ""
+			st.PendingManual = st.PendingManual || auto == nil
+		default:
+			st.ClearPending()
+		}
+	}
+	return a.Store.SaveState(st)
+}
+
+// TryDesktop moves Claude Desktop to the pending account if the restart rule allows it now (force skips the rule,
+// the backoff, the notice, a postpone and the version gate). Desktop's files are only touched while it is quit,
+// and it is never relaunched half-restored. While a doctor check pauses Desktop switching, the reason says so
+// (and forced, so does the error).
+func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason string, err error) {
+	if err := a.checkDesktop(); err != nil {
+		return false, "", err
+	}
+	st, err := a.Store.State()
+	if err != nil {
+		return false, "", err
+	}
+	if (st.DesktopDisabled || st.PendingDesktop == nil) && !st.RelaunchDesktop {
+		return a.nothingToSwitch(st, force)
+	}
+	unlock, ok, err := a.Store.TryLock("desktop.lock")
+	if err != nil {
+		return false, "", err
+	}
+	if !ok {
+		return false, "another Desktop switch is running", nil
+	}
+	defer unlock()
+	if st, err = a.Store.State(); err != nil {
+		return false, "", err
+	}
+	if st.DesktopDisabled || st.PendingDesktop == nil { // the other switch may have just finished
+		return a.nothingToSwitch(st, force)
+	}
+	target := *st.PendingDesktop
+	wait := func(reason string, err error) (bool, string, error) {
+		serr := a.updateState(func(s *state.State) {
+			if s.PendingDesktop != nil && *s.PendingDesktop == target {
+				s.PendingReason = reason
+			}
+		})
+		return false, reason, errors.Join(err, serr)
+	}
+	foreign := func(err error) (bool, string, error) {
+		if st.PendingReason != foreignDesktopMsg {
+			a.notify(foreignDesktopMsg)
+		}
+		return wait(foreignDesktopMsg, err)
+	}
+
+	if !force {
+		if why := a.DesktopUntested(); why != "" {
+			return wait(why, nil)
+		}
+		if time.Now().Before(st.DesktopBackoffUntil) { // also while Desktop is quit, so a failing step isn't retried every tick
+			return wait("retrying at "+st.DesktopBackoffUntil.Local().Format("15:04"), nil)
+		}
+	}
+	running, err := a.Desktop.Running()
+	if err != nil {
+		return wait("can't tell if Claude Desktop is running", err)
+	}
+	accts, err := a.Store.Accounts()
+	if err != nil {
+		return false, "", err
+	}
+	if running && !force {
+		// read-only look first, so a foreign login doesn't cost the user a Desktop restart every poll
+		if cur, err := desktop.CurrentAccountUUID(); err == nil && cur != "" {
+			if _, ok := byUUID(accts, cur, st.ActiveDesktop); !ok {
+				return foreign(nil)
+			}
+		}
+		set, err := a.Store.Settings()
+		if err != nil {
+			return false, "", err
+		}
+		in := a.restartInputs(st)
+		noNotice := in
+		noNotice.Notice = 0
+		if ok, _ := engine.CanRestartDesktop(noNotice, set); ok && in.Notice > 0 {
+			// Only the notice is left. It runs from when the user is told, which can be long after Code switched
+			// (Desktop's account may fill up hours later): tell them now if this pending switch hasn't been.
+			if st.NoticeSince.IsZero() { // a new target clears it
+				now := time.Now()
+				if err := a.updateState(func(s *state.State) {
+					if s.PendingDesktop != nil && *s.PendingDesktop == target { // a switch elsewhere may have landed
+						s.NoticeSince = now
+					}
+				}); err != nil {
+					return false, "", err
+				}
+				a.notify(fmt.Sprintf("Claude Desktop will switch to %s in about %d minutes, when you're idle. Postpone it from the baton menu.",
+					a.displayName(target), max(1, int(in.Notice.Minutes()))))
+				return wait("switching at "+now.Add(in.Notice).Local().Format("15:04"), nil)
+			}
+			in.PendingSince = st.NoticeSince
+		}
+		if ok, why := engine.CanRestartDesktop(in, set); !ok {
+			return wait(why, nil)
+		}
+	}
+	if running {
+		a.notify("Switching Claude Desktop to " + a.displayName(target))
+		if err := a.Desktop.Quit(desktopQuitTimeout); err != nil {
+			// back off on any failure, so a daemon poll doesn't re-announce the switch every minute
+			until := time.Now().Add(desktopBackoff)
+			at := until.Local().Format("15:04")
+			serr := a.updateState(func(s *state.State) {
+				s.DesktopBackoffUntil = until
+				if s.PendingDesktop != nil && *s.PendingDesktop == target {
+					s.PendingReason = "retrying at " + at
+				}
+			})
+			a.notify("Claude Desktop didn't quit. Will retry at " + at + ".")
+			if errors.Is(err, desktop.ErrQuitRefused) {
+				err = nil // expected outcome (a dialog is open), not a failure
+			}
+			return false, "retrying at " + at, errors.Join(err, serr)
+		}
+		// remembered, so a Desktop a failed restore leaves quit is relaunched once the switch commits or goes away
+		if err := a.updateState(func(s *state.State) { s.RelaunchDesktop = true }); err != nil {
+			return wait("couldn't save baton's state", errors.Join(err, a.Desktop.Launch()))
+		}
+	}
+	relaunch := func() error {
+		if running || st.RelaunchDesktop {
+			return a.relaunchDesktop()
+		}
+		return nil
+	}
+
+	// Save the outgoing login under the account Desktop is really signed in to (adopting it if baton knows it).
+	prev := st.ActiveDesktop
+	cur, err := desktop.CurrentAccountUUID()
+	if err != nil {
+		return wait("can't read Claude Desktop's login", errors.Join(err, relaunch()))
+	}
+	saved := false
+	if cur != "" {
+		k, ok := byUUID(accts, cur, st.ActiveDesktop)
+		if !ok { // race guard: the login changed after the pre-check, or force skipped it
+			return foreign(relaunch())
+		}
+		prev = &k
+		switch err := desktop.Save(cur); {
+		case err == nil:
+			saved = true
+		case errors.Is(err, desktop.ErrNotLoggedIn): // no token cache: backed up below in case it is a login anyway
+		default:
+			return wait("couldn't save Claude Desktop's login", errors.Join(err, relaunch()))
+		}
+	}
+	if err := a.backupUnsaved(saved, cur); err != nil {
+		return wait("couldn't back up Claude Desktop's login", errors.Join(err, relaunch()))
+	}
+
+	if _, err := desktop.Restore(target.AccountUUID); err != nil {
+		if _, err = desktop.Restore(target.AccountUUID); err != nil {
+			// Desktop stays quit, never relaunched half-restored; the next try waits out a backoff
+			serr := a.updateState(func(s *state.State) { s.DesktopBackoffUntil = time.Now().Add(desktopBackoff) })
+			a.notify("Claude Desktop's switch failed. baton will retry.")
+			return wait("Claude Desktop's switch failed", errors.Join(err, serr))
+		}
+	}
+
+	keys := make([]state.AccountKey, len(accts))
+	for i, x := range accts {
+		keys[i] = x.Key
+	}
+	_, shareErr := sessions.Share(paths.DesktopDir(), paths.Home(), keys)
+	err = errors.Join(shareErr, a.commitDesktop(target, cur, saved), relaunch())
+	if prev != nil && *prev != target && desktop.HasSnapshot(prev.AccountUUID) {
+		a.OfferHandoff(*prev)
+	}
+	return true, "", err
+}
+
+// nothingToSwitch answers TryDesktop when nothing is pending or Desktop switching is paused. A Desktop baton quit
+// for a switch that has gone away since is relaunched. Before taking desktop.lock, TryDesktop calls it only when
+// there is nothing to relaunch.
+func (a *App) nothingToSwitch(st state.State, force bool) (bool, string, error) {
+	var err error
+	if st.RelaunchDesktop {
+		err = a.relaunchDesktop()
+	}
+	if !st.DesktopDisabled {
+		return false, "", err
+	}
+	if force { // asked for by name: an error, not just a reason
+		err = errors.Join(errDesktopPaused, err)
+	}
+	return false, errDesktopPaused.Error(), err
+}
+
+// relaunchDesktop starts Desktop again after baton quit it for a switch, and clears that debt.
+func (a *App) relaunchDesktop() error {
+	if err := a.Desktop.Launch(); err != nil {
+		return err
+	}
+	return a.updateState(func(s *state.State) { s.RelaunchDesktop = false })
+}
+
+// backupUnsaved copies Desktop's login aside when it is about to be replaced without a snapshot but still has
+// cookies, so a login baton doesn't recognize (no token cache, no account uuid) is never destroyed.
+func (a *App) backupUnsaved(saved bool, uuid string) error {
+	if _, err := os.Lstat(filepath.Join(paths.DesktopDir(), "Cookies")); saved || errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if uuid == "" {
+		uuid = "unknown"
+	}
+	ts := time.Now().UTC().Format(time.RFC3339)
+	return desktop.BackupLogin(filepath.Join(paths.Home(), "backups", ts+unsavedTag+uuid))
+}
+
+const (
+	unsavedTag  = "-unsaved-"
+	unsavedKeep = 30 * 24 * time.Hour
+)
+
+// pruneUnsavedBackups removes the copies backupUnsaved made more than 30 days before now, going by the time in
+// their names. The first-run backup stays.
+func pruneUnsavedBackups(now time.Time) error {
+	dir := filepath.Join(paths.Home(), "backups")
+	ents, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, e := range ents {
+		ts, _, ok := strings.Cut(e.Name(), unsavedTag)
+		if t, err := time.Parse(time.RFC3339, ts); ok && err == nil && now.Sub(t) > unsavedKeep {
+			errs = append(errs, os.RemoveAll(filepath.Join(dir, e.Name())))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// commitDesktop records Desktop on target and, when a login was just saved, that its account has a Desktop snapshot.
+func (a *App) commitDesktop(target state.AccountKey, savedUUID string, saved bool) error {
+	unlock, err := a.Store.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if saved {
+		accts, err := a.Store.Accounts()
+		if err != nil {
+			return err
+		}
+		for i := range accts {
+			if accts[i].Key.AccountUUID == savedUUID {
+				accts[i].HasDesktop = true
+			}
+		}
+		if err := a.Store.SaveAccounts(accts); err != nil {
+			return err
+		}
+	}
+	st, err := a.Store.State()
+	if err != nil {
+		return err
+	}
+	a.logf("switched Claude Desktop to %s", target.AccountUUID)
+	st.ActiveDesktop, st.DesktopBackoffUntil = &target, time.Time{}
+	if st.PendingDesktop != nil && *st.PendingDesktop == target {
+		st.ClearPending()
+	}
+	return a.Store.SaveState(st)
+}
+
+// PostponeDesktop holds the pending Desktop switch back for d. "Switch Desktop now" still goes through.
+func (a *App) PostponeDesktop(d time.Duration) error {
+	none := false
+	err := a.updateState(func(s *state.State) {
+		if s.PendingDesktop == nil {
+			none = true
+			return
+		}
+		s.PostponedUntil = time.Now().Add(d)
+		s.PendingReason = "postponed until " + s.PostponedUntil.Local().Format("15:04")
+	})
+	if err == nil && none {
+		return errors.New("No Desktop switch is waiting.")
+	}
+	return err
+}
+
+// DesktopUntested is why automatic Desktop switching is held back, when the installed Desktop is newer than
+// baton was tested with; else "". An unreadable version (Desktop not in /Applications) holds nothing back.
+func (a *App) DesktopUntested() string {
+	v, err := desktop.Version(paths.DesktopInfoPlist())
+	if err != nil || !desktop.Untested(v) {
+		return ""
+	}
+	return "Claude Desktop " + v + " isn't tested yet"
+}
+
+// restartInputs gathers the restart rule's inputs; anything unreadable counts against restarting.
+func (a *App) restartInputs(st state.State) engine.RestartInputs {
+	idle := a.idle
+	if idle == nil {
+		idle = engine.InputIdle
+	}
+	d, err := idle()
+	if err != nil {
+		d = 0
+	}
+	front := a.front
+	if front == nil {
+		front = desktop.Frontmost
+	}
+	inFront, ferr := front()
+	live, err := sessions.Live(paths.ClaudeHome(), sessions.PidAlive)
+	in := engine.RestartInputs{
+		DesktopFront:   inFront || ferr != nil,
+		SessionBusy:    err != nil || sessions.DesktopBusy(live),
+		InputIdle:      d,
+		CurrentLimited: true, // no baton account on Desktop: nothing to protect
+		Now:            time.Now(),
+		PendingSince:   st.PendingSince,
+		PostponedUntil: st.PostponedUntil,
+		Notice:         a.notice,
+	}
+	if st.ActiveDesktop != nil && !st.PendingManual { // the user asked for it: no need to wait for a limit
+		// only a real limit, not the 95% threshold: Desktop restarts are disruptive
+		us, err := a.Store.Usage()
+		u := us[*st.ActiveDesktop]
+		in.CurrentLimited = err == nil && engine.Limited(u, in.Now)
+	}
+	return in
+}
+
+// BestTarget picks where a manual `baton switch --best` goes: the lowest usage below the threshold,
+// ignoring auto-switch's hysteresis and cooldown.
+func (a *App) BestTarget() (state.AccountKey, error) {
+	st, err := a.Store.State()
+	if err != nil {
+		return state.AccountKey{}, err
+	}
+	if st.ActiveCode == nil {
+		return state.AccountKey{}, errNoActiveCode
+	}
+	accts, err := a.Store.Accounts()
+	if err != nil {
+		return state.AccountKey{}, err
+	}
+	usage, err := a.Store.Usage()
+	if err != nil {
+		return state.AccountKey{}, err
+	}
+	set, err := a.Store.Settings()
+	if err != nil {
+		return state.AccountKey{}, err
+	}
+	k, ok := engine.Best(accts, usage, *st.ActiveCode, set.ThresholdPct, time.Now())
+	if !ok {
+		return state.AccountKey{}, errNoCandidate
+	}
+	return k, nil
+}

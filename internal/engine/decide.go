@@ -1,0 +1,232 @@
+// Package engine holds baton's pure switching logic: when and where to switch, and whether Desktop may restart.
+package engine
+
+import (
+	"fmt"
+	"time"
+
+	"github.com/DogukanK/baton/internal/state"
+)
+
+type Decision struct {
+	Switch             bool
+	Target             state.AccountKey
+	Reason             string
+	NotifyAllExhausted bool
+}
+
+// maxPct is the higher of the 5h and 7d percentages at now; ok is false when usage has no numbers. A window whose
+// reset time has passed counts as 0. A failed or rate-limited reading keeps its last numbers: usage only grows
+// inside a window, so they are a floor until the reset.
+func maxPct(u state.Usage, now time.Time) (pct float64, ok bool) {
+	if now.Before(u.HitUntil) { // a limit the usage endpoint doesn't show yet, or doesn't report at all
+		return 100, true
+	}
+	for _, w := range []*state.Window{u.FiveHour, u.SevenDay} {
+		if w == nil {
+			continue
+		}
+		ok = true
+		if w.ResetsAt.IsZero() || !w.ResetsAt.Before(now) {
+			pct = max(pct, w.Pct)
+		}
+	}
+	return pct, ok
+}
+
+// Exhausted reports whether usage has numbers at or over the threshold at now.
+func Exhausted(u state.Usage, set state.Settings, now time.Time) bool {
+	pct, ok := maxPct(u, now)
+	return ok && pct >= set.ThresholdPct
+}
+
+// WarnMargin is how far below the switch point baton warns that the active account is nearly full.
+const WarnMargin = 10
+
+// Nearing reports whether usage is within WarnMargin of the threshold but not over it, and until when that holds:
+// the reset of the window that is near. until is zero when no reset time is known.
+func Nearing(u state.Usage, set state.Settings, now time.Time) (near bool, until time.Time) {
+	pct, ok := maxPct(u, now)
+	if !ok || pct < set.ThresholdPct-WarnMargin || pct >= set.ThresholdPct {
+		return false, time.Time{}
+	}
+	for _, w := range []*state.Window{u.FiveHour, u.SevenDay} {
+		if w != nil && w.Pct >= set.ThresholdPct-WarnMargin && w.ResetsAt.After(until) {
+			until = w.ResetsAt
+		}
+	}
+	return true, until
+}
+
+// Limited reports whether usage is at 100% at now: Claude refuses requests until a reset.
+func Limited(u state.Usage, now time.Time) bool {
+	pct, ok := maxPct(u, now)
+	return ok && pct >= 100
+}
+
+// staleMargin is how far below the target limit a failed reading's last numbers must be for the fallback in
+// Decide to trust it: usage may have grown since, but rarely by this much.
+const staleMargin = 30
+
+// staleMaxAge is how old a failed reading's last good numbers may be for that fallback.
+const staleMaxAge = 2 * time.Hour
+
+// target reports an account's max(5h, 7d) at now and whether it may be switched to: enabled, healthy, its saved
+// login not failing to refresh, and below limitPct. strict: a failed reading only qualifies once its windows have
+// reset, since its old numbers may understate the account's use. Not strict: it also qualifies when its last
+// numbers sit staleMargin below limitPct and the error was the usage request's own (ReadFailed), not the login's.
+func target(a state.Account, u state.Usage, exclude state.AccountKey, limitPct float64, now time.Time, strict bool) (float64, bool) {
+	p, ok := maxPct(u, now)
+	switch {
+	case a.Key == exclude, a.Disabled, a.Unhealthy, a.RefreshFailures > 0, !ok, p >= limitPct:
+		return p, false
+	case u.Err != "" && p > 0 && (strict || !u.ReadFailed || p > limitPct-staleMargin || now.Sub(u.FetchedAt) > staleMaxAge):
+		return p, false
+	}
+	return p, true
+}
+
+// Best picks the account target allows (strictly) whose max(5h, 7d) at now is lowest; ties go to the earlier 5h
+// reset. InOrder picks by slot instead.
+func Best(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limitPct float64, now time.Time) (state.AccountKey, bool) {
+	return best(accts, usage, exclude, limitPct, now, true)
+}
+
+func best(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limitPct float64, now time.Time, strict bool) (state.AccountKey, bool) {
+	var best *state.Account
+	var bestPct float64
+	var bestReset time.Time
+	for i, a := range accts {
+		u := usage[a.Key]
+		p, ok := target(a, u, exclude, limitPct, now, strict)
+		if !ok {
+			continue
+		}
+		var reset time.Time
+		if u.FiveHour != nil {
+			reset = u.FiveHour.ResetsAt
+		}
+		if best == nil || p < bestPct || (p == bestPct && earlier(reset, bestReset)) {
+			best, bestPct, bestReset = &accts[i], p, reset
+		}
+	}
+	if best == nil {
+		return state.AccountKey{}, false
+	}
+	return best.Key, true
+}
+
+// InOrder picks the first account by slot, the order shown in baton list, that is enabled, healthy, not exclude
+// and below limitPct. It is the "order" strategy: use up accounts one after another, in the order you set.
+func InOrder(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limitPct float64, now time.Time) (state.AccountKey, bool) {
+	return inOrder(accts, usage, exclude, limitPct, now, true)
+}
+
+func inOrder(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limitPct float64, now time.Time, strict bool) (state.AccountKey, bool) {
+	var best *state.Account
+	for i, a := range accts {
+		if _, ok := target(a, usage[a.Key], exclude, limitPct, now, strict); !ok {
+			continue
+		}
+		if best == nil || a.Slot < best.Slot {
+			best = &accts[i]
+		}
+	}
+	if best == nil {
+		return state.AccountKey{}, false
+	}
+	return best.Key, true
+}
+
+// Next picks the auto-switch target with the strategy in set: "order" uses InOrder, anything else Best.
+func Next(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limitPct float64, now time.Time, set state.Settings) (state.AccountKey, bool) {
+	return next(accts, usage, exclude, limitPct, now, set, true)
+}
+
+func next(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limitPct float64, now time.Time, set state.Settings, strict bool) (state.AccountKey, bool) {
+	if set.Strategy == StrategyOrder {
+		return inOrder(accts, usage, exclude, limitPct, now, strict)
+	}
+	return best(accts, usage, exclude, limitPct, now, strict)
+}
+
+// Strategies for picking the next account.
+const (
+	StrategyBest  = "best"  // the account with the most room
+	StrategyOrder = "order" // the first account with room, by slot
+)
+
+// TargetLimit is the most a switch target may have used. Below a real limit the hysteresis margin keeps baton
+// from flapping between two nearly full accounts; at a real limit any account with room beats staying.
+func TargetLimit(cur state.Usage, set state.Settings, now time.Time) float64 {
+	if Limited(cur, now) {
+		return set.ThresholdPct
+	}
+	return set.ThresholdPct - set.HysteresisPct
+}
+
+// Decide picks a switch target for Claude Code with the strategy in set.
+func Decide(now time.Time, st state.State, set state.Settings, accts []state.Account, usage map[state.AccountKey]state.Usage) Decision {
+	if !st.AutoSwitch || st.ActiveCode == nil {
+		return Decision{}
+	}
+	cur := usage[*st.ActiveCode]
+	if !Exhausted(cur, set, now) {
+		return Decision{}
+	}
+	if !st.LastSwitch.IsZero() && now.Sub(st.LastSwitch) < set.Cooldown {
+		return Decision{}
+	}
+	limit := TargetLimit(cur, set, now)
+	target, ok := Next(accts, usage, *st.ActiveCode, limit, now, set)
+	if !ok {
+		// Usage reads fail often (429s): an account whose last numbers leave plenty of room beats staying full.
+		target, ok = next(accts, usage, *st.ActiveCode, limit, now, set, false)
+	}
+	if !ok {
+		return Decision{NotifyAllExhausted: !st.NotifiedAllExhausted}
+	}
+	curPct, _ := maxPct(cur, now)
+	return Decision{Switch: true, Target: target, Reason: fmt.Sprintf("active account at %.0f%%", curPct)}
+}
+
+// earlier reports whether a resets before b; a zero time sorts last.
+func earlier(a, b time.Time) bool {
+	if a.IsZero() {
+		return false
+	}
+	return b.IsZero() || a.Before(b)
+}
+
+// DesktopNotice is how long after a Desktop switch becomes pending (and the user is told) Desktop may restart.
+const DesktopNotice = 2 * time.Minute
+
+type RestartInputs struct {
+	SessionBusy    bool
+	InputIdle      time.Duration
+	DesktopFront   bool // Desktop is the app in front: only then can a restart cut off what you are doing
+	CurrentLimited bool // Desktop's account is actually rate-limited, no baton account is on Desktop, or the user asked
+	Now            time.Time
+	PendingSince   time.Time // the notice period runs from here
+	Notice         time.Duration
+	PostponedUntil time.Time
+}
+
+// CanRestartDesktop applies the restart rule to a running Desktop. "Switch now" skips it altogether. The retry
+// backoff after a failed attempt is checked by the caller, since it applies whether or not Desktop runs.
+func CanRestartDesktop(in RestartInputs, set state.Settings) (bool, string) {
+	noticeEnds := in.PendingSince.Add(in.Notice)
+	switch {
+	case in.Now.Before(in.PostponedUntil):
+		return false, "postponed until " + in.PostponedUntil.Local().Format("15:04")
+	case in.SessionBusy:
+		return false, "session busy"
+	case in.DesktopFront && in.InputIdle < set.InputIdle:
+		return false, "you're active"
+	case !in.CurrentLimited:
+		return false, "account still has room"
+	case in.Now.Before(noticeEnds):
+		return false, "switching at " + noticeEnds.Local().Format("15:04")
+	}
+	return true, ""
+}

@@ -1,0 +1,126 @@
+package fsx
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestWriteFileAtomicNoPartial(t *testing.T) {
+	d := t.TempDir()
+	p := filepath.Join(d, "f")
+	os.WriteFile(p, []byte("old"), 0o600)
+	if err := WriteFileAtomic(p, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "new" {
+		t.Fatalf("got %q", b)
+	}
+	os.Chmod(d, 0o500)
+	defer os.Chmod(d, 0o700)
+	if err := WriteFileAtomic(p, []byte("newer"), 0o600); err == nil {
+		t.Fatal("expected error on read-only dir")
+	}
+	if b, _ := os.ReadFile(p); string(b) != "new" {
+		t.Fatalf("original damaged: %q", b)
+	}
+}
+
+func TestReplaceDirBuildErrorKeepsOld(t *testing.T) {
+	d := t.TempDir()
+	dst := filepath.Join(d, "x")
+	os.Mkdir(dst, 0o700)
+	os.WriteFile(filepath.Join(dst, "a"), []byte("1"), 0o600)
+	err := ReplaceDir(dst, func(tmp string) error {
+		os.WriteFile(filepath.Join(tmp, "b"), nil, 0o600)
+		return os.ErrInvalid
+	})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if b, _ := os.ReadFile(filepath.Join(dst, "a")); string(b) != "1" {
+		t.Fatal("old dir changed")
+	}
+	if _, err := os.Stat(dst + ".tmp"); !os.IsNotExist(err) {
+		t.Fatal(".tmp left behind")
+	}
+	// success path replaces content and cleans up
+	if err := ReplaceDir(dst, func(tmp string) error {
+		return os.WriteFile(filepath.Join(tmp, "b"), []byte("2"), 0o600)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "a")); !os.IsNotExist(err) {
+		t.Fatal("old content survived")
+	}
+	for _, s := range []string{".tmp", ".old"} {
+		if _, err := os.Stat(dst + s); !os.IsNotExist(err) {
+			t.Fatal(s + " left behind")
+		}
+	}
+}
+
+// A crash between moving dst aside and moving tmp in leaves only dst.old: the next call puts it back.
+func TestReplaceDirRestoresLeftoverOld(t *testing.T) {
+	dst := filepath.Join(t.TempDir(), "x")
+	os.Mkdir(dst+".old", 0o700)
+	os.WriteFile(filepath.Join(dst+".old", "a"), []byte("1"), 0o600)
+	if err := ReplaceDir(dst, func(string) error { return os.ErrInvalid }); err == nil {
+		t.Fatal("expected error")
+	}
+	if b, _ := os.ReadFile(filepath.Join(dst, "a")); string(b) != "1" {
+		t.Fatal("dst.old not moved back")
+	}
+}
+
+func TestCopyTreeRoundTrip(t *testing.T) {
+	d := t.TempDir()
+	src, dst := filepath.Join(d, "src"), filepath.Join(d, "dst")
+	os.MkdirAll(filepath.Join(src, "a", "b"), 0o700)
+	os.WriteFile(filepath.Join(src, "a", "b", "s"), []byte("secret"), 0o600)
+	os.WriteFile(filepath.Join(src, "r"), []byte("pub"), 0o644)
+	if err := CopyTree(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	for p, m := range map[string]os.FileMode{"a/b/s": 0o600, "r": 0o644} {
+		fi, err := os.Stat(filepath.Join(dst, p))
+		if err != nil || fi.Mode().Perm() != m {
+			t.Fatalf("%s: %v %v", p, err, fi)
+		}
+	}
+	if b, _ := os.ReadFile(filepath.Join(dst, "a", "b", "s")); string(b) != "secret" {
+		t.Fatal("content")
+	}
+}
+
+func TestRemoveAny(t *testing.T) {
+	d := t.TempDir()
+	if err := RemoveAny(filepath.Join(d, "missing")); err != nil {
+		t.Fatal(err)
+	}
+	os.MkdirAll(filepath.Join(d, "x", "y"), 0o700)
+	if err := RemoveAny(filepath.Join(d, "x")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(d, "x")); !os.IsNotExist(err) {
+		t.Fatal("not removed")
+	}
+}
+
+func TestWriteFileAtomicKeepsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "dotfiles", "claude.json")
+	os.MkdirAll(filepath.Dir(target), 0o700)
+	os.WriteFile(target, []byte("old"), 0o600)
+	link := filepath.Join(dir, ".claude.json")
+	os.Symlink(target, link)
+	if err := WriteFileAtomic(link, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("the symlink was replaced by a file")
+	}
+	if b, _ := os.ReadFile(target); string(b) != "new" {
+		t.Fatalf("target = %q", b)
+	}
+}

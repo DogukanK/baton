@@ -1,0 +1,129 @@
+name: Release
+
+# Builds, signs, notarizes and publishes baton-X.Y.Z.zip and .dmg when a vX.Y.Z tag is pushed.
+# Needs these repository secrets (Settings > Secrets and variables > Actions):
+#   MACOS_CERT_P12           base64 of the Developer ID Application certificate and key, exported as .p12
+#   MACOS_CERT_PASSWORD      the .p12 password
+#   ASC_KEY_P8               base64 of an App Store Connect API key (.p8) allowed to notarize
+#   ASC_KEY_ID, ASC_ISSUER_ID
+# Without them the job says so and stops without failing, so a release can still be made by hand.
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions: {} # nothing by default; the job asks for what it uses
+
+jobs:
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') # a manual run from a branch would name the release after the branch
+    runs-on: macos-latest
+    permissions:
+      contents: write     # create the release
+      id-token: write     # sign the build provenance
+      attestations: write # store it
+    steps:
+      # secrets are passed only to the steps that need them, never to the job
+      - name: Check secrets
+        id: secrets
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          if [[ -z $MACOS_CERT_P12 || -z $MACOS_CERT_PASSWORD || -z $ASC_KEY_P8 || -z $ASC_KEY_ID || -z $ASC_ISSUER_ID ]]; then
+            echo "::notice::Signing secrets are not set, so no release was built. See the comment at the top of release.yml."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.secrets.outputs.ok == 'true'
+        with:
+          fetch-depth: 0 # release.sh reads the tag with git describe
+          persist-credentials: false # later steps don't need the token in .git/config
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        if: steps.secrets.outputs.ok == 'true'
+        with:
+          go-version-file: go.mod
+          cache: false # the signing job never restores a cache another run could have written
+
+      - name: Install dmgbuild
+        if: steps.secrets.outputs.ok == 'true'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/dmgbuild"
+          "$RUNNER_TEMP/dmgbuild/bin/pip" install --require-hashes --only-binary :all: -r packaging/dmg/requirements.txt
+          echo "DMGBUILD=$RUNNER_TEMP/dmgbuild/bin/dmgbuild" >> "$GITHUB_ENV"
+
+      - name: Import signing identity and notary key
+        if: steps.secrets.outputs.ok == 'true'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          umask 077
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          kcpass=$(uuidgen)
+          echo "KC=$kc" >> "$GITHUB_ENV"
+          security create-keychain -p "$kcpass" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kcpass" "$kc"
+          base64 --decode <<<"$MACOS_CERT_P12" > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -k "$kcpass" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          base64 --decode <<<"$ASC_KEY_P8" > "$RUNNER_TEMP/key.p8"
+          xcrun notarytool store-credentials baton-ci --key "$RUNNER_TEMP/key.p8" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" --keychain "$kc"
+          rm -f "$RUNNER_TEMP/key.p8"
+
+      - name: Build, sign and notarize
+        if: steps.secrets.outputs.ok == 'true'
+        env:
+          BATON_NOTARY_PROFILE: baton-ci
+          BATON_NOTARY_KEYCHAIN: ${{ env.KC }}
+        shell: bash # -eo pipefail: a failed release.sh must stop the job, not hide behind tee
+        run: make release | tee "$RUNNER_TEMP/release.log"
+
+      - name: Checksums
+        if: steps.secrets.outputs.ok == 'true'
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          # baton.dmg: a fixed name, so releases/latest/download/baton.dmg is always the newest disk image
+          cp "dist/baton-$v.dmg" dist/baton.dmg
+          cd dist && shasum -a 256 "baton-$v.zip" "baton-$v.dmg" baton.dmg > SHA256SUMS
+
+      # provenance: anyone can check a download came from this workflow with gh attestation verify
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        # GitHub stores attestations only for public repositories on a personal account
+        if: steps.secrets.outputs.ok == 'true' && !github.event.repository.private
+        with:
+          subject-path: |
+            dist/baton-*.zip
+            dist/baton-*.dmg
+
+      - name: Publish
+        if: steps.secrets.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=${GITHUB_REF_NAME}
+          v=${tag#v}
+          files=("dist/baton-$v.zip" "dist/baton-$v.dmg" dist/baton.dmg dist/SHA256SUMS)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber
+          else
+            gh release create "$tag" "${files[@]}" --title "baton $v" --generate-notes
+          fi
+
+      - name: Remove keychain
+        if: always() && env.KC != ''
+        run: security delete-keychain "$KC"

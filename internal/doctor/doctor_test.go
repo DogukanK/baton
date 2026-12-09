@@ -1,0 +1,201 @@
+package doctor
+
+import (
+	"database/sql"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/DogukanK/baton/internal/desktop"
+	"github.com/DogukanK/baton/internal/keychain"
+	"github.com/DogukanK/baton/internal/oauth"
+)
+
+// healthyDesktop builds a Desktop dir with every login path, a signed-in config and a v24 cookie DB.
+func healthyDesktop(t *testing.T, cookieVersion string) Env {
+	t.Helper()
+	d := filepath.Join(t.TempDir(), "Claude")
+	for _, p := range []string{"Local Storage", "Session Storage", "IndexedDB", "WebStorage"} {
+		os.MkdirAll(filepath.Join(d, p), 0o700)
+	}
+	os.WriteFile(filepath.Join(d, "config.json"), []byte(`{"lastKnownAccountUuid":"acct-1"}`), 0o600)
+	db, err := sql.Open("sqlite", filepath.Join(d, "Cookies"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{`create table meta(key text primary key, value text)`, `insert into meta values('version','` + cookieVersion + `')`} {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	os.WriteFile(filepath.Join(d, "Cookies-journal"), nil, 0o600) // after Close: sqlite removes its own journal
+	return Env{DesktopDir: d, ClaudeHome: t.TempDir(), KC: keychain.NewFake(), Loaded: func(string) bool { return false }}
+}
+
+func find(t *testing.T, cs []Check, name string) Check {
+	t.Helper()
+	for _, c := range cs {
+		if c.Name == name {
+			return c
+		}
+	}
+	t.Fatalf("no %q check in %+v", name, cs)
+	return Check{}
+}
+
+func failed(cs []Check) []string {
+	var out []string
+	for _, c := range cs {
+		if !c.OK && !c.Warn {
+			out = append(out, c.Name)
+		}
+	}
+	return out
+}
+
+func TestDoctorFlagsMissingLoginFile(t *testing.T) {
+	env := healthyDesktop(t, "24")
+	if f := failed(Desktop(env)); len(f) != 0 {
+		t.Fatalf("healthy Desktop failed: %v", f)
+	}
+	// a missing optional path is a warning, not a failure
+	os.Remove(filepath.Join(env.DesktopDir, "Cookies-journal"))
+	c := find(t, Desktop(env), "Desktop login files")
+	if c.OK || !c.Warn || !strings.Contains(c.Detail, "Cookies-journal") {
+		t.Fatalf("missing login file: %+v", c)
+	}
+	if f := failed(Desktop(env)); len(f) != 0 {
+		t.Fatalf("missing optional path failed: %v", f)
+	}
+	// signed in (token cache) but no account uuid: Desktop changed format, fail
+	cfg := filepath.Join(env.DesktopDir, "config.json")
+	os.WriteFile(cfg, []byte(`{"oauth:tokenCacheV2":"enc"}`), 0o600)
+	if c := find(t, Desktop(env), "Desktop config"); c.OK || c.Warn {
+		t.Fatalf("token cache without lastKnownAccountUuid: %+v", c)
+	}
+	// a null token cache is no login, like Save sees it
+	os.WriteFile(cfg, []byte(`{"oauth:tokenCache":null}`), 0o600)
+	if c := find(t, Desktop(env), "Desktop config"); !c.OK || c.Detail != "signed out" {
+		t.Fatalf("null token cache: %+v", c)
+	}
+	os.WriteFile(cfg, []byte(`{"oauth:tok`), 0o600)
+	if c := find(t, Desktop(env), "Desktop config"); c.OK || c.Warn {
+		t.Fatalf("unparseable config: %+v", c)
+	}
+}
+
+func TestDoctorSignedOutOrMissingDesktopDoesNotFail(t *testing.T) {
+	// what baton's own fresh Restore leaves: other config keys only, no login paths
+	env := healthyDesktop(t, "24")
+	for _, p := range []string{"Cookies", "Cookies-journal", "Local Storage", "Session Storage", "IndexedDB", "WebStorage"} {
+		os.RemoveAll(filepath.Join(env.DesktopDir, p))
+	}
+	os.WriteFile(filepath.Join(env.DesktopDir, "config.json"), []byte(`{"darkMode":"dark"}`), 0o600)
+	if f := failed(Desktop(env)); len(f) != 0 {
+		t.Fatalf("signed-out Desktop failed: %v", f)
+	}
+	if c := find(t, Desktop(env), "Desktop config"); !c.OK || c.Detail != "signed out" {
+		t.Fatalf("config: %+v", c)
+	}
+	os.Remove(filepath.Join(env.DesktopDir, "config.json"))
+	if f := failed(Desktop(env)); len(f) != 0 {
+		t.Fatalf("no config.json failed: %v", f)
+	}
+	// not installed: a warning, nothing to pause
+	env.DesktopDir = filepath.Join(t.TempDir(), "nope")
+	if cs := Desktop(env); len(cs) != 1 || !cs[0].Warn {
+		t.Fatalf("no Desktop folder: %+v", cs)
+	}
+	// unreadable folder fails
+	env = healthyDesktop(t, "24")
+	os.Chmod(env.DesktopDir, 0)
+	t.Cleanup(func() { os.Chmod(env.DesktopDir, 0o700) })
+	if f := failed(Desktop(env)); len(f) != 1 || f[0] != "Desktop folder" {
+		t.Fatalf("unreadable folder: %v", f)
+	}
+}
+
+func TestDoctorFlagsUnknownCookieVersion(t *testing.T) {
+	c := find(t, Desktop(healthyDesktop(t, "24")), "Desktop cookie format")
+	if !c.OK {
+		t.Fatalf("v24: %+v", c)
+	}
+	env := healthyDesktop(t, "23")
+	c = find(t, Desktop(env), "Desktop cookie format")
+	if c.OK || !c.Warn || !strings.Contains(c.Detail, "23") {
+		t.Fatalf("v23 should warn: %+v", c)
+	}
+	if f := failed(Desktop(env)); len(f) != 0 {
+		t.Fatalf("a warning must not fail: %v", f)
+	}
+}
+
+func TestDoctorWarnsAboutOtherSwitchersAndHidesSecrets(t *testing.T) {
+	env := healthyDesktop(t, "24")
+	env.Loaded = func(l string) bool { return l == "com.claude-swap.menubar" }
+	env.KC.Set("Claude Safe Storage", "Claude", []byte("safe-storage-secret"))
+	env.KC.Set("Claude Code-credentials", os.Getenv("USER"), []byte(`{"claudeAiOauth":{"accessToken":"at-secret","refreshToken":"rt-secret"}}`))
+	t.Setenv("BATON_CLAUDE_JSON", filepath.Join(t.TempDir(), "missing.json"))
+	cs := Run(env)
+	c := find(t, cs, "Other switchers")
+	if c.OK || !c.Warn || c.Detail != "claude-swap is also switching accounts; run baton import, then turn it off" {
+		t.Fatalf("other switchers: %+v", c)
+	}
+	if c := find(t, cs, "Desktop cookie key"); !c.OK {
+		t.Fatalf("cookie key: %+v", c)
+	}
+	if c := find(t, cs, "Claude Code login"); !c.OK {
+		t.Fatalf("code login: %+v", c)
+	}
+	if c := find(t, cs, "Login item"); c.OK || !c.Warn {
+		t.Fatalf("login item: %+v", c)
+	}
+	for _, c := range cs {
+		if strings.Contains(c.Detail, "secret") {
+			t.Fatalf("detail leaks a secret: %+v", c)
+		}
+	}
+}
+
+func TestDoctorUsageRateLimitedIsWarning(t *testing.T) {
+	env := healthyDesktop(t, "24")
+	cj := filepath.Join(t.TempDir(), ".claude.json")
+	os.WriteFile(cj, []byte(`{"oauthAccount":{"accountUuid":"a","organizationUuid":"o"}}`), 0o600)
+	t.Setenv("BATON_CLAUDE_JSON", cj)
+	exp := strconv.FormatInt(time.Now().Add(time.Hour).UnixMilli(), 10)
+	env.KC.Set("Claude Code-credentials", os.Getenv("USER"), []byte(`{"claudeAiOauth":{"accessToken":"at","refreshToken":"rt","expiresAt":`+exp+`}}`))
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(429) }))
+	defer s.Close()
+	env.Client = &oauth.Client{HTTP: s.Client(), APIBase: s.URL}
+	if c := usage(env); c.OK || !c.Warn || c.Detail != "rate limited, retrying later" {
+		t.Fatalf("usage check: %+v", c)
+	}
+}
+
+func TestDoctorDesktopVersion(t *testing.T) {
+	env := healthyDesktop(t, "24")
+	env.DesktopPlist = filepath.Join(t.TempDir(), "Info.plist")
+	plist := func(v string) {
+		os.WriteFile(env.DesktopPlist, []byte(`<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>`+
+			`<key>CFBundleShortVersionString</key><string>`+v+`</string></dict></plist>`), 0o600)
+	}
+	plist(fmt.Sprintf("%d.35363.1", desktop.TestedMajor))
+	if c := find(t, Desktop(env), "Desktop version"); !c.OK || c.Warn {
+		t.Fatalf("tested version: %+v", c)
+	}
+	plist("999.0.0")
+	c := find(t, Desktop(env), "Desktop version")
+	if c.OK || !c.Warn || !strings.Contains(c.Detail, "999.0.0 isn't tested yet") {
+		t.Fatalf("newer version: %+v", c)
+	}
+	if f := failed(Desktop(env)); len(f) != 0 {
+		t.Fatalf("a newer Desktop must only warn: %v", f)
+	}
+}

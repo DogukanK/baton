@@ -1,0 +1,455 @@
+// Package codeauth swaps Claude Code's Keychain credential and ~/.claude.json identity between accounts.
+package codeauth
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"os/signal"
+	"os/user"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/DogukanK/baton/internal/fsx"
+	"github.com/DogukanK/baton/internal/keychain"
+	"github.com/DogukanK/baton/internal/oauth"
+	"github.com/DogukanK/baton/internal/paths"
+	"github.com/DogukanK/baton/internal/state"
+)
+
+// codeServices: normal installs first, then managed installs.
+var codeServices = []string{"Claude Code-credentials", "Claude Code"}
+
+const batonService = "baton"
+
+// lockWait exceeds lockStale so a lock left by a dead process is always broken rather than timing out.
+var lockWait = lockStale + 15*time.Second
+
+var ErrForeignLogin = errors.New("Claude Code is logged in to a different account")
+
+type Live struct {
+	Key   state.AccountKey
+	Email string
+	Creds oauth.Creds
+}
+
+func macUser() string {
+	if u := os.Getenv("USER"); u != "" {
+		return u
+	}
+	if u, err := user.Current(); err == nil {
+		return u.Username
+	}
+	return ""
+}
+
+// readBlob returns Claude Code's credential blob, top-level keys kept as raw bytes, and the service it came from.
+func readBlob(kc keychain.Keychain) (service string, raw []byte, blob map[string]json.RawMessage, err error) {
+	for _, s := range codeServices {
+		raw, err = kc.Get(s, macUser())
+		if errors.Is(err, keychain.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return "", nil, nil, err
+		}
+		if err = json.Unmarshal(raw, &blob); err != nil {
+			return "", nil, nil, errors.New("Claude Code credential is not valid JSON")
+		}
+		return s, raw, blob, nil
+	}
+	return "", nil, nil, fmt.Errorf("Claude Code credential: %w", keychain.ErrNotFound)
+}
+
+func credsFromRaw(b []byte) (oauth.Creds, error) {
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil || m == nil {
+		return oauth.Creds{}, errors.New("claudeAiOauth is not a JSON object")
+	}
+	c := oauth.Creds{Raw: m}
+	c.AccessToken, _ = m["accessToken"].(string)
+	c.RefreshToken, _ = m["refreshToken"].(string)
+	exp, _ := m["expiresAt"].(float64)
+	c.ExpiresAt = int64(exp)
+	if c.RefreshToken == "" {
+		return oauth.Creds{}, errors.New("claudeAiOauth has no refreshToken")
+	}
+	return c, nil
+}
+
+// rawOf is the claudeAiOauth object for c: Raw with the token fields brought in line.
+func rawOf(c oauth.Creds) ([]byte, error) {
+	m := maps.Clone(c.Raw)
+	if m == nil {
+		m = map[string]any{}
+	}
+	m["accessToken"], m["refreshToken"], m["expiresAt"] = c.AccessToken, c.RefreshToken, c.ExpiresAt
+	return encode(m, false)
+}
+
+func readClaudeJSON() (map[string]json.RawMessage, os.FileMode, error) {
+	p := paths.ClaudeJSON()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil, 0, err
+	}
+	fi, err := os.Stat(p)
+	if err != nil {
+		return nil, 0, err
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, 0, fmt.Errorf("%s is not valid JSON", p)
+	}
+	return m, fi.Mode().Perm(), nil
+}
+
+// encode writes JSON without HTML escaping, so untouched raw values keep their bytes.
+func encode(v any, indent bool) ([]byte, error) {
+	var buf bytes.Buffer
+	e := json.NewEncoder(&buf)
+	e.SetEscapeHTML(false)
+	if indent {
+		e.SetIndent("", "  ")
+	}
+	if err := e.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+func ids(m map[string]any) (state.AccountKey, string) {
+	a, _ := m["accountUuid"].(string)
+	o, _ := m["organizationUuid"].(string)
+	e, _ := m["emailAddress"].(string)
+	return state.AccountKey{AccountUUID: a, OrgUUID: o}, e
+}
+
+// ReadLive returns the account Claude Code is logged in to and its credential.
+// Identity comes from ~/.claude.json; if the blob also names an account and it differs, that is ErrForeignLogin,
+// because filing those creds under either key could overwrite another account's saved login.
+func ReadLive(kc keychain.Keychain) (Live, error) {
+	_, _, blob, err := readBlob(kc)
+	if err != nil {
+		return Live{}, err
+	}
+	c, err := credsFromRaw(blob["claudeAiOauth"])
+	if err != nil {
+		return Live{}, err
+	}
+	cj, _, err := readClaudeJSON()
+	if err != nil {
+		return Live{}, err
+	}
+	var acct map[string]any
+	json.Unmarshal(cj["oauthAccount"], &acct)
+	key, email := ids(acct)
+	if key.AccountUUID == "" || key.OrgUUID == "" {
+		return Live{}, errors.New("~/.claude.json has no oauthAccount; log in to Claude Code first")
+	}
+	if a, _ := c.Raw["accountUuid"].(string); a != "" && a != key.AccountUUID {
+		return Live{}, fmt.Errorf("%w: Keychain credential and ~/.claude.json disagree on the account", ErrForeignLogin)
+	}
+	if o, _ := c.Raw["organizationUuid"].(string); o != "" && o != key.OrgUUID {
+		return Live{}, fmt.Errorf("%w: Keychain credential and ~/.claude.json disagree on the organization", ErrForeignLogin)
+	}
+	return Live{Key: key, Email: email, Creds: c}, nil
+}
+
+// LoginReadable reports whether Claude Code's Keychain credential can be read and holds a claudeAiOauth object.
+func LoginReadable(kc keychain.Keychain) error {
+	_, _, blob, err := readBlob(kc)
+	if err != nil {
+		return err
+	}
+	if _, ok := blob["claudeAiOauth"]; !ok {
+		return errors.New("Claude Code credential has no claudeAiOauth")
+	}
+	return nil
+}
+
+func batonAccount(key state.AccountKey) string { return key.AccountUUID + ":" + key.OrgUUID + ":code" }
+
+// SaveTo stores c as key's claudeAiOauth object in baton's Keychain item.
+func SaveTo(kc keychain.Keychain, key state.AccountKey, c oauth.Creds) error {
+	b, err := rawOf(c)
+	if err != nil {
+		return err
+	}
+	return kc.Set(batonService, batonAccount(key), b)
+}
+
+func Load(kc keychain.Keychain, key state.AccountKey) (oauth.Creds, error) {
+	b, err := kc.Get(batonService, batonAccount(key))
+	if err != nil {
+		return oauth.Creds{}, err
+	}
+	return credsFromRaw(b)
+}
+
+// ErrSwapInterrupted: a journal names a swap that died mid-way and the live credential matches neither side.
+var ErrSwapInterrupted = errors.New("codeauth: interrupted swap needs attention")
+
+// ErrJournalCleanup: the swap finished but its journal could not be removed. Treat the swap as done;
+// the leftover journal is cleared by the next Recover.
+var ErrJournalCleanup = errors.New("swap done; journal cleanup")
+
+// journal marks the window between the blob write and the ~/.claude.json write. No secrets: ToAccount is ids/emails/names.
+type journal struct {
+	From      state.AccountKey `json:"from"`
+	To        state.AccountKey `json:"to"`
+	ToAccount map[string]any   `json:"toAccount"`
+	StartedAt time.Time        `json:"startedAt"`
+}
+
+func journalPath() string { return filepath.Join(paths.Home(), "swap-journal.json") }
+
+func writeJournal(j journal) error {
+	if err := os.MkdirAll(paths.Home(), 0o700); err != nil {
+		return err
+	}
+	b, err := json.Marshal(j)
+	if err != nil {
+		return err
+	}
+	return fsx.WriteFileAtomic(journalPath(), b, 0o600)
+}
+
+// HoldSignals stops SIGINT/SIGTERM from terminating the process until the returned func runs, then re-sends
+// them so default termination (or the caller's handler) happens. It touches no other Notify registration;
+// those still see the signal when it arrives, and again when it is re-sent.
+func HoldSignals() (release func()) {
+	ch := make(chan os.Signal, 2)
+	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+	return func() {
+		signal.Stop(ch)
+		for {
+			select {
+			case sig := <-ch:
+				syscall.Kill(os.Getpid(), sig.(syscall.Signal))
+			default:
+				return
+			}
+		}
+	}
+}
+
+func lockCredentials() (release func(), err error) {
+	home := filepath.Clean(paths.ClaudeHome())
+	var rels []func()
+	release = func() {
+		for i := len(rels) - 1; i >= 0; i-- {
+			rels[i]()
+		}
+	}
+	for _, l := range []string{filepath.Join(home, ".oauth_refresh.lock"), home + ".lock"} {
+		r, err := AcquireProperLock(l, lockWait)
+		if err != nil {
+			release()
+			return nil, fmt.Errorf("%s: %w", filepath.Base(l), err)
+		}
+		rels = append(rels, r)
+	}
+	return release, nil
+}
+
+// Recover finishes or clears a swap that was interrupted between the credential write and the ~/.claude.json write.
+func Recover(kc keychain.Keychain) error {
+	if _, err := os.Stat(journalPath()); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	release, err := lockCredentials()
+	if err != nil {
+		return fmt.Errorf("recover: %w", err)
+	}
+	defer release()
+	return recoverLocked(kc)
+}
+
+// recoverLocked expects the credential locks held (they are not reentrant).
+func recoverLocked(kc keychain.Keychain) error {
+	b, err := os.ReadFile(journalPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var j journal
+	if err := json.Unmarshal(b, &j); err != nil {
+		return fmt.Errorf("%w: unreadable journal", ErrSwapInterrupted)
+	}
+	_, _, blob, err := readBlob(kc)
+	if err != nil {
+		return err
+	}
+	live, err := credsFromRaw(blob["claudeAiOauth"])
+	if err != nil {
+		return err
+	}
+	is := func(k state.AccountKey) bool {
+		c, err := Load(kc, k)
+		return err == nil && c.RefreshToken == live.RefreshToken && c.AccessToken == live.AccessToken
+	}
+	switch {
+	case is(j.To):
+		if k, _ := ids(j.ToAccount); k != j.To {
+			return fmt.Errorf("%w: journal toAccount does not match its target", ErrSwapInterrupted)
+		}
+		acct, err := encode(j.ToAccount, false)
+		if err != nil {
+			return err
+		}
+		if err := writeOAuthAccount(acct); err != nil {
+			return fmt.Errorf("recover: update ~/.claude.json: %w", err)
+		}
+	case is(j.From): // blob never changed, or was rolled back: nothing to finish
+	default:
+		// Claude Code refreshed the token since; once ~/.claude.json names the target (a /login did it) the swap is done
+		acct, err := ReadOAuthAccount()
+		if k, _ := ids(acct); err != nil || k != j.To {
+			return ErrSwapInterrupted
+		}
+	}
+	return os.Remove(journalPath())
+}
+
+// DropJournal deletes an interrupted swap's journal, for a caller that has checked by other means which account
+// Claude Code is on. A missing journal is fine.
+func DropJournal() error {
+	if err := os.Remove(journalPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// Swap moves Claude Code from account `from` to `to`, holding Claude Code's refresh locks so a token
+// rotation can't land between saving from's credential and installing to's.
+func Swap(kc keychain.Keychain, from, to state.AccountKey, toAccount map[string]any) error {
+	if k, _ := ids(toAccount); k != to {
+		return errors.New("swap: target oauthAccount does not match the target account")
+	}
+	toAcctRaw, err := encode(toAccount, false)
+	if err != nil {
+		return err
+	}
+	release, err := lockCredentials() // Ctrl-C still works here: nothing has changed yet
+	if err != nil {
+		return fmt.Errorf("swap: %w", err)
+	}
+	// Ctrl-C or a TERM must not kill us between the credential write and the ~/.claude.json write.
+	// Locks are released before a held signal is re-sent.
+	hold := HoldSignals()
+	defer func() { release(); hold() }()
+	if err := recoverLocked(kc); err != nil {
+		return err
+	}
+
+	toCreds, err := Load(kc, to)
+	if err != nil {
+		return fmt.Errorf("swap: no saved Claude Code login for target: %w", err)
+	}
+	toRaw, err := rawOf(toCreds)
+	if err != nil {
+		return err
+	}
+	// Read after the locks: any refresh that was in flight has landed.
+	live, err := ReadLive(kc)
+	if err != nil {
+		return err
+	}
+	if live.Key != from {
+		return ErrForeignLogin
+	}
+	if err := SaveTo(kc, from, live.Creds); err != nil {
+		return fmt.Errorf("swap: save current login: %w", err)
+	}
+
+	service, origBlob, blob, err := readBlob(kc)
+	if err != nil {
+		return err
+	}
+	blob["claudeAiOauth"] = toRaw
+	newBlob, err := encode(blob, false)
+	if err != nil {
+		return err
+	}
+	if err := writeJournal(journal{From: from, To: to, ToAccount: toAccount, StartedAt: time.Now()}); err != nil {
+		return fmt.Errorf("swap: write journal: %w", err)
+	}
+	if err := kc.Set(service, macUser(), newBlob); err != nil {
+		// Set restores the previous value on failure; recoverLocked clears the journal once the blob is from's again.
+		return errors.Join(fmt.Errorf("swap: write Claude Code credential: %w", err), recoverLocked(kc))
+	}
+
+	if err := writeOAuthAccount(toAcctRaw); err != nil {
+		// Put the old credential back so the blob and ~/.claude.json keep naming the same account.
+		if rerr := kc.Set(service, macUser(), origBlob); rerr != nil {
+			return errors.Join(fmt.Errorf("swap: update ~/.claude.json: %w", err),
+				fmt.Errorf("swap: restore Claude Code credential (journal kept for Recover): %w", rerr))
+		}
+		os.Remove(journalPath())
+		return fmt.Errorf("swap: update ~/.claude.json: %w", err)
+	}
+	if err := os.Remove(journalPath()); err != nil {
+		return fmt.Errorf("%w: %w", ErrJournalCleanup, err)
+	}
+	return nil
+}
+
+func writeOAuthAccount(acct json.RawMessage) error {
+	release, err := AcquireProperLock(paths.ClaudeJSON()+".lock", lockWait)
+	if err != nil {
+		return err
+	}
+	defer release()
+	cj, perm, err := readClaudeJSON() // re-read under the lock; Claude Code writes this file often
+	if err != nil {
+		return err
+	}
+	cj["oauthAccount"] = acct
+	b, err := encode(cj, true)
+	if err != nil {
+		return err
+	}
+	return fsx.WriteFileAtomic(paths.ClaudeJSON(), append(b, '\n'), perm)
+}
+
+// ReadOAuthAccount returns the live oauthAccount object from ~/.claude.json (ids, emails, names; no tokens).
+func ReadOAuthAccount() (map[string]any, error) {
+	cj, _, err := readClaudeJSON()
+	if err != nil {
+		return nil, err
+	}
+	var acct map[string]any
+	if err := json.Unmarshal(cj["oauthAccount"], &acct); err != nil || acct == nil {
+		return nil, errors.New("~/.claude.json has no oauthAccount")
+	}
+	return acct, nil
+}
+
+// BackupLive copies Claude Code's whole live credential blob to baton's Keychain under the given account name.
+func BackupLive(kc keychain.Keychain, account string) error {
+	_, raw, _, err := readBlob(kc)
+	if err != nil {
+		return err
+	}
+	return kc.Set(batonService, account, raw)
+}
+
+// Forget deletes key's saved credential; an absent item is fine.
+func Forget(kc keychain.Keychain, key state.AccountKey) error {
+	return ForgetItem(kc, batonAccount(key))
+}
+
+// ForgetItem deletes one of baton's own Keychain items by account name; an absent item is fine.
+func ForgetItem(kc keychain.Keychain, account string) error {
+	if err := kc.Delete(batonService, account); err != nil && !errors.Is(err, keychain.ErrNotFound) {
+		return err
+	}
+	return nil
+}

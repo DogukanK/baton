@@ -1,0 +1,197 @@
+package app
+
+import (
+	"context"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/DogukanK/baton/internal/chats"
+	"github.com/DogukanK/baton/internal/desktop"
+	"github.com/DogukanK/baton/internal/state"
+)
+
+const (
+	chatLabelMax = 50
+	menuChatShow = 10 * time.Minute
+)
+
+// MenuChats lists from's chats for the menu without polling claude.ai: it fetches only when asked (WantChats, or a
+// handoff offered after a Desktop switch), then shows that list for menuChatShow. ok is false when nothing was
+// asked for and nothing fresh is cached; the menu then offers "Load recent chats".
+func (a *App) MenuChats(ctx context.Context, from state.AccountKey) (convs []chats.Conversation, ok bool, err error) {
+	a.mu.Lock()
+	want := a.wantChats
+	a.wantChats = false
+	a.mu.Unlock()
+	if want {
+		convs, err = a.RecentChats(ctx, from)
+		return convs, true, err
+	}
+	if e, cached := a.cachedChats(from); cached && time.Since(e.at) < menuChatShow {
+		return e.convs, true, e.err
+	}
+	return nil, false, nil
+}
+
+// WantChats makes the next menu build fetch the recent chats.
+func (a *App) WantChats() {
+	a.mu.Lock()
+	a.wantChats = true
+	a.mu.Unlock()
+}
+
+// shortName is the alias, else the local part of the email.
+func shortName(alias, email string) string {
+	if alias != "" {
+		return alias
+	}
+	name, _, _ := strings.Cut(email, "@")
+	return name
+}
+
+func RowName(r Row) string { return shortName(r.Alias, r.Email) }
+
+// AccountName is RowName for a saved account.
+func AccountName(x state.Account) string { return shortName(x.Alias, x.Email) }
+
+// AddedText is the notification after the menu adds an account.
+func AddedText(x state.Account) string {
+	if !x.HasDesktop {
+		return "Added " + AccountName(x) + " for Claude Code. Claude Desktop is on another account, so its login wasn't saved: sign Desktop in to this account and pick Add again."
+	}
+	return "Added " + AccountName(x) + ". To add another, log in to Claude Code with it, then pick Add again."
+}
+
+// MenuTitle is the menu bar text: the active account and its 5h usage, "baton" when none is active,
+// and "" when there are no accounts (the icon shows instead).
+func MenuTitle(rows []Row) string {
+	if len(rows) == 0 {
+		return ""
+	}
+	for _, r := range rows {
+		if !r.Active {
+			continue
+		}
+		if r.Usage != nil && r.Usage.FiveHour != nil {
+			return RowName(r) + " " + pctLabel(r.Usage.FiveHour.Pct)
+		}
+		return RowName(r)
+	}
+	return "baton"
+}
+
+// StatusLine is `baton statusline`'s text: `baton: personal 5h 42%` for the active Code account, or "" when
+// none is active.
+func StatusLine(rows []Row) string {
+	for _, r := range rows {
+		if !r.Active {
+			continue
+		}
+		if r.Usage != nil && r.Usage.FiveHour != nil {
+			return "baton: " + RowName(r) + " 5h " + pctLabel(r.Usage.FiveHour.Pct)
+		}
+		return "baton: " + RowName(r)
+	}
+	return ""
+}
+
+// RowLabel renders an account row: `✓ work  5h 2% · 7d 2%`. Inactive rows get an em space for the mark.
+func RowLabel(r Row) string {
+	mark := " "
+	if r.Active {
+		mark = "✓"
+	}
+	line := mark + " " + RowName(r)
+	if ws := windowLabels(r.Usage, func(name string, w *state.Window) string {
+		return name + " " + pctLabel(w.Pct)
+	}); ws != "" {
+		line += "  " + ws
+	}
+	var flags []string
+	if r.Disabled {
+		flags = append(flags, "auto-switch off")
+	}
+	if r.Unhealthy {
+		flags = append(flags, "needs sign-in")
+	} else if r.Stale != "" {
+		flags = append(flags, r.Stale)
+	}
+	if len(flags) > 0 {
+		line += "  " + strings.Join(flags, " · ")
+	}
+	return line
+}
+
+// ResetsLabel renders `Resets: 5h in 4h 45m · 7d in 6d 18h`, or "" when no reset time is known.
+func ResetsLabel(u *state.Usage, now time.Time) string {
+	ws := windowLabels(u, func(name string, w *state.Window) string {
+		if !w.ResetsAt.After(now) { // unknown, or already passed
+			return ""
+		}
+		return name + " in " + countdown(w.ResetsAt.Sub(now))
+	})
+	if ws == "" {
+		return ""
+	}
+	return "Resets: " + ws
+}
+
+// DesktopPausedLabel is the menu note shown while a failed doctor check pauses Desktop switching, or while an
+// untested Desktop version (untested, from DesktopUntested) pauses automatic Desktop switching; else "".
+func DesktopPausedLabel(st state.State, untested string) string {
+	switch {
+	case st.DesktopDisabled:
+		return "Desktop switching paused: the " + st.DesktopDisabledReason + " check failed. Run doctor."
+	case untested != "":
+		return "Automatic Desktop switching paused: " + untested
+	}
+	return ""
+}
+
+// ChatLabel renders a handoff chat as `Name · Dec 4`, shortening long names.
+func ChatLabel(c chats.Conversation) string {
+	name := strings.TrimSpace(c.Name)
+	if name == "" {
+		name = "Untitled chat"
+	}
+	if r := []rune(name); len(r) > chatLabelMax {
+		name = strings.TrimSpace(string(r[:chatLabelMax-1])) + "…"
+	}
+	return name + " · " + c.UpdatedAt.Local().Format("Jan 2")
+}
+
+// HandoffSource is the account whose chats the menu offers: the one offered after the last Desktop switch,
+// else the other account whose Desktop snapshot was saved most recently.
+func (a *App) HandoffSource() (state.AccountKey, bool) {
+	if !a.chatHandoffOn() {
+		return state.AccountKey{}, false
+	}
+	if k, ok := a.HandoffOffer(); ok {
+		return k, true
+	}
+	accts, err := a.Store.Accounts()
+	if err != nil {
+		return state.AccountKey{}, false
+	}
+	st, err := a.Store.State()
+	if err != nil {
+		return state.AccountKey{}, false
+	}
+	var best state.AccountKey
+	var newest time.Time
+	for _, x := range accts {
+		uuid := x.Key.AccountUUID
+		if (st.ActiveDesktop != nil && uuid == st.ActiveDesktop.AccountUUID) || !desktop.HasSnapshot(uuid) {
+			continue
+		}
+		dir, err := desktop.SnapshotDir(uuid)
+		if err != nil {
+			continue
+		}
+		if fi, err := os.Stat(dir); err == nil && fi.ModTime().After(newest) {
+			best, newest = x.Key, fi.ModTime()
+		}
+	}
+	return best, !newest.IsZero()
+}

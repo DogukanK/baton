@@ -1,0 +1,220 @@
+// Package state is baton's on-disk store under ~/.baton (accounts, state, usage, settings).
+package state
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/DogukanK/baton/internal/fsx"
+	"github.com/DogukanK/baton/internal/paths"
+)
+
+// AccountKey identifies an account: (accountUuid, orgUuid). Serializes as "<account>:<org>".
+type AccountKey struct{ AccountUUID, OrgUUID string }
+
+func (k AccountKey) MarshalText() ([]byte, error) {
+	return []byte(k.AccountUUID + ":" + k.OrgUUID), nil
+}
+
+func (k *AccountKey) UnmarshalText(b []byte) error {
+	a, o, ok := strings.Cut(string(b), ":")
+	if !ok {
+		return fmt.Errorf("bad account key %q", b)
+	}
+	k.AccountUUID, k.OrgUUID = a, o
+	return nil
+}
+
+type Account struct {
+	Slot            int            `json:"slot"`
+	Key             AccountKey     `json:"key"`
+	Email           string         `json:"email"`
+	OrgName         string         `json:"orgName"`
+	Alias           string         `json:"alias"`
+	Disabled        bool           `json:"disabled"`
+	HasCode         bool           `json:"hasCode"`
+	HasDesktop      bool           `json:"hasDesktop"`
+	Unhealthy       bool           `json:"unhealthy"`
+	RefreshFailures int            `json:"refreshFailures"`
+	OAuthAccount    map[string]any `json:"oauthAccount,omitempty"` // ids/emails/names from ~/.claude.json, never tokens
+}
+
+type Window struct {
+	Pct      float64   `json:"pct"`
+	ResetsAt time.Time `json:"resetsAt"`
+}
+
+type Usage struct {
+	FiveHour  *Window   `json:"fiveHour,omitempty"`
+	SevenDay  *Window   `json:"sevenDay,omitempty"`
+	Limited   bool      `json:"limited"`
+	FetchedAt time.Time `json:"fetchedAt"`
+	HitUntil  time.Time `json:"hitUntil,omitempty"` // Claude Code reported a limit: full until then, whatever readings say
+	Err       string    `json:"err,omitempty"`
+	// ReadFailed: Err came from the usage request itself (429, 5xx, offline) while the saved login worked, so the
+	// last numbers are only old, not untrustworthy
+	ReadFailed bool `json:"readFailed,omitempty"`
+}
+
+type State struct {
+	ActiveCode            *AccountKey `json:"activeCode,omitempty"`
+	ActiveDesktop         *AccountKey `json:"activeDesktop,omitempty"`
+	PendingDesktop        *AccountKey `json:"pendingDesktop,omitempty"`
+	PendingReason         string      `json:"pendingReason,omitempty"`
+	PendingSince          time.Time   `json:"pendingSince"`              // when PendingDesktop was set: the notice period runs from here
+	PostponedUntil        time.Time   `json:"postponedUntil"`            // the user postponed the pending Desktop switch until then
+	PendingManual         bool        `json:"pendingManual,omitempty"`   // the user asked for the pending switch: Desktop needn't wait for its account to run out
+	NoticeSince           time.Time   `json:"noticeSince"`               // when the user was told Desktop would restart: the notice runs from here
+	RelaunchDesktop       bool        `json:"relaunchDesktop,omitempty"` // baton quit Desktop for a switch and owes it a relaunch
+	LastSwitch            time.Time   `json:"lastSwitch"`
+	DesktopBackoffUntil   time.Time   `json:"desktopBackoffUntil"`
+	AutoSwitch            bool        `json:"autoSwitch"`
+	NotifiedAllExhausted  bool        `json:"notifiedAllExhausted"`
+	DesktopDisabled       bool        `json:"desktopDisabled"`
+	DesktopDisabledReason string      `json:"desktopDisabledReason,omitempty"`
+	WarnedAccount         *AccountKey `json:"warnedAccount,omitempty"` // the active account baton last warned was nearly full
+	WarnedUntil           time.Time   `json:"warnedUntil"`             // until that warning's window resets
+	UpdateCheckedAt       time.Time   `json:"updateCheckedAt"`         // last check for a baton update
+	UpdateVersion         string      `json:"updateVersion,omitempty"` // newer release that check found, like "1.2.3"
+}
+
+type Settings struct {
+	ThresholdPct, HysteresisPct    float64
+	Cooldown, PollEvery, InputIdle time.Duration
+	Strategy                       string
+	ChatHandoff                    bool // off by default: it reads claude.ai's undocumented API
+}
+
+// ClearPending drops the pending Desktop switch and everything that times it.
+func (st *State) ClearPending() {
+	st.PendingDesktop, st.PendingReason, st.PendingSince, st.PostponedUntil, st.PendingManual = nil, "", time.Time{}, time.Time{}, false
+	st.NoticeSince = time.Time{}
+}
+
+// settingsFile stores durations as readable strings like "5m0s".
+type settingsFile struct {
+	ThresholdPct  float64 `json:"thresholdPct"`
+	HysteresisPct float64 `json:"hysteresisPct"`
+	Cooldown      string  `json:"cooldown"`
+	PollEvery     string  `json:"pollEvery"`
+	InputIdle     string  `json:"inputIdle"`
+	Strategy      string  `json:"strategy"`
+	ChatHandoff   bool    `json:"chatHandoff"`
+}
+
+func defaultSettings() Settings {
+	return Settings{95, 10, 5 * time.Minute, 60 * time.Second, 60 * time.Second, "best", false}
+}
+
+type Store struct{ dir string }
+
+// Open creates the baton home (0700) if needed.
+func Open() (*Store, error) {
+	dir := paths.Home()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return nil, err
+	}
+	return &Store{dir: dir}, nil
+}
+
+// load reads name into v; a missing file leaves v untouched.
+func (s *Store) load(name string, v any) error {
+	b, err := os.ReadFile(filepath.Join(s.dir, name))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(b, v); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	return nil
+}
+
+func (s *Store) save(name string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return fsx.WriteFileAtomic(filepath.Join(s.dir, name), b, 0o600)
+}
+
+func (s *Store) Accounts() (a []Account, err error) { err = s.load("accounts.json", &a); return }
+func (s *Store) SaveAccounts(a []Account) error     { return s.save("accounts.json", a) }
+
+func (s *Store) State() (st State, err error) { err = s.load("state.json", &st); return }
+func (s *Store) SaveState(st State) error     { return s.save("state.json", st) }
+
+func (s *Store) Usage() (u map[AccountKey]Usage, err error) {
+	err = s.load("usage.json", &u)
+	if u == nil {
+		u = map[AccountKey]Usage{}
+	}
+	return
+}
+func (s *Store) SaveUsage(u map[AccountKey]Usage) error { return s.save("usage.json", u) }
+
+func (s *Store) Settings() (Settings, error) {
+	d := defaultSettings()
+	f := settingsFile{d.ThresholdPct, d.HysteresisPct, d.Cooldown.String(), d.PollEvery.String(), d.InputIdle.String(), d.Strategy, d.ChatHandoff}
+	if err := s.load("settings.json", &f); err != nil {
+		return d, err
+	}
+	out := Settings{ThresholdPct: f.ThresholdPct, HysteresisPct: f.HysteresisPct, Strategy: f.Strategy, ChatHandoff: f.ChatHandoff}
+	for _, p := range []struct {
+		src string
+		dst *time.Duration
+	}{{f.Cooldown, &out.Cooldown}, {f.PollEvery, &out.PollEvery}, {f.InputIdle, &out.InputIdle}} {
+		v, err := time.ParseDuration(p.src)
+		if err != nil {
+			return d, fmt.Errorf("settings.json: %w", err)
+		}
+		*p.dst = v
+	}
+	return out, nil
+}
+
+func (s *Store) SaveSettings(v Settings) error {
+	return s.save("settings.json", settingsFile{v.ThresholdPct, v.HysteresisPct,
+		v.Cooldown.String(), v.PollEvery.String(), v.InputIdle.String(), v.Strategy, v.ChatHandoff})
+}
+
+// Find matches in three passes: slot number, then email (case-insensitive), then alias (exact).
+func (s *Store) Find(query string) (Account, error) {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return Account{}, errors.New("empty account query")
+	}
+	accts, err := s.Accounts()
+	if err != nil {
+		return Account{}, err
+	}
+	if n, err := strconv.Atoi(query); err == nil {
+		for _, a := range accts {
+			if a.Slot == n {
+				return a, nil
+			}
+		}
+	}
+	for _, a := range accts {
+		if strings.EqualFold(a.Email, query) {
+			return a, nil
+		}
+	}
+	for _, a := range accts {
+		if a.Alias == query {
+			return a, nil
+		}
+	}
+	return Account{}, fmt.Errorf("no account matches %q", query)
+}

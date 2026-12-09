@@ -1,0 +1,57 @@
+# Security policy
+
+baton handles Claude logins: OAuth tokens, Desktop session cookies, and the Keychain items that hold them. A bug here can leak a login or sign you out, so security reports are welcome and taken seriously.
+
+## Reporting a vulnerability
+
+Please report privately. Don't open a public issue.
+
+Use GitHub's private reporting: the **Security** tab of this repository, then **Report a vulnerability**. If you can't use GitHub, email the `security` mailbox at the domain `kurnaz.dev` (written this way to keep it away from spam bots). Include:
+
+- what an attacker can do, and what they need first (local user, another app, network position)
+- steps to reproduce, or a proof of concept
+- the baton version (`baton version`) and macOS version
+
+You'll get an answer within 7 days. Once a fix ships, the advisory is published with credit to you unless you'd rather stay anonymous.
+
+## Verifying a download
+
+Every release is built, signed and notarized by the Release workflow in this repository. To check a file you downloaded:
+
+```sh
+shasum -a 256 -c --ignore-missing SHA256SUMS                 # matches the release's checksums
+gh attestation verify baton-X.Y.Z.dmg --repo DogukanK/baton   # was built by this repository's workflow
+spctl -a -vv /Applications/baton.app                          # notarized Developer ID, team HTT6RU8WU4
+```
+
+## Supported versions
+
+Only the latest release gets security fixes. The app updates itself, so staying current is one click.
+
+## What baton touches
+
+What's in scope, so you know where to look:
+
+| Data | Where it lives | Who can read it |
+|---|---|---|
+| Claude Code OAuth tokens, one per saved account | login Keychain, service `baton` | your user, through `/usr/bin/security` |
+| Claude Desktop login snapshots (cookies, local storage) | `~/.baton/desktop/<account>/`, mode 0700 | your user |
+| Backup of the Claude Code login taken on the first `baton add` | login Keychain, service `baton`, item `backup:<time>` | your user, through `/usr/bin/security` |
+| Backups of Claude Desktop's login (cookies, local storage): one on the first `baton add`, and one before baton replaces a Desktop login it has no snapshot of | `~/.baton/backups/<time>/desktop/` and `~/.baton/backups/<time>-unsaved-<account>/`. Unsaved ones are deleted after 30 days | your user |
+| Usage readings, settings, state | `~/.baton/*.json` | your user |
+| Chat handoff text | `~/.baton/handoff/<chat>.md`, mode 0600, and the clipboard | your user and any app that reads the clipboard |
+| Log | `~/.baton/baton.log` | your user. It holds ids and error texts, never tokens, cookies, emails or chat text |
+
+`baton uninstall --purge` deletes all of it: `~/.baton`, the saved logins and the `backup:<time>` items in the Keychain.
+
+Network access:
+
+- `api.anthropic.com` and `platform.claude.com`, with each account's own OAuth token, to read usage and refresh tokens. Redirects are never followed.
+- `claude.ai`, GET only and only with chat handoff turned on, to read your own chats with Desktop's saved cookies. A transport-level guard refuses any other HTTP method.
+- `api.github.com`, `github.com`, and the `githubusercontent.com` hosts GitHub serves release files from, GET only, to check for and download updates. A download is installed only if it is signed with baton's Developer ID and notarized by Apple: `codesign --verify --deep --strict` passes, the team is baton's, and `spctl` accepts it as a notarized Developer ID app. The app's own version must also match the release tag and be newer than the running baton, so an old build can't be passed off as a new release. Otherwise it is deleted and the installed app stays.
+
+## Out of scope
+
+- Anything that requires an attacker who already runs code as your user. That user can read your Keychain and files anyway.
+- Anthropic's own services, Claude Code or Claude Desktop. Report those to Anthropic.
+- baton breaking after a Claude update. That's a bug, not a vulnerability; open a normal issue.

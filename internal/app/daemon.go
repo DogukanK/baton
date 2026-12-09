@@ -1,0 +1,748 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"math"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/DogukanK/baton/internal/codeauth"
+	"github.com/DogukanK/baton/internal/doctor"
+	"github.com/DogukanK/baton/internal/engine"
+	"github.com/DogukanK/baton/internal/keychain"
+	"github.com/DogukanK/baton/internal/oauth"
+	"github.com/DogukanK/baton/internal/paths"
+	"github.com/DogukanK/baton/internal/state"
+)
+
+const (
+	pollConcurrency = 3
+	unhealthyAfter  = 3
+	logCap          = 1 << 20
+
+	usageEvery   = 3 * time.Minute // per account, whatever the tick
+	hotEvery     = time.Minute     // the active Code account while its last reading is at or over hotPct
+	hotPct       = 80
+	tickSlack    = 10 * time.Second // the tick's jitter: a 60 s interval must not skip a 50 s tick
+	backoffFirst = 2 * time.Minute  // HTTP 429 without Retry-After: doubles up to backoffMax
+	backoffMax   = 30 * time.Minute
+	staleAfter   = 30 * time.Minute // a 429 keeps the last good reading usable while it is younger than this
+)
+
+// fetchSched is one account's usage schedule, in memory only.
+type fetchSched struct {
+	at, until time.Time     // last usage attempt; no attempt before until (HTTP 429)
+	backoff   time.Duration // last 429 wait without Retry-After; 0 after a success
+}
+
+var (
+	ErrDaemonRunning = errors.New("baton is already running.")
+	errSignInAgain   = errors.New("needs to sign in again")
+)
+
+// Frontend is the menu bar. Run owns the calling (main) goroutine until the user quits or ctx ends;
+// Refresh is called from the poll goroutine after each tick.
+type Frontend interface {
+	Run(ctx context.Context)
+	Refresh()
+}
+
+// RunDaemon holds daemon.lock for its whole life, polls in the background and runs fe on the calling goroutine.
+// It returns ErrDaemonRunning when another daemon holds the lock.
+func (a *App) RunDaemon(ctx context.Context, fe Frontend) error {
+	unlock, ok, err := a.Store.TryLock("daemon.lock")
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrDaemonRunning
+	}
+	defer unlock()
+	a.LogToFile()
+	a.logf("daemon started")
+	if err := a.checkDesktop(); err != nil {
+		a.logf("desktop checks: %v", err)
+	}
+	if err := pruneUnsavedBackups(a.clock()); err != nil {
+		a.logf("prune old Desktop login backups: %v", err)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.loop(ctx, fe.Refresh)
+	}()
+	fe.Run(ctx)
+	cancel()
+	<-done // a switch in progress finishes before the process exits
+	a.logf("daemon stopped")
+	return nil
+}
+
+// checkDesktop runs the doctor's Desktop checks at daemon start and before every Desktop switch: a failure
+// pauses Desktop switching (Claude Code keeps switching), and a pass clears the pause. State is written only
+// when the outcome changes.
+func (a *App) checkDesktop() error {
+	reason, detail := "", ""
+	for _, c := range doctor.Desktop(a.DoctorEnv()) {
+		if !c.OK && !c.Warn {
+			reason, detail = c.Name, c.Detail
+			break
+		}
+	}
+	st, err := a.Store.State()
+	if err != nil {
+		return err
+	}
+	if st.DesktopDisabled == (reason != "") && st.DesktopDisabledReason == reason {
+		return nil
+	}
+	if reason != "" {
+		a.logf("Desktop switching paused: %s: %s", reason, detail)
+	} else {
+		a.logf("Desktop switching resumed")
+	}
+	return a.updateState(func(s *state.State) { s.DesktopDisabled, s.DesktopDisabledReason = reason != "", reason })
+}
+
+func (a *App) loop(ctx context.Context, refresh func()) {
+	for {
+		a.ticking.Lock()
+		if err := a.Tick(ctx); err != nil && ctx.Err() == nil {
+			a.logf("tick: %v", err)
+		}
+		a.ticking.Unlock()
+		a.autoCheckUpdate(ctx)
+		refresh()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(a.pollEvery() - tickSlack + rand.N(2*tickSlack)):
+		}
+	}
+}
+
+// minPollEvery keeps a small pollEvery setting from polling faster than the tick's jitter allows.
+const minPollEvery = 20 * time.Second
+
+// pollEvery is the tick interval: the setting, at least minPollEvery, or a minute when unset or unreadable.
+func (a *App) pollEvery() time.Duration {
+	if set, err := a.Store.Settings(); err == nil && set.PollEvery > 0 {
+		return max(set.PollEvery, minPollEvery)
+	}
+	return time.Minute
+}
+
+type pollResult struct {
+	key     state.AccountKey
+	usage   state.Usage
+	err     error // no reading this time: keep the last numbers and record the error
+	keep    bool  // nothing to read (the live token expired): keep the last reading as is
+	dead    bool  // the saved refresh token was rejected
+	readErr bool  // err came from the usage request, not from the login
+	healthy bool  // the account's token was accepted
+}
+
+// Tick is one poll: fresh usage for every enabled account that is due, then the auto-switch decision and a
+// Desktop attempt.
+func (a *App) Tick(ctx context.Context) error {
+	a.followLive()
+	accts, err := a.Store.Accounts()
+	if err != nil {
+		return err
+	}
+	st, err := a.Store.State()
+	if err != nil {
+		return err
+	}
+	us, err := a.Store.Usage()
+	if err != nil {
+		return err
+	}
+	now := a.clock()
+	results := make([]pollResult, len(accts))
+	sem := make(chan struct{}, pollConcurrency)
+	var wg sync.WaitGroup
+	for i, x := range accts {
+		active := st.ActiveCode != nil && *st.ActiveCode == x.Key
+		if (x.Disabled && !active) || !x.HasCode { // the active account is read even if disabled: it may need leaving
+			continue
+		}
+		if !a.due(x.Key, us[x.Key], active, now) {
+			if err := a.saveUnsaved(x.Key); err != nil { // a rotated token must not wait for the next fetch
+				a.logf("account %s: %v", x.Key.AccountUUID, err)
+			}
+			continue
+		}
+		wg.Go(func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			results[i] = a.poll(ctx, x.Key, active, x.Unhealthy)
+		})
+	}
+	wg.Wait()
+	a.schedule(results, now)
+	sick, err := a.saveReadings(results, now)
+	if err != nil {
+		return err
+	}
+	for _, k := range sick {
+		a.logf("account %s needs to sign in again", k.AccountUUID)
+		a.notify(a.displayName(k) + " needs to sign in again. Run baton add after logging in.")
+	}
+	return a.autoSwitch(ctx)
+}
+
+// followLive makes ActiveCode name the account Claude Code is really on. It finishes a switch that a crash cut
+// off, and follows a /login the user ran inside Claude Code. Without it baton would refresh (rotate) the token
+// Claude Code holds, mark the wrong account full and fail every switch. An account baton doesn't know changes
+// nothing: there is no saved login to manage.
+func (a *App) followLive() {
+	// Under the store lock, taken first: a switch holds it from its first read to its last write, so the login
+	// read below can't be one a switch is about to replace. Store lock, then Claude Code's: switchCode's order.
+	unlock, err := a.Store.Lock()
+	if err != nil {
+		a.logf("check Claude Code's login: %v", err)
+		return
+	}
+	defer unlock()
+	rerr := codeauth.Recover(a.KC)
+	if msg := fmt.Sprint(rerr); rerr != nil && msg != a.lastRecoverErr { // a stuck journal would log every tick
+		a.logf("check Claude Code's login: %v", rerr)
+	}
+	a.lastRecoverErr = ""
+	if rerr != nil {
+		a.lastRecoverErr = fmt.Sprint(rerr)
+		return
+	}
+	live, err := codeauth.ReadLive(a.KC)
+	if err != nil {
+		return // logged out or unreadable: poll reports it
+	}
+	st, err := a.Store.State()
+	if err != nil || (st.ActiveCode != nil && *st.ActiveCode == live.Key) {
+		return
+	}
+	accts, err := a.Store.Accounts()
+	if err != nil || !slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key == live.Key && x.HasCode }) {
+		return
+	}
+	k := live.Key
+	st.ActiveCode = &k
+	if err := a.Store.SaveState(st); err != nil {
+		a.logf("check Claude Code's login: %v", err)
+		return
+	}
+	a.logf("Claude Code is on account %s: baton follows it", k.AccountUUID)
+}
+
+func (a *App) clock() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
+}
+
+// due reports whether k's usage should be fetched now. Before the first attempt (daemon start) the stored
+// reading's age counts, so restarts don't fetch fresh readings again.
+func (a *App) due(k state.AccountKey, u state.Usage, active bool, now time.Time) bool {
+	a.mu.Lock()
+	f, ok := a.fetch[k]
+	a.mu.Unlock()
+	if !ok {
+		f.at = u.FetchedAt
+	}
+	every := usageEvery
+	if active && ((u.FiveHour != nil && u.FiveHour.Pct >= hotPct) || (u.SevenDay != nil && u.SevenDay.Pct >= hotPct)) {
+		every = hotEvery
+	}
+	return !now.Before(f.until) && now.Sub(f.at) >= every-tickSlack
+}
+
+// schedule records each usage attempt. A 429 waits Retry-After, or else a backoff of 2 min doubling to 30 min;
+// a success resets the backoff.
+func (a *App) schedule(rs []pollResult, now time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.fetch == nil {
+		a.fetch = map[state.AccountKey]fetchSched{}
+	}
+	for _, r := range rs {
+		if r.key == (state.AccountKey{}) || r.keep { // not polled, or nothing was asked
+			continue
+		}
+		f := a.fetch[r.key]
+		f.at = now
+		if rl, ok := errors.AsType[oauth.RateLimitedError](r.err); ok {
+			wait := rl.RetryAfter
+			if wait <= 0 {
+				f.backoff = min(max(2*f.backoff, backoffFirst), backoffMax)
+				wait = f.backoff
+			}
+			f.until = now.Add(wait)
+			a.logf("account %s: usage rate limited, next try in %s", r.key.AccountUUID, wait.Round(time.Second))
+		} else if r.err == nil {
+			f.backoff = 0
+		}
+		a.fetch[r.key] = f
+	}
+}
+
+// poll reads one account's usage. The active account's live token belongs to Claude Code and is never
+// refreshed here (that would rotate the refresh token Claude Code holds); an expired one keeps the last reading.
+// An unhealthy account is not refreshed again: its token only comes back through baton add.
+func (a *App) poll(ctx context.Context, k state.AccountKey, active, unhealthy bool) pollResult {
+	r := pollResult{key: k}
+	var access string
+	if active {
+		live, err := codeauth.ReadLive(a.KC)
+		if err != nil {
+			r.err = err
+			return r
+		}
+		if live.Key != k || live.Creds.ExpiresAt <= a.clock().UnixMilli() {
+			r.keep = true
+			return r
+		}
+		access = live.Creds.AccessToken
+	} else {
+		var err error
+		if access, err = a.freshToken(ctx, k, !unhealthy); err != nil {
+			r.err, r.dead = err, errors.Is(err, oauth.ErrRefreshDead)
+			return r
+		}
+		if access == "" { // became the active account meanwhile
+			r.keep = true
+			return r
+		}
+	}
+	u, err := a.Client.Usage(ctx, access)
+	if errors.Is(err, oauth.ErrUnauthorized) && !active && !unhealthy {
+		// the server dropped this access token before its expiry: refresh once and read again
+		var fresh string
+		if fresh, err = a.refreshToken(ctx, k, true, true); err != nil {
+			r.err, r.dead = err, errors.Is(err, oauth.ErrRefreshDead)
+			return r
+		}
+		if fresh == "" {
+			r.keep = true
+			return r
+		}
+		u, err = a.Client.Usage(ctx, fresh)
+	}
+	if err != nil {
+		r.err, r.readErr = err, !errors.Is(err, oauth.ErrUnauthorized)
+		return r
+	}
+	r.usage, r.healthy = u, true // the token works, so the saved login is good
+	return r
+}
+
+// freshToken returns an inactive account's access token, refreshing its baton Keychain item first when it is
+// close to expiry (if mayRefresh). It returns "" if the account became active meanwhile, or if Claude Code is
+// live on k and its token has expired.
+func (a *App) freshToken(ctx context.Context, k state.AccountKey, mayRefresh bool) (access string, err error) {
+	return a.refreshToken(ctx, k, mayRefresh, false)
+}
+
+// refreshToken is freshToken; force refreshes a token that hasn't reached its expiry, for one the API rejected.
+func (a *App) refreshToken(ctx context.Context, k state.AccountKey, mayRefresh, force bool) (access string, err error) {
+	if err := a.saveUnsaved(k); err != nil {
+		return "", err // never refresh from the Keychain copy: its refresh token was already rotated away
+	}
+	cr, err := codeauth.Load(a.KC, k)
+	if err != nil || (!force && !oauth.NeedsRefresh(cr, a.clock())) {
+		return cr.AccessToken, err
+	}
+	if !mayRefresh {
+		return "", errSignInAgain
+	}
+	// Under the store lock, like SwitchCode: a switch must never install this token while it rotates.
+	unlock, err := a.Store.Lock()
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	st, err := a.Store.State()
+	if err != nil {
+		return "", err
+	}
+	if st.ActiveCode != nil && *st.ActiveCode == k {
+		return "", nil
+	}
+	if cr, err = codeauth.Load(a.KC, k); err != nil { // a switch may have saved a newer one
+		return "", err
+	}
+	if !force && !oauth.NeedsRefresh(cr, a.clock()) {
+		return cr.AccessToken, nil
+	}
+	// Safety net for a stale ActiveCode: Claude Code live on k holds k's refresh token, so never rotate it.
+	// Logged out (no credential) is safe to refresh; any other read failure is not.
+	switch live, err := codeauth.ReadLive(a.KC); {
+	case errors.Is(err, keychain.ErrNotFound):
+	case err != nil:
+		return "", err
+	case live.Key == k, live.Creds.RefreshToken != "" && live.Creds.RefreshToken == cr.RefreshToken:
+		// The second test catches a switch cut off between the Keychain write and ~/.claude.json: the Keychain
+		// already holds k's token while ~/.claude.json still names the old account.
+		if live.Creds.ExpiresAt > a.clock().UnixMilli() {
+			return live.Creds.AccessToken, nil
+		}
+		return "", nil
+	}
+	// Quitting must not drop a rotated token between the refresh and the save; the HTTP timeout still bounds this.
+	nc, err := a.Client.Refresh(context.WithoutCancel(ctx), cr)
+	if err != nil {
+		return "", err
+	}
+	if err := codeauth.SaveTo(a.KC, k, nc); err == nil {
+		clearUnsaved(k) // a marker left by an earlier daemon is out of date now
+	} else {
+		a.mu.Lock()
+		if a.unsaved == nil {
+			a.unsaved = map[state.AccountKey]oauth.Creds{}
+		}
+		a.unsaved[k] = nc
+		a.mu.Unlock()
+		markUnsaved(k)
+		a.logf("account %s: refreshed login not saved, will retry (if baton quits first, run baton add for it): %v", k.AccountUUID, err)
+	}
+	return nc.AccessToken, nil
+}
+
+// saveUnsaved retries saving k's refreshed login if an earlier save failed.
+func (a *App) saveUnsaved(k state.AccountKey) error {
+	a.mu.Lock()
+	_, ok := a.unsaved[k]
+	a.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	unlock, err := a.Store.Lock() // like a refresh: not while a switch reads this item
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return a.saveUnsavedLocked(k)
+}
+
+// saveUnsavedLocked is saveUnsaved for callers holding the store lock. A Keychain item newer than the pending
+// login (a switch saved a later one) wins, and the pending login is dropped.
+func (a *App) saveUnsavedLocked(k state.AccountKey) error {
+	a.mu.Lock()
+	cr, ok := a.unsaved[k]
+	a.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	if cur, err := codeauth.Load(a.KC, k); err != nil || cur.ExpiresAt <= cr.ExpiresAt {
+		if err := codeauth.SaveTo(a.KC, k, cr); err != nil {
+			return fmt.Errorf("save refreshed login: %w", err)
+		}
+		a.logf("account %s: refreshed login saved", k.AccountUUID)
+	}
+	a.forgetUnsaved(k)
+	return nil
+}
+
+func (a *App) forgetUnsaved(keys ...state.AccountKey) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, k := range keys {
+		delete(a.unsaved, k)
+		clearUnsaved(k)
+	}
+}
+
+// The daemon keeps a refreshed login it couldn't save in memory only. A marker file (ids only, never the token)
+// tells other baton processes, like `baton switch` in Terminal, that k's saved copy is out of date.
+func unsavedMarker(k state.AccountKey) string {
+	return filepath.Join(paths.Home(), "unsaved-"+k.AccountUUID+"-"+k.OrgUUID)
+}
+
+func markUnsaved(k state.AccountKey) { os.WriteFile(unsavedMarker(k), nil, 0o600) }
+
+func clearUnsaved(k state.AccountKey) { os.Remove(unsavedMarker(k)) }
+
+// hasUnsaved reports whether a baton process holds a newer login for k than the Keychain does.
+func hasUnsaved(k state.AccountKey) bool { _, err := os.Stat(unsavedMarker(k)); return err == nil }
+
+// saveReadings merges poll results into usage and accounts under the store lock, re-reading both first so a
+// concurrent CLI change survives. A failed reading keeps the last numbers and FetchedAt (the last good
+// reading); a 429 does not even record the error while that reading is younger than staleAfter.
+// It returns the accounts that just became unhealthy.
+func (a *App) saveReadings(rs []pollResult, now time.Time) (sick []state.AccountKey, err error) {
+	unlock, err := a.Store.Lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	accts, err := a.Store.Accounts()
+	if err != nil {
+		return nil, err
+	}
+	us, err := a.Store.Usage()
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range rs {
+		i := slices.IndexFunc(accts, func(x state.Account) bool { return x.Key == r.key })
+		if i < 0 { // not polled, or removed meanwhile
+			continue
+		}
+		switch {
+		case r.keep:
+		case r.err != nil:
+			u := us[r.key]
+			if _, limited := errors.AsType[oauth.RateLimitedError](r.err); limited && now.Sub(u.FetchedAt) < staleAfter {
+				break
+			}
+			u.Err, u.ReadFailed = r.err.Error(), r.readErr
+			us[r.key] = u
+		default:
+			nu := r.usage
+			if old := us[r.key]; now.Before(old.HitUntil) {
+				nu.HitUntil = old.HitUntil // a fresh reading under 100% doesn't undo a limit Claude Code just hit
+			}
+			us[r.key] = nu
+		}
+		x := &accts[i]
+		switch {
+		case r.dead:
+			x.RefreshFailures++
+			if x.RefreshFailures >= unhealthyAfter && !x.Unhealthy {
+				x.Unhealthy = true
+				sick = append(sick, x.Key)
+			}
+		case r.healthy:
+			x.RefreshFailures, x.Unhealthy = 0, false
+		}
+	}
+	if err := a.Store.SaveUsage(us); err != nil {
+		return nil, err
+	}
+	return sick, a.Store.SaveAccounts(accts)
+}
+
+// autoSwitch applies engine.Decide to the fresh readings, then lets Desktop follow if it may.
+func (a *App) autoSwitch(ctx context.Context) error {
+	accts, err := a.Store.Accounts()
+	if err != nil {
+		return err
+	}
+	st, err := a.Store.State()
+	if err != nil {
+		return err
+	}
+	us, err := a.Store.Usage()
+	if err != nil {
+		return err
+	}
+	set, err := a.Store.Settings()
+	if err != nil {
+		return err
+	}
+	var errs []error
+	now := a.clock()
+	d := engine.Decide(now, st, set, accts, us)
+	switch {
+	case d.Switch && now.Sub(a.autoFailAt) < set.Cooldown: // the last attempt failed: wait a cooldown
+	case d.Switch:
+		from := *st.ActiveCode
+		a.logf("auto-switch: %s", d.Reason)
+		err := a.switchCode(ctx, d.Target, &autoFrom{from, st.LastSwitch})
+		if errors.Is(err, errMovedMeanwhile) { // a manual switch won the race: it stands
+			a.logf("auto-switch skipped: %v", err)
+			break
+		}
+		if err != nil {
+			a.autoFailAt = a.clock()
+			a.notify("Couldn't switch Claude Code. See baton.log.")
+			errs = append(errs, fmt.Errorf("auto-switch: %w", err))
+			break
+		}
+		a.notify(fmt.Sprintf("Switched Claude Code from %s to %s. A session stopped by the limit goes on when you send it a message.",
+			a.displayName(from), a.displayName(d.Target)))
+	case d.NotifyAllExhausted:
+		a.logf("all accounts are near their limit")
+		msg := "All accounts are near their limit. Staying on " + a.displayName(*st.ActiveCode) + "."
+		if at := earliestReset(accts, us, set.ThresholdPct, now); !at.IsZero() {
+			msg += " Earliest reset: " + clockLabel(at, now) + "."
+		}
+		a.notify(msg)
+		errs = append(errs, a.updateState(func(s *state.State) { s.NotifiedAllExhausted = true }))
+	case st.NotifiedAllExhausted && st.ActiveCode != nil && !engine.Exhausted(us[*st.ActiveCode], set, now):
+		// a target showing up is handled by the switch above; this is the active account's own reset
+		a.logf("account %s has room again", st.ActiveCode.AccountUUID)
+		a.notify(a.displayName(*st.ActiveCode) + " has room again. A session stopped by the limit goes on when you send it a message.")
+		errs = append(errs, a.updateState(func(s *state.State) { s.NotifiedAllExhausted = false }))
+	}
+	if !d.Switch && st.AutoSwitch && st.ActiveCode != nil {
+		errs = append(errs, a.warnNearing(accts, st, us, set, now))
+	}
+	_, _, err = a.TryDesktop(ctx, false)
+	return errors.Join(append(errs, err)...)
+}
+
+// warnNearing tells you once per window that the active account is close to the switch point, and where baton
+// will go.
+func (a *App) warnNearing(accts []state.Account, st state.State, us map[state.AccountKey]state.Usage, set state.Settings, now time.Time) error {
+	cur := *st.ActiveCode
+	near, until := engine.Nearing(us[cur], set, now)
+	if !near || (st.WarnedAccount != nil && *st.WarnedAccount == cur && now.Before(st.WarnedUntil)) {
+		return nil
+	}
+	if until.IsZero() {
+		until = now.Add(time.Hour)
+	}
+	u := us[cur]
+	pct := 0.0
+	for _, w := range []*state.Window{u.FiveHour, u.SevenDay} {
+		if w != nil && w.ResetsAt.After(now) {
+			pct = max(pct, w.Pct)
+		}
+	}
+	msg := fmt.Sprintf("%s is at %.0f%%. ", a.displayName(cur), pct)
+	if next, ok := engine.Next(accts, us, cur, set.ThresholdPct-set.HysteresisPct, now, set); ok {
+		msg += fmt.Sprintf("baton moves Claude Code to %s at %.0f%%.", a.displayName(next), set.ThresholdPct)
+	} else {
+		msg += "Every other account is nearly full too."
+	}
+	a.notify(msg)
+	return a.updateState(func(s *state.State) { s.WarnedAccount, s.WarnedUntil = &cur, until })
+}
+
+// earliestReset is when the first account gets room again: per account, the last reset among its windows at or
+// over limitPct that are still ahead of now. Zero when no reset time is known.
+func earliestReset(accts []state.Account, us map[state.AccountKey]state.Usage, limitPct float64, now time.Time) time.Time {
+	var first time.Time
+	for _, x := range accts {
+		if x.Disabled || x.Unhealthy {
+			continue
+		}
+		u := us[x.Key]
+		var at time.Time
+		for _, w := range []*state.Window{u.FiveHour, u.SevenDay} {
+			if w != nil && w.Pct >= limitPct && w.ResetsAt.After(now) && w.ResetsAt.After(at) {
+				at = w.ResetsAt
+			}
+		}
+		if !at.IsZero() && (first.IsZero() || at.Before(first)) {
+			first = at
+		}
+	}
+	return first
+}
+
+// clockLabel is t as local "15:04" when it is today, else "Dec 8 20:00".
+func clockLabel(t, now time.Time) string {
+	t, now = t.Local(), now.Local()
+	if t.YearDay() == now.YearDay() && t.Year() == now.Year() {
+		return t.Format("15:04")
+	}
+	return t.Format("Jan 2 15:04")
+}
+
+func (a *App) SetAutoSwitch(on bool) error {
+	return a.updateState(func(s *state.State) { s.AutoSwitch = on })
+}
+
+// SetThreshold sets the usage at which auto-switch moves to another account.
+func (a *App) SetThreshold(pct float64) error {
+	if pct < MinThreshold || pct > 100 {
+		return fmt.Errorf("Pick a number from %d to 100.", MinThreshold)
+	}
+	return a.updateSettings(func(s *state.Settings) { s.ThresholdPct = pct })
+}
+
+// MinThreshold keeps the switch point above the hysteresis margin, where it still means something.
+const MinThreshold = 20
+
+// ParseThreshold reads a threshold typed by a person: "85" or "85%".
+func ParseThreshold(s string) (float64, error) {
+	v, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(s), "%")), 64)
+	if err != nil || math.IsNaN(v) || v < MinThreshold || v > 100 {
+		return 0, fmt.Errorf("Pick a number from %d to 100.", MinThreshold)
+	}
+	return v, nil
+}
+
+// SetStrategy picks how auto-switch chooses the next account: "best" (most room) or "order" (by slot).
+func (a *App) SetStrategy(s string) error {
+	if s != engine.StrategyBest && s != engine.StrategyOrder {
+		return errors.New(`Use "best" (the account with the most room) or "order" (your accounts in order).`)
+	}
+	return a.updateSettings(func(set *state.Settings) { set.Strategy = s })
+}
+
+func (a *App) SetChatHandoff(on bool) error {
+	return a.updateSettings(func(s *state.Settings) { s.ChatHandoff = on })
+}
+
+// updateSettings is updateState for settings.json.
+func (a *App) updateSettings(f func(s *state.Settings)) error {
+	unlock, err := a.Store.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	set, err := a.Store.Settings()
+	if err != nil {
+		return err
+	}
+	f(&set)
+	return a.Store.SaveSettings(set)
+}
+
+// peopleErr names an account for the user, while baton.log gets logText, which names it by uuid only.
+type peopleErr struct{ text, logText string }
+
+func (e peopleErr) Error() string { return e.text }
+
+// Report logs a failed menu action and tells the user; the error texts are written for people.
+func (a *App) Report(action string, err error) {
+	logged := err.Error()
+	if pe := (peopleErr{}); errors.As(err, &pe) {
+		logged = pe.logText
+	}
+	a.logf("%s: %s", action, logged)
+	a.tell(err.Error())
+}
+
+func LogPath() string { return filepath.Join(paths.Home(), "baton.log") }
+
+// LogToFile sends this process's log lines to baton.log: the daemon's, and CLI commands' whose work the daemon
+// would log.
+func (a *App) LogToFile() { a.logger = log.New(logFile(LogPath()), "", log.LstdFlags) }
+
+// logf writes an event or error to baton.log. Callers pass ids and error texts only: never tokens, cookies,
+// emails or chat text.
+func (a *App) logf(format string, args ...any) {
+	if a.logger != nil {
+		a.logger.Printf(format, args...)
+	}
+}
+
+// logFile appends to path, moving it to path.1 once it passes ~1 MB. It reopens per write; writes are rare.
+type logFile string
+
+func (p logFile) Write(b []byte) (int, error) {
+	if fi, err := os.Stat(string(p)); err == nil && fi.Size() > logCap {
+		os.Rename(string(p), string(p)+".1")
+	}
+	f, err := os.OpenFile(string(p), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	return f.Write(b)
+}

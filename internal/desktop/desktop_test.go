@@ -1,0 +1,589 @@
+package desktop
+
+import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/pbkdf2"
+	"crypto/sha1"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/DogukanK/baton/internal/keychain"
+	"github.com/DogukanK/baton/internal/paths"
+)
+
+const (
+	uuidA = "aaaaaaaa-0000-0000-0000-000000000001"
+	uuidB = "bbbbbbbb-0000-0000-0000-000000000002"
+)
+
+// env points Desktop and baton at temp dirs; nothing real is touched.
+func env(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("BATON_DESKTOP_DIR", filepath.Join(dir, "Claude"))
+	t.Setenv("BATON_HOME", filepath.Join(dir, ".baton"))
+	if err := os.MkdirAll(paths.DesktopDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return paths.DesktopDir()
+}
+
+func write(t *testing.T, p, s string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(s), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func read(t *testing.T, p string) string {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func config(t *testing.T, d string) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal([]byte(read(t, filepath.Join(d, "config.json"))), &m); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// login lays down a full login set for one account, tagged so accounts are distinguishable.
+func login(t *testing.T, d, uuid, tag string) {
+	t.Helper()
+	write(t, filepath.Join(d, "Cookies"), "cookies-"+tag)
+	write(t, filepath.Join(d, "Cookies-journal"), "journal-"+tag)
+	write(t, filepath.Join(d, "Local Storage", "leveldb", "000003.log"), "ls-"+tag)
+	write(t, filepath.Join(d, "Session Storage", "CURRENT"), "ss-"+tag)
+	write(t, filepath.Join(d, "IndexedDB", "https_claude.ai_0.indexeddb.leveldb", "LOG"), "idb-"+tag)
+	write(t, filepath.Join(d, "WebStorage", "QuotaManager"), "ws-"+tag)
+	cfg := map[string]any{
+		"locale":                 "en-US",
+		"darkMode":               "dark",
+		"oauth:tokenCache":       "tc-" + tag,
+		"oauth:tokenCacheV2":     "tc2-" + tag,
+		"lastKnownAccountUuid":   uuid,
+		"bootSideSessions":       []any{"s-" + tag},
+		"bootSidebarPlaceholder": map[string]any{"tag": tag},
+	}
+	b, _ := json.Marshal(cfg)
+	write(t, filepath.Join(d, "config.json"), string(b))
+}
+
+func setConfigKey(t *testing.T, d, k string, v any) {
+	t.Helper()
+	cfg := config(t, d)
+	cfg[k] = v
+	b, _ := json.Marshal(cfg)
+	write(t, filepath.Join(d, "config.json"), string(b))
+}
+
+func TestSaveRestoreRoundTrip(t *testing.T) {
+	d := env(t)
+	login(t, d, uuidA, "A")
+	if err := Save(uuidA); err != nil {
+		t.Fatal(err)
+	}
+	if !HasSnapshot(uuidA) || HasSnapshot(uuidB) {
+		t.Fatal("HasSnapshot wrong after save")
+	}
+	snap := filepath.Join(paths.Home(), "desktop", uuidA)
+	if fi, err := os.Stat(snap); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("snapshot dir: %v %v", fi, err)
+	}
+	if got := read(t, filepath.Join(snap, "account-uuid")); got != uuidA {
+		t.Fatalf("account-uuid = %q", got)
+	}
+	var keys map[string]any
+	json.Unmarshal([]byte(read(t, filepath.Join(snap, "config-keys.json"))), &keys)
+	if len(keys) != 5 || keys["locale"] != nil {
+		t.Fatalf("config-keys.json holds %v", keys)
+	}
+
+	// switch to B by hand: B logs in, user changes an unrelated setting
+	login(t, d, uuidB, "B")
+	os.Remove(filepath.Join(d, "Cookies-journal"))
+	write(t, filepath.Join(d, "Local Storage", "leveldb", "extra-B"), "only B")
+	setConfigKey(t, d, "locale", "tr-TR")
+	if err := Save(uuidB); err != nil {
+		t.Fatal(err)
+	}
+
+	fresh, err := Restore(uuidA)
+	if err != nil || fresh {
+		t.Fatalf("Restore A: fresh=%v err=%v", fresh, err)
+	}
+	for p, want := range map[string]string{
+		"Cookies":                          "cookies-A",
+		"Cookies-journal":                  "journal-A",
+		"Local Storage/leveldb/000003.log": "ls-A",
+		"Session Storage/CURRENT":          "ss-A",
+		"IndexedDB/https_claude.ai_0.indexeddb.leveldb/LOG": "idb-A",
+		"WebStorage/QuotaManager":                           "ws-A",
+	} {
+		if got := read(t, filepath.Join(d, p)); got != want {
+			t.Errorf("%s = %q, want %q", p, got, want)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(d, "Local Storage", "leveldb", "extra-B")); !os.IsNotExist(err) {
+		t.Error("B's extra file survived restore of A")
+	}
+	cfg := config(t, d)
+	if cfg["lastKnownAccountUuid"] != uuidA || cfg["oauth:tokenCache"] != "tc-A" || cfg["oauth:tokenCacheV2"] != "tc2-A" {
+		t.Errorf("login keys not restored: %v", cfg)
+	}
+	if b, _ := json.Marshal(cfg["bootSidebarPlaceholder"]); string(b) != `{"tag":"A"}` {
+		t.Errorf("bootSidebarPlaceholder = %s", b)
+	}
+	if cfg["locale"] != "tr-TR" || cfg["darkMode"] != "dark" {
+		t.Errorf("unrelated keys changed: %v", cfg)
+	}
+	if cur, _ := CurrentAccountUUID(); cur != uuidA {
+		t.Errorf("CurrentAccountUUID = %q", cur)
+	}
+
+	// back to B: B never had a journal, so A's must be gone
+	if fresh, err := Restore(uuidB); err != nil || fresh {
+		t.Fatalf("Restore B: fresh=%v err=%v", fresh, err)
+	}
+	if _, err := os.Stat(filepath.Join(d, "Cookies-journal")); !os.IsNotExist(err) {
+		t.Error("A's Cookies-journal survived restore of B")
+	}
+	if got := read(t, filepath.Join(d, "Cookies")); got != "cookies-B" {
+		t.Errorf("Cookies = %q", got)
+	}
+}
+
+func TestRestoreWithoutSnapshotClearsLogin(t *testing.T) {
+	d := env(t)
+	login(t, d, uuidA, "A")
+	fresh, err := Restore(uuidB)
+	if err != nil || !fresh {
+		t.Fatalf("fresh=%v err=%v", fresh, err)
+	}
+	for _, p := range loginPaths {
+		if _, err := os.Stat(filepath.Join(d, p)); !os.IsNotExist(err) {
+			t.Errorf("%s still present", p)
+		}
+	}
+	cfg := config(t, d)
+	for _, k := range loginKeys {
+		if _, ok := cfg[k]; ok {
+			t.Errorf("key %s still present", k)
+		}
+	}
+	if cfg["locale"] != "en-US" || cfg["darkMode"] != "dark" {
+		t.Errorf("unrelated keys lost: %v", cfg)
+	}
+
+	// a snapshot dir tagged with another account must not be restored, nor treated as fresh
+	login(t, d, uuidA, "A")
+	write(t, filepath.Join(paths.Home(), "desktop", uuidB, "account-uuid"), uuidA)
+	if _, err := Restore(uuidB); err == nil {
+		t.Fatal("restored a snapshot tagged with another account")
+	}
+	if read(t, filepath.Join(d, "Cookies")) != "cookies-A" || config(t, d)["lastKnownAccountUuid"] != uuidA {
+		t.Fatal("live login touched by a refused restore")
+	}
+}
+
+func TestSaveRefusesForeignLogin(t *testing.T) {
+	d := env(t)
+	login(t, d, uuidB, "B") // user logged Desktop into B by hand; baton thinks A is active
+	if err := Save(uuidA); !errors.Is(err, ErrForeignLogin) {
+		t.Fatalf("err = %v, want ErrForeignLogin", err)
+	}
+	if HasSnapshot(uuidA) {
+		t.Fatal("B's login was filed under A")
+	}
+	if _, err := os.Stat(filepath.Join(paths.Home(), "desktop", uuidA)); !os.IsNotExist(err) {
+		t.Fatal("snapshot dir created for A")
+	}
+
+	// an existing good snapshot of A must survive a refused save
+	login(t, d, uuidA, "A")
+	if err := Save(uuidA); err != nil {
+		t.Fatal(err)
+	}
+	login(t, d, uuidB, "B")
+	if err := Save(uuidA); !errors.Is(err, ErrForeignLogin) {
+		t.Fatalf("err = %v", err)
+	}
+	if got := read(t, filepath.Join(paths.Home(), "desktop", uuidA, "Cookies")); got != "cookies-A" {
+		t.Fatalf("A's snapshot overwritten: %q", got)
+	}
+
+	// logged out (no uuid) is unknown, not ours
+	setConfigKey(t, d, "lastKnownAccountUuid", "")
+	if err := Save(uuidA); !errors.Is(err, ErrForeignLogin) {
+		t.Fatalf("empty uuid: err = %v", err)
+	}
+	os.Remove(filepath.Join(d, "config.json"))
+	if err := Save(uuidA); !errors.Is(err, ErrForeignLogin) {
+		t.Fatalf("no config: err = %v", err)
+	}
+}
+
+func TestBadUUIDRejected(t *testing.T) {
+	env(t)
+	for _, u := range []string{"", ".", "..", "../x", "a/b"} {
+		if _, err := Restore(u); err == nil {
+			t.Errorf("Restore(%q) accepted", u)
+		}
+		if HasSnapshot(u) {
+			t.Errorf("HasSnapshot(%q) true", u)
+		}
+	}
+}
+
+// encryptCookie mirrors Chromium's macOS v10 scheme, meta version >= 24.
+func encryptCookie(t *testing.T, password, host, value string) []byte {
+	t.Helper()
+	key, err := pbkdf2.Key(sha1.New, password, []byte("saltysalt"), 1003, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := sha256.Sum256([]byte(host))
+	plain := append(h[:], value...)
+	pad := aes.BlockSize - len(plain)%aes.BlockSize
+	plain = append(plain, bytes.Repeat([]byte{byte(pad)}, pad)...)
+	block, _ := aes.NewCipher(key)
+	out := make([]byte, len(plain))
+	cipher.NewCBCEncrypter(block, bytes.Repeat([]byte(" "), 16)).CryptBlocks(out, plain)
+	return append([]byte("v10"), out...)
+}
+
+func TestReadCookiesDecryptsV24(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "Application Support") // the real path has a space; the sqlite URI must escape it
+	os.Mkdir(dir, 0o700)
+	db, err := sql.Open("sqlite", filepath.Join(dir, "Cookies"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const pw = "fake-safe-storage-password"
+	stmts := []string{
+		`create table meta(key text not null unique primary key, value text)`,
+		`insert into meta values('version','24')`,
+		`create table cookies(host_key text, name text, value text, encrypted_value blob)`,
+	}
+	for _, s := range stmts {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ins := `insert into cookies values(?,?,?,?)`
+	db.Exec(ins, ".claude.ai", "sessionKey", "", encryptCookie(t, pw, ".claude.ai", "sk-ant-sid01-secret"))
+	db.Exec(ins, "claude.ai", "lastActiveOrg", "", encryptCookie(t, pw, "claude.ai", "org-123"))
+	db.Exec(ins, "claude.ai", "plain", "unencrypted", []byte{})
+	db.Exec(ins, "evilclaude.ai", "sessionKey", "not-claude", []byte{}) // a lookalike host must not be read
+	db.Exec(ins, ".example.com", "other", "", encryptCookie(t, pw, ".example.com", "nope"))
+	db.Close()
+
+	kc := keychain.NewFake()
+	if _, err := ReadCookies(dir, kc); err == nil {
+		t.Fatal("expected error without keychain password")
+	}
+	kc.Set("Claude Safe Storage", "Claude", []byte(pw))
+	got, err := ReadCookies(dir, kc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"sessionKey": "sk-ant-sid01-secret", "lastActiveOrg": "org-123", "plain": "unencrypted"}
+	if len(got) != len(want) {
+		t.Fatalf("got %d cookies, want %d", len(got), len(want))
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("cookie %s wrong", k) // never print values
+		}
+	}
+
+	kc.Set("Claude Safe Storage", "Claude", []byte("wrong password"))
+	if _, err := ReadCookies(dir, kc); err == nil {
+		t.Fatal("wrong key decrypted")
+	}
+}
+
+func TestReadCookiesLive(t *testing.T) {
+	if os.Getenv("BATON_LIVE") != "1" {
+		t.Skip("set BATON_LIVE=1 to read the real Desktop cookie DB (copied, read-only)")
+	}
+	home, _ := os.UserHomeDir()
+	src := filepath.Join(home, "Library", "Application Support", "Claude", "Cookies")
+	b, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "Cookies"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadCookies(dir, keychain.System())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["sessionKey"] == "" {
+		t.Fatalf("no sessionKey among %d claude.ai cookies", len(got))
+	}
+}
+
+// exitErr mimics *exec.ExitError's ExitCode.
+type exitErr int
+
+func (e exitErr) Error() string { return "exit " + strconv.Itoa(int(e)) }
+func (e exitErr) ExitCode() int { return int(e) }
+
+// fakeRunner scripts pgrep results and records every command.
+type fakeRunner struct {
+	alive int   // pgrep calls that still report Running
+	fail  error // returned by pgrep once alive runs out; nil means exit 1 (not running)
+	calls []string
+	slept time.Duration
+}
+
+func (f *fakeRunner) proc() sysProcess {
+	return sysProcess{
+		run: func(name string, args ...string) error {
+			f.calls = append(f.calls, name+" "+strings.Join(args, " "))
+			if strings.HasSuffix(name, "pgrep") {
+				switch {
+				case f.alive > 0:
+					f.alive--
+					return nil
+				case f.fail != nil:
+					return f.fail
+				}
+				return exitErr(1)
+			}
+			return nil
+		},
+		sleep: func(d time.Duration) { f.slept += d },
+	}
+}
+
+func TestQuitWaitsThenFlushes(t *testing.T) {
+	f := &fakeRunner{alive: 4} // one pre-check, then 3 polls while alive
+	if err := f.proc().Quit(30 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(f.calls[1], `quit app "Claude"`) {
+		t.Fatalf("second call %q", f.calls[1])
+	}
+	if f.slept != 4*time.Second { // 3 polls while alive + 1 s flush
+		t.Fatalf("slept %v", f.slept)
+	}
+
+	f = &fakeRunner{alive: 1000}
+	if err := f.proc().Quit(5 * time.Second); !errors.Is(err, ErrQuitRefused) {
+		t.Fatalf("err = %v", err)
+	}
+	if f.slept != 5*time.Second {
+		t.Fatalf("slept %v on refusal", f.slept)
+	}
+
+	// exits right at the deadline: the final check must see it
+	f = &fakeRunner{alive: 1 + 5}
+	if err := f.proc().Quit(5 * time.Second); err != nil {
+		t.Fatalf("exit at deadline: %v", err)
+	}
+	if f.slept != 6*time.Second {
+		t.Fatalf("slept %v", f.slept)
+	}
+
+	f = &fakeRunner{}
+	if err := f.proc().Quit(5 * time.Second); err != nil || len(f.calls) != 1 || f.slept != 0 {
+		t.Fatalf("not running: err=%v calls=%v slept=%v", err, f.calls, f.slept)
+	}
+}
+
+func TestQuitSendsTermWhenAppleScriptFails(t *testing.T) {
+	var calls []string
+	termed := false
+	p := sysProcess{
+		run: func(name string, args ...string) error {
+			calls = append(calls, name+" "+strings.Join(args, " "))
+			switch {
+			case strings.HasSuffix(name, "osascript"):
+				return exitErr(1) // -128 user canceled
+			case strings.HasSuffix(name, "pkill"):
+				termed = true
+			case strings.HasSuffix(name, "pgrep") && termed:
+				return exitErr(1)
+			}
+			return nil
+		},
+		sleep: func(time.Duration) {},
+	}
+	if err := p.Quit(10 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	want := "/usr/bin/pkill -TERM -U " + strconv.Itoa(os.Getuid()) + " -x Claude"
+	if !termed || calls[len(calls)-2] != want {
+		t.Fatalf("calls:\n%s", strings.Join(calls, "\n"))
+	}
+}
+
+func TestQuitSendsTermAfterGracePeriod(t *testing.T) {
+	f := &fakeRunner{alive: 1000}
+	f.proc().Quit(10 * time.Second)
+	n := 0
+	for _, c := range f.calls {
+		if strings.Contains(c, "pkill -TERM") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("TERM sent %d times", n)
+	}
+}
+
+func TestQuitNoTermWhenAppleScriptWorks(t *testing.T) {
+	f := &fakeRunner{alive: 3} // pre-check + 2 polls, gone before the 3 s grace ends
+	if err := f.proc().Quit(30 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range f.calls {
+		if strings.Contains(c, "pkill") {
+			t.Fatalf("unexpected TERM: %v", f.calls)
+		}
+	}
+}
+
+func TestRunningErrorIsNotSuccess(t *testing.T) {
+	boom := exitErr(3)
+	f := &fakeRunner{fail: boom}
+	if running, err := f.proc().Running(); err == nil || running {
+		t.Fatalf("pgrep failure: running=%v err=%v", running, err)
+	}
+	if err := f.proc().Quit(5 * time.Second); !errors.Is(err, boom) {
+		t.Fatalf("Quit before: err = %v", err)
+	}
+	f = &fakeRunner{alive: 2, fail: errors.New("pgrep missing")} // fails mid-poll
+	if err := f.proc().Quit(5 * time.Second); err == nil || errors.Is(err, ErrQuitRefused) {
+		t.Fatalf("Quit mid-poll: err = %v", err)
+	}
+}
+
+func TestProcessCommands(t *testing.T) {
+	f := &fakeRunner{alive: 1}
+	p := f.proc()
+	if r, err := p.Running(); !r || err != nil {
+		t.Fatalf("Running = %v %v", r, err)
+	}
+	if r, err := p.Running(); r || err != nil {
+		t.Fatalf("Running = %v %v", r, err)
+	}
+	p.Launch()
+	p.Activate()
+	pg := "/usr/bin/pgrep -U " + strconv.Itoa(os.Getuid()) + " -x Claude"
+	want := []string{pg, pg, "/usr/bin/open -g -a Claude", `/usr/bin/osascript -e tell application "Claude" to activate`}
+	if strings.Join(f.calls, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("calls:\n%s", strings.Join(f.calls, "\n"))
+	}
+}
+
+func TestPartialRestoreBlocksSave(t *testing.T) {
+	d := env(t)
+	login(t, d, uuidB, "B")
+	if err := Save(uuidB); err != nil {
+		t.Fatal(err)
+	}
+	login(t, d, uuidA, "A")
+	if err := Save(uuidA); err != nil {
+		t.Fatal(err)
+	}
+	// IndexedDB comes after Cookies in the restore order, so Cookies is already B's when it fails
+	locked := filepath.Join(paths.Home(), "desktop", uuidB, "IndexedDB")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o700) })
+	if _, err := Restore(uuidB); err == nil {
+		t.Fatal("Restore with unreadable snapshot succeeded")
+	}
+	if err := Save(uuidA); !errors.Is(err, ErrForeignLogin) {
+		t.Fatalf("Save after partial restore: err = %v, want ErrForeignLogin", err)
+	}
+	if got := read(t, filepath.Join(paths.Home(), "desktop", uuidA, "Cookies")); got != "cookies-A" {
+		t.Fatalf("A's snapshot overwritten after partial restore")
+	}
+	if config(t, d)["locale"] != "en-US" {
+		t.Fatal("unrelated keys lost by partial restore")
+	}
+}
+
+func TestNullConfig(t *testing.T) {
+	d := env(t)
+	write(t, filepath.Join(d, "config.json"), "null")
+	if u, err := CurrentAccountUUID(); u != "" || err != nil {
+		t.Fatalf("CurrentAccountUUID = %q %v", u, err)
+	}
+	if err := Save(uuidA); !errors.Is(err, ErrForeignLogin) {
+		t.Fatalf("Save: %v", err)
+	}
+	if fresh, err := Restore(uuidA); !fresh || err != nil {
+		t.Fatalf("Restore: fresh=%v err=%v", fresh, err)
+	}
+	// restoring a real snapshot onto a null config writes keys into the map
+	login(t, d, uuidA, "A")
+	if err := Save(uuidA); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(d, "config.json"), "null")
+	if fresh, err := Restore(uuidA); fresh || err != nil {
+		t.Fatalf("Restore snapshot: fresh=%v err=%v", fresh, err)
+	}
+	if config(t, d)["lastKnownAccountUuid"] != uuidA {
+		t.Fatal("keys not restored onto null config")
+	}
+}
+
+func TestRestoreRefusesInterruptedSave(t *testing.T) {
+	d := env(t)
+	login(t, d, uuidA, "A")
+	write(t, filepath.Join(paths.Home(), "desktop", uuidB+".old", "account-uuid"), uuidB)
+	if _, err := Restore(uuidB); err == nil {
+		t.Fatal("treated an interrupted save as fresh")
+	}
+	if read(t, filepath.Join(d, "Cookies")) != "cookies-A" || config(t, d)["lastKnownAccountUuid"] != uuidA {
+		t.Fatal("live login touched")
+	}
+}
+
+func TestSaveRequiresTokenCache(t *testing.T) {
+	d := env(t)
+	login(t, d, uuidA, "A")
+	if err := Save(uuidA); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(d, "Cookies"), "cookies-logged-out")
+	cfg := config(t, d)
+	delete(cfg, "oauth:tokenCacheV2")
+	cfg["oauth:tokenCache"] = nil
+	b, _ := json.Marshal(cfg)
+	write(t, filepath.Join(d, "config.json"), string(b))
+	if err := Save(uuidA); !errors.Is(err, ErrNotLoggedIn) {
+		t.Fatalf("err = %v, want ErrNotLoggedIn", err)
+	}
+	if got := read(t, filepath.Join(paths.Home(), "desktop", uuidA, "Cookies")); got != "cookies-A" {
+		t.Fatal("snapshot overwritten by a logged-out save")
+	}
+}

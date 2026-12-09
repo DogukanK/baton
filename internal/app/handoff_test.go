@@ -1,0 +1,249 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/pbkdf2"
+	"crypto/sha1"
+	"crypto/sha256"
+	"database/sql"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/DogukanK/baton/internal/chats"
+	"github.com/DogukanK/baton/internal/keychain"
+	"github.com/DogukanK/baton/internal/paths"
+	"github.com/DogukanK/baton/internal/state"
+	_ "modernc.org/sqlite"
+)
+
+func TestOfferHandoffNamesAccountAndMarks(t *testing.T) {
+	t.Setenv("BATON_HOME", t.TempDir())
+	st, err := state.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := state.AccountKey{AccountUUID: "a", OrgUUID: "o"}
+	st.SaveAccounts([]state.Account{{Key: key, Email: "jane@example.com"}})
+	a := NewForTest(st, keychain.NewFake(), nil)
+	var got string
+	a.Notify = func(s string) { got = s }
+	a.OfferHandoff(key) // chat handoff is off by default: no offer, no notification
+	if _, ok := a.HandoffOffer(); ok || got != "" {
+		t.Fatalf("offered with handoff off: %q", got)
+	}
+	a.SetChatHandoff(true)
+	a.Notify = nil
+	a.OfferHandoff(key) // nil Notify must not panic
+	a.Notify = func(s string) { got = s }
+	a.OfferHandoff(key)
+	if got != "Continue a chat from jane? Pick it from the baton menu." {
+		t.Fatalf("got %q", got)
+	}
+	if k, ok := a.HandoffOffer(); !ok || k != key {
+		t.Fatal("offer not marked")
+	}
+	if err := a.Handoff(context.Background(), key, "../x"); err == nil {
+		t.Fatal("path traversal uuid accepted")
+	}
+}
+
+// --- end to end ---
+
+type fakeDesktop struct {
+	running                    bool
+	runErr, quitErr            error
+	activated, quits, launches int
+}
+
+func (f *fakeDesktop) Running() (bool, error) { return f.running, f.runErr }
+func (f *fakeDesktop) Quit(time.Duration) error {
+	f.quits++
+	if f.quitErr != nil {
+		return f.quitErr
+	}
+	f.running = false
+	return nil
+}
+func (f *fakeDesktop) Launch() error   { f.launches++; f.running = true; return nil }
+func (f *fakeDesktop) Activate() error { f.activated++; return nil }
+
+func encryptCookie(t *testing.T, password, host, value string) []byte {
+	t.Helper()
+	key, err := pbkdf2.Key(sha1.New, password, []byte("saltysalt"), 1003, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := sha256.Sum256([]byte(host))
+	plain := append(h[:], value...)
+	pad := aes.BlockSize - len(plain)%aes.BlockSize
+	plain = append(plain, bytes.Repeat([]byte{byte(pad)}, pad)...)
+	block, _ := aes.NewCipher(key)
+	out := make([]byte, len(plain))
+	cipher.NewCBCEncrypter(block, bytes.Repeat([]byte(" "), 16)).CryptBlocks(out, plain)
+	return append([]byte("v10"), out...)
+}
+
+// writeCookies creates dir/Cookies holding an encrypted sessionKey tagged with who.
+func writeCookies(t *testing.T, dir, pw, who string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(dir, "Cookies"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, s := range []string{
+		`create table meta(key text not null unique primary key, value text)`,
+		`insert into meta values('version','24')`,
+		`create table cookies(host_key text, name text, value text, encrypted_value blob)`,
+	} {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Exec(`insert into cookies values(?,?,?,?)`, ".claude.ai", "sessionKey", "", encryptCookie(t, pw, ".claude.ai", "sk-"+who))
+}
+
+type handoffEnv struct {
+	a        *App
+	srv      *httptest.Server
+	hits     atomic.Int32
+	sessions []string // sessionKey seen per request
+	clip     string
+	notes    []string
+	dt       *fakeDesktop
+	key      state.AccountKey
+}
+
+func newHandoffEnv(t *testing.T) *handoffEnv {
+	e := &handoffEnv{key: state.AccountKey{AccountUUID: "acct-1", OrgUUID: "org-1"}, dt: &fakeDesktop{}}
+	root := t.TempDir()
+	t.Setenv("BATON_HOME", filepath.Join(root, ".baton"))
+	t.Setenv("BATON_DESKTOP_DIR", filepath.Join(root, "Claude"))
+	const pw = "pw"
+	writeCookies(t, filepath.Join(root, ".baton", "desktop", "acct-1"), pw, "snap")
+	writeCookies(t, filepath.Join(root, "Claude"), pw, "live")
+	kc := keychain.NewFake()
+	kc.Set("Claude Safe Storage", "Claude", []byte(pw))
+
+	e.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		e.hits.Add(1)
+		e.sessions = append(e.sessions, r.Header.Get("Cookie"))
+		switch {
+		case r.URL.Path == "/api/organizations":
+			w.Write([]byte(`[{"uuid":"o1","capabilities":["chat"]}]`))
+		case strings.HasSuffix(r.URL.Path, "/chat_conversations"):
+			w.Write([]byte(`[{"uuid":"c1","name":"Plan","updated_at":"2026-01-02T03:04:05Z"}]`))
+		case strings.HasSuffix(r.URL.Path, "/c1"):
+			w.Write([]byte(`{"name":"Plan","chat_messages":[{"sender":"human","content":[{"type":"text","text":"hello"}]},{"sender":"assistant","content":[{"type":"text","text":"hi"}]}]}`))
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	t.Cleanup(e.srv.Close)
+
+	st, err := state.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.a = NewForTest(st, kc, nil)
+	e.a.SetChatHandoff(true)
+	e.a.Desktop = e.dt
+	e.a.Notify = func(s string) { e.notes = append(e.notes, s) }
+	e.a.copyToClip = func(s string) error { e.clip = s; return nil }
+	e.a.chatClient = func(c map[string]string) *chats.Client {
+		return &chats.Client{HTTP: e.srv.Client(), Base: e.srv.URL, Cookies: c}
+	}
+	return e
+}
+
+func TestHandoffEndToEnd(t *testing.T) {
+	e := newHandoffEnv(t)
+	if err := e.a.Handoff(context.Background(), e.key, "c1"); err != nil {
+		t.Fatal(err)
+	}
+	want := chats.Render(map[string]any{"chat_messages": []any{
+		map[string]any{"sender": "human", "content": []any{map[string]any{"type": "text", "text": "hello"}}},
+		map[string]any{"sender": "assistant", "content": []any{map[string]any{"type": "text", "text": "hi"}}},
+	}}, "Plan", 150_000)
+	p := filepath.Join(paths.Home(), "handoff", "c1.md")
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %v", fi.Mode().Perm())
+	}
+	if b, _ := os.ReadFile(p); string(b) != want {
+		t.Fatalf("file text wrong:\n%s", b)
+	}
+	if e.clip != want {
+		t.Fatal("clipboard text differs")
+	}
+	if e.dt.activated != 1 {
+		t.Fatalf("activate called %d times", e.dt.activated)
+	}
+	if len(e.notes) != 1 || e.notes[0] != "“Plan” is on your clipboard. Paste it into a new chat." {
+		t.Fatalf("notes %q", e.notes)
+	}
+	if !strings.Contains(e.sessions[0], "sessionKey=sk-snap") {
+		t.Fatal("cookies did not come from the snapshot dir")
+	}
+}
+
+func TestHandoffUsesLiveCookiesForActiveDesktop(t *testing.T) {
+	e := newHandoffEnv(t)
+	st, _ := e.a.Store.State()
+	st.ActiveDesktop = &e.key
+	e.a.Store.SaveState(st)
+	if err := e.a.Handoff(context.Background(), e.key, "c1"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(e.sessions[0], "sessionKey=sk-live") {
+		t.Fatal("cookies did not come from the live Desktop dir")
+	}
+}
+
+func TestRecentChatsCachedAndCopied(t *testing.T) {
+	e := newHandoffEnv(t)
+	first, err := e.a.RecentChats(context.Background(), e.key)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("%v %v", first, err)
+	}
+	hits := e.hits.Load()
+	first[0].Name = "mutated"
+	second, err := e.a.RecentChats(context.Background(), e.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.hits.Load() != hits {
+		t.Fatal("second call hit the server")
+	}
+	if second[0].Name != "Plan" {
+		t.Fatal("cache shares its slice with callers")
+	}
+}
+
+func TestRecentChatsDoesNotCacheCancellation(t *testing.T) {
+	e := newHandoffEnv(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := e.a.RecentChats(ctx, e.key); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled fetch: %v", err)
+	}
+	if convs, err := e.a.RecentChats(context.Background(), e.key); err != nil || len(convs) != 1 {
+		t.Fatalf("a canceled fetch was cached: %v %v", convs, err)
+	}
+}

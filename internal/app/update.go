@@ -1,0 +1,385 @@
+package app
+
+import (
+	"archive/zip"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/DogukanK/baton/internal/fsx"
+	"github.com/DogukanK/baton/internal/paths"
+	"github.com/DogukanK/baton/internal/state"
+)
+
+const (
+	updateTeam = "HTT6RU8WU4" // baton's Developer ID team: an update signed by anyone else is refused
+	// updateRequirement: baton's bundle id, signed with a Developer ID Application certificate of updateTeam
+	updateRequirement = `identifier "dev.baton.app" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "` + updateTeam + `"`
+	updateEvery       = 24 * time.Hour
+	latestRelease     = "https://api.github.com/repos/DogukanK/baton/releases/latest"
+	maxUpdateSize     = 200 << 20
+)
+
+// updateHosts are the only hosts the updater talks to. GitHub serves release files from github.com through a
+// redirect to one of its githubusercontent.com hosts.
+var updateHosts = []string{"api.github.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
+
+var errUpdateFailed = errors.New("Update failed. See baton.log.")
+
+// updateGuard sees every request the updater makes, redirects included: GET over https to updateHosts only.
+type updateGuard struct{ next http.RoundTripper }
+
+func (g updateGuard) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method != http.MethodGet || r.URL.Scheme != "https" || !slices.Contains(updateHosts, r.URL.Host) {
+		return nil, fmt.Errorf("update: refused %s to %s", r.Method, r.URL.Host)
+	}
+	return g.next.RoundTrip(r)
+}
+
+func (a *App) updateClient() *http.Client {
+	next := a.updateTransport
+	if next == nil {
+		next = http.DefaultTransport
+	}
+	return &http.Client{Timeout: 5 * time.Minute, Transport: updateGuard{next}}
+}
+
+// semver parses "v1.2.3" or "1.2.3". Anything else, like "dev" or a build past a tag ("v1.2.3-4-gabc"), is not
+// a release and never updates.
+func semver(s string) ([]int, bool) {
+	parts := strings.Split(strings.TrimPrefix(s, "v"), ".")
+	if len(parts) != 3 {
+		return nil, false
+	}
+	v := make([]int, 3)
+	for i, p := range parts {
+		n, err := strconv.Atoi(p)
+		if err != nil || strings.Trim(p, "0123456789") != "" { // Atoi takes a sign
+			return nil, false
+		}
+		v[i] = n
+	}
+	return v, true
+}
+
+// newer reports whether version v is a release newer than cur; false when either isn't a release.
+func newer(v, cur string) bool {
+	a, ok1 := semver(v)
+	b, ok2 := semver(cur)
+	return ok1 && ok2 && slices.Compare(a, b) > 0
+}
+
+type ghRelease struct {
+	Tag    string    `json:"tag_name"`
+	Assets []ghAsset `json:"assets"`
+}
+
+type ghAsset struct {
+	Name string `json:"name"`
+	URL  string `json:"browser_download_url"`
+}
+
+func (a *App) get(ctx context.Context, url string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := a.updateClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, fmt.Errorf("GitHub answered HTTP %d", resp.StatusCode)
+	}
+	return resp, nil
+}
+
+func (a *App) latest(ctx context.Context) (ghRelease, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var rel ghRelease
+	resp, err := a.get(ctx, latestRelease)
+	if err != nil {
+		return rel, err
+	}
+	defer resp.Body.Close()
+	return rel, json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&rel)
+}
+
+// CheckUpdate asks GitHub for the latest release and remembers a newer one, which the menu offers to install.
+// manual is the menu's Check for updates: it also says when there is nothing new.
+func (a *App) CheckUpdate(ctx context.Context, manual bool) error {
+	if _, ok := semver(a.version); !ok {
+		if manual {
+			return errors.New("This build of baton doesn't update itself.")
+		}
+		return nil
+	}
+	rel, err := a.latest(ctx)
+	serr := a.updateState(func(s *state.State) { s.UpdateCheckedAt = a.clock() }) // a failed check counts too
+	if err != nil || serr != nil {
+		return errors.Join(err, serr)
+	}
+	if !newer(rel.Tag, a.version) {
+		if manual {
+			a.tell("baton is up to date.") // the user asked: always answer
+		}
+		return nil
+	}
+	v := strings.TrimPrefix(rel.Tag, "v")
+	err = a.updateState(func(s *state.State) { s.UpdateVersion = v })
+	a.notify("baton " + v + " is available.")
+	return err
+}
+
+// autoCheckUpdate is the daemon's CheckUpdate, at most once per 24 h; failures only reach the log.
+func (a *App) autoCheckUpdate(ctx context.Context) {
+	st, err := a.Store.State()
+	if err != nil || a.clock().Sub(st.UpdateCheckedAt) < updateEvery {
+		return
+	}
+	if err := a.CheckUpdate(ctx, false); err != nil {
+		a.logf("update check: %v", err)
+	}
+}
+
+// UpdateAvailable is the newer version the last check found, or "".
+func (a *App) UpdateAvailable(st state.State) string {
+	if !newer(st.UpdateVersion, a.version) {
+		return ""
+	}
+	return st.UpdateVersion
+}
+
+// InstallUpdate installs the latest release over the app, only after codesign and Gatekeeper accept it as
+// baton's notarized Developer ID build, then restarts baton. Any failure leaves the current app as it was.
+func (a *App) InstallUpdate(ctx context.Context) error {
+	// no tick may be mid-switch when the app is replaced and restarted; kickstart ends this process with it held
+	a.ticking.Lock()
+	defer a.ticking.Unlock()
+	dir := filepath.Join(paths.Home(), "update")
+	err := a.installUpdate(ctx, dir)
+	os.RemoveAll(dir)
+	if err != nil {
+		a.logf("update: %v", err)
+		return errUpdateFailed
+	}
+	a.logf("update installed, restarting")
+	if _, err := a.runCmd(launchctl, "kickstart", "-k", guiDomain()+"/"+agentLabel); err != nil { // ends this process
+		a.logf("update: restart: %v", err)
+		return errors.New("baton was updated. Quit it and open it again to finish.")
+	}
+	return nil
+}
+
+func (a *App) installUpdate(ctx context.Context, dir string) error {
+	rel, err := a.latest(ctx)
+	if err != nil {
+		return err
+	}
+	if !newer(rel.Tag, a.version) {
+		return fmt.Errorf("latest release %q is not newer than %s", rel.Tag, a.version)
+	}
+	name := "baton-" + strings.TrimPrefix(rel.Tag, "v") + ".zip"
+	i := slices.IndexFunc(rel.Assets, func(x ghAsset) bool { return x.Name == name })
+	if i < 0 {
+		return fmt.Errorf("release %s has no %s", rel.Tag, name)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	zip := filepath.Join(dir, name)
+	if err := a.download(ctx, rel.Assets[i].URL, zip); err != nil {
+		return err
+	}
+	if err := extractUpdateZip(zip, dir); err != nil {
+		return err
+	}
+	app := filepath.Join(dir, "baton.app")
+	if err := a.verifyUpdate(app); err != nil {
+		return err
+	}
+	if err := a.checkBundleVersion(app, rel.Tag); err != nil {
+		return err
+	}
+	return a.swapApp(app)
+}
+
+// checkBundleVersion refuses a signed app whose own version isn't the release tag or isn't newer than this baton,
+// so an old genuine build can't be republished under a new tag to downgrade.
+func (a *App) checkBundleVersion(app, tag string) error {
+	out, err := a.runAll("/usr/bin/plutil", "-extract", "CFBundleShortVersionString", "raw", "-o", "-",
+		filepath.Join(app, "Contents", "Info.plist"))
+	if err != nil {
+		return fmt.Errorf("read app version: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	v := strings.TrimSpace(string(out))
+	if v != strings.TrimPrefix(tag, "v") || !newer(v, a.version) {
+		return fmt.Errorf("app version %q doesn't match release %s newer than %s", v, tag, a.version)
+	}
+	return nil
+}
+
+func (a *App) download(ctx context.Context, url, dst string) error {
+	resp, err := a.get(ctx, url)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	f, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	n, err := io.Copy(f, io.LimitReader(resp.Body, maxUpdateSize+1))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil && n > maxUpdateSize {
+		err = errors.New("download is too large")
+	}
+	return err
+}
+
+// verifyUpdate accepts app only if its signature is intact, it is signed by baton's team, and Gatekeeper accepts it
+// as a notarized Developer ID app.
+func (a *App) verifyUpdate(app string) error {
+	// codesign checks the signature and the requirement itself, so nothing depends on parsing its output
+	if out, err := a.runAll("/usr/bin/codesign", "--verify", "--deep", "--strict", "-R="+updateRequirement, app); err != nil {
+		return fmt.Errorf("not baton signed by team %s: %v: %s", updateTeam, err, strings.TrimSpace(string(out)))
+	}
+	out, err := a.runAll("/usr/sbin/spctl", "-a", "-t", "exec", "-vv", app)
+	if err != nil || !strings.Contains(string(out), ": accepted") || !hasLine(out, "source=Notarized Developer ID") {
+		return fmt.Errorf("Gatekeeper didn't accept it as notarized (%v): %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func hasLine(out []byte, line string) bool {
+	return slices.Contains(strings.Split(strings.ReplaceAll(string(out), "\r", ""), "\n"), line)
+}
+
+// installedBundle is the baton.app this process runs from, so an app in ~/Applications or anywhere else is the one
+// updated, not a second copy in /Applications.
+func (a *App) installedBundle() (string, error) {
+	if a.appPath != "" {
+		return a.appPath, nil
+	}
+	exe, err := os.Executable()
+	if err == nil {
+		exe, err = filepath.EvalSymlinks(exe)
+	}
+	if err != nil {
+		return "", err
+	}
+	bundle := filepath.Dir(filepath.Dir(filepath.Dir(exe))) // baton.app/Contents/MacOS/baton
+	if filepath.Ext(bundle) != ".app" {
+		return "", errors.New("baton isn't running from baton.app, so it can't update itself")
+	}
+	return bundle, nil
+}
+
+// swapApp puts src in place of the installed app; if anything fails the old app stays.
+func (a *App) swapApp(src string) error {
+	dst, err := a.installedBundle()
+	if err != nil {
+		return err
+	}
+	if syscall.Access(filepath.Dir(dst), 2) != nil { // W_OK
+		return fmt.Errorf("%s isn't writable, so baton can't replace itself there", filepath.Dir(dst))
+	}
+	return fsx.ReplaceDir(dst, func(tmp string) error { return fsx.CopyTree(src, tmp) })
+}
+
+// runAll is runCmd with stderr in the output, for codesign and spctl, which report there.
+func (a *App) runAll(name string, args ...string) ([]byte, error) {
+	if a.run != nil {
+		return a.run(name, args...)
+	}
+	return exec.Command(name, args...).CombinedOutput()
+}
+
+// extractUpdateZip unpacks the archive into dir itself, so what is written is exactly what was checked. It refuses,
+// before writing anything, an archive that could write outside baton.app or blow up: only plain files and folders
+// under baton.app/, no symlinks, no absolute or ".." paths, bounded count and size.
+func extractUpdateZip(path, dir string) error {
+	r, err := zip.OpenReader(path)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	if len(r.File) > 1000 {
+		return errors.New("update archive has too many files")
+	}
+	var total uint64
+	for _, f := range r.File {
+		name := strings.TrimSuffix(f.Name, "/")
+		mode := f.Mode()
+		if !strings.HasPrefix(name+"/", "baton.app/") || filepath.IsAbs(name) || filepath.Clean(name) != name ||
+			slices.Contains(strings.Split(name, "/"), "..") || !(mode.IsRegular() || mode.IsDir()) {
+			return fmt.Errorf("update archive has an unexpected entry %q", f.Name)
+		}
+		total += f.UncompressedSize64
+	}
+	if total > 4*maxUpdateSize {
+		return errors.New("update archive is too large unpacked")
+	}
+	dirs := map[string]fs.FileMode{}
+	for _, f := range r.File {
+		p := filepath.Join(dir, strings.TrimSuffix(f.Name, "/"))
+		if f.Mode().IsDir() {
+			dirs[p] = f.Mode().Perm()
+			if err := os.MkdirAll(p, 0o700); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			return err
+		}
+		if err := extractFile(f, p); err != nil {
+			return err
+		}
+	}
+	for p, perm := range dirs { // last, so a read-only folder doesn't block its own files
+		if err := os.Chmod(p, perm); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func extractFile(f *zip.File, dst string) error {
+	in, err := f.Open() // archive/zip fails the read if the data is longer than the header says
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) // EXCL: a repeated name is refused
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chmod(dst, f.Mode().Perm())
+	}
+	return err
+}

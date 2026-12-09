@@ -1,0 +1,70 @@
+// Package app holds baton's commands; the CLI and the menu bar daemon both call into it.
+package app
+
+import (
+	"log"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/DogukanK/baton/internal/chats"
+	"github.com/DogukanK/baton/internal/desktop"
+	"github.com/DogukanK/baton/internal/engine"
+	"github.com/DogukanK/baton/internal/keychain"
+	"github.com/DogukanK/baton/internal/oauth"
+	"github.com/DogukanK/baton/internal/state"
+)
+
+type App struct {
+	Store  *state.Store
+	KC     keychain.Keychain
+	Client *oauth.Client
+
+	Notify  func(text string) // nil-safe: use a.notify
+	Desktop desktop.Process
+
+	mu             sync.Mutex
+	ticking        sync.Mutex // held by each daemon tick; ImportFromMenu holds it to pause the loop
+	offer          *state.AccountKey
+	wantChats      bool                             // the next menu build fetches chats; set by WantChats and OfferHandoff
+	notified       map[string]time.Time             // last time each notification text was shown
+	logger         *log.Logger                      // set by LogToFile; nil means no log
+	unsaved        map[state.AccountKey]oauth.Creds // refreshed logins whose Keychain save failed; retried first
+	lastRecoverErr string                           // the interrupted-switch error followLive last logged, so it logs a stuck one once
+	autoFailAt     time.Time                        // last failed auto-switch; only the poll goroutine touches it
+	fetch          map[state.AccountKey]fetchSched  // per-account usage schedule and 429 backoff
+	chatCache      map[state.AccountKey]chatCacheEntry
+	chatClient     func(cookies map[string]string) *chats.Client                                         // test seam; nil means chats.NewClient
+	copyToClip     func(text string) error                                                               // test seam; nil means pbcopy
+	front          func() (bool, error)                                                                  // test seam; nil means desktop.Frontmost
+	idle           func() (time.Duration, error)                                                         // test seam; nil means engine.InputIdle
+	swap           func(kc keychain.Keychain, from, to state.AccountKey, toAccount map[string]any) error // test seam; nil means codeauth.Swap
+	run            func(name string, args ...string) ([]byte, error)                                     // test seam; nil means runCmd's exec
+	now            func() time.Time                                                                      // test seam; nil means time.Now
+	userHome       string                                                                                // test seam; "" means os.UserHomeDir
+	binDirs        []string                                                                              // test seam; nil means cliDirs' defaults
+	notice         time.Duration                                                                         // Desktop switch notice; New sets engine.DesktopNotice, tests leave 0
+	version        string                                                                                // the running build, like "v1.2.3"; "dev" never updates
+
+	updateTransport http.RoundTripper // test seam; nil means http.DefaultTransport
+	appPath         string            // test seam; "" means the bundle this process runs from
+}
+
+type chatCacheEntry struct {
+	at    time.Time
+	convs []chats.Conversation
+	err   error
+}
+
+// New wires the real Keychain, oauth endpoints and ~/.baton.
+func New(version string) (*App, error) {
+	st, err := state.Open()
+	if err != nil {
+		return nil, err
+	}
+	return &App{Store: st, KC: keychain.System(), Client: oauth.New(version), Desktop: desktop.SystemProcess(), notice: engine.DesktopNotice, version: version}, nil
+}
+
+func NewForTest(st *state.Store, kc keychain.Keychain, c *oauth.Client) *App {
+	return &App{Store: st, KC: kc, Client: c}
+}

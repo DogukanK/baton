@@ -1,0 +1,311 @@
+package engine
+
+import (
+	"testing"
+	"time"
+
+	"github.com/DogukanK/baton/internal/state"
+)
+
+var (
+	now  = time.Date(2026, 12, 6, 12, 0, 0, 0, time.Local)
+	set  = state.Settings{ThresholdPct: 95, HysteresisPct: 10, Cooldown: 5 * time.Minute, InputIdle: 60 * time.Second, Strategy: "best"}
+	kA   = state.AccountKey{AccountUUID: "a", OrgUUID: "o"}
+	kB   = state.AccountKey{AccountUUID: "b", OrgUUID: "o"}
+	kC   = state.AccountKey{AccountUUID: "c", OrgUUID: "o"}
+	accs = []state.Account{{Key: kA}, {Key: kB}, {Key: kC}}
+)
+
+func use(h5, d7 float64, reset time.Time) state.Usage {
+	return state.Usage{FiveHour: &state.Window{Pct: h5, ResetsAt: reset}, SevenDay: &state.Window{Pct: d7}}
+}
+
+func active() state.State { return state.State{ActiveCode: &kA, AutoSwitch: true} }
+
+func TestDecideSwitchesAtThreshold(t *testing.T) {
+	u := map[state.AccountKey]state.Usage{kA: use(95, 10, now), kB: use(10, 10, now)}
+	if d := Decide(now, active(), set, accs, u); !d.Switch || d.Target != kB {
+		t.Fatalf("%+v", d)
+	}
+	u[kA] = use(10, 94, now)
+	if d := Decide(now, active(), set, accs, u); d.Switch {
+		t.Fatalf("below threshold switched: %+v", d)
+	}
+	u[kA] = use(10, 96, now) // 7d triggers too
+	if d := Decide(now, active(), set, accs, u); !d.Switch {
+		t.Fatal("7d did not trigger")
+	}
+}
+
+func TestDecideBestPicksMostHeadroom(t *testing.T) {
+	u := map[state.AccountKey]state.Usage{kA: use(99, 0, now), kB: use(50, 20, now), kC: use(10, 60, now)}
+	if d := Decide(now, active(), set, accs, u); d.Target != kB {
+		t.Fatalf("want B (max 50), got %+v", d)
+	}
+	// tie on max: earliest 5h reset wins, zero time last
+	u = map[state.AccountKey]state.Usage{kA: use(99, 0, now), kB: use(30, 0, now.Add(2*time.Hour)), kC: use(30, 0, now.Add(time.Hour))}
+	if d := Decide(now, active(), set, accs, u); d.Target != kC {
+		t.Fatalf("want C (earlier reset), got %+v", d)
+	}
+	u[kC] = use(30, 0, time.Time{})
+	if d := Decide(now, active(), set, accs, u); d.Target != kB {
+		t.Fatalf("zero reset must sort last, got %+v", d)
+	}
+}
+
+func TestDecideHysteresisSkipsBorderline(t *testing.T) {
+	u := map[state.AccountKey]state.Usage{kA: use(96, 0, now), kB: use(88, 0, now)}
+	if d := Decide(now, active(), set, accs, u); d.Switch {
+		t.Fatalf("88%% should be skipped: %+v", d)
+	}
+}
+
+func TestDecideCooldown(t *testing.T) {
+	u := map[state.AccountKey]state.Usage{kA: use(99, 0, now), kB: use(10, 0, now)}
+	st := active()
+	st.LastSwitch = now.Add(-time.Minute)
+	if d := Decide(now, st, set, accs, u); d.Switch {
+		t.Fatal("switched inside cooldown")
+	}
+	st.LastSwitch = now.Add(-6 * time.Minute)
+	if d := Decide(now, st, set, accs, u); !d.Switch {
+		t.Fatal("did not switch after cooldown")
+	}
+}
+
+func TestDecideAllExhaustedStays(t *testing.T) {
+	u := map[state.AccountKey]state.Usage{kA: use(99, 0, now), kB: use(96, 0, now), kC: use(90, 0, now)}
+	d := Decide(now, active(), set, accs, u)
+	if d.Switch || !d.NotifyAllExhausted {
+		t.Fatalf("%+v", d)
+	}
+	st := active()
+	st.NotifiedAllExhausted = true
+	if d := Decide(now, st, set, accs, u); d.Switch || d.NotifyAllExhausted {
+		t.Fatalf("must notify once: %+v", d)
+	}
+}
+
+func TestDecideUsageErrorKeepsLastNumbers(t *testing.T) {
+	a := use(99, 0, now)
+	a.Err = "boom"
+	u := map[state.AccountKey]state.Usage{kA: a, kB: use(10, 0, now)}
+	if d := Decide(now, active(), set, accs, u); !d.Switch || d.Target != kB {
+		t.Fatalf("a failed reading's last numbers still count: %+v", d)
+	}
+	// a candidate whose reading failed only counts when nothing with a good reading has room
+	b := use(10, 0, now)
+	b.Err, b.FetchedAt, b.ReadFailed = "boom", now, true
+	u = map[state.AccountKey]state.Usage{kA: use(99, 0, now), kB: b, kC: use(40, 0, now)}
+	if d := Decide(now, active(), set, accs, u); d.Target != kC {
+		t.Fatalf("a good reading must win over a failed one: %+v", d)
+	}
+	delete(u, kC)
+	if d := Decide(now, active(), set, accs, u); !d.Switch || d.Target != kB {
+		t.Fatalf("a failed 10%% reading beats staying at 99%%: %+v", d)
+	}
+}
+
+func TestDecideSkipsDisabledAndUnhealthy(t *testing.T) {
+	u := map[state.AccountKey]state.Usage{kA: use(99, 0, now), kB: use(1, 0, now), kC: use(20, 0, now)}
+	as := []state.Account{{Key: kA}, {Key: kB, Disabled: true}, {Key: kC}}
+	if d := Decide(now, active(), set, as, u); d.Target != kC {
+		t.Fatalf("%+v", d)
+	}
+	as[1].Disabled, as[1].Unhealthy = false, true
+	if d := Decide(now, active(), set, as, u); d.Target != kC {
+		t.Fatalf("%+v", d)
+	}
+}
+
+func TestDecideAutoSwitchOff(t *testing.T) {
+	u := map[state.AccountKey]state.Usage{kA: use(99, 0, now), kB: use(10, 0, now)}
+	st := active()
+	st.AutoSwitch = false
+	if d := Decide(now, st, set, accs, u); d.Switch || d.NotifyAllExhausted {
+		t.Fatalf("%+v", d)
+	}
+}
+
+func TestCanRestartRequiresAllThree(t *testing.T) {
+	ok := RestartInputs{InputIdle: 2 * time.Minute, CurrentLimited: true, Now: now, DesktopFront: true}
+	if g, r := CanRestartDesktop(ok, set); !g {
+		t.Fatalf("all conditions met but refused: %s", r)
+	}
+	for _, c := range []struct {
+		mut  func(*RestartInputs)
+		want string
+	}{
+		{func(i *RestartInputs) { i.SessionBusy = true }, "session busy"},
+		{func(i *RestartInputs) { i.InputIdle = 10 * time.Second }, "you're active"},
+		{func(i *RestartInputs) { i.CurrentLimited = false }, "account still has room"},
+	} {
+		in := ok
+		c.mut(&in)
+		if g, r := CanRestartDesktop(in, set); g || r != c.want {
+			t.Fatalf("want %q, got %v %q", c.want, g, r)
+		}
+	}
+	// typing in another app doesn't hold back a Desktop that's out of room: it relaunches in the background
+	busyElsewhere := ok
+	busyElsewhere.InputIdle, busyElsewhere.DesktopFront = 0, false
+	if g, r := CanRestartDesktop(busyElsewhere, set); !g {
+		t.Fatalf("Desktop in the background waited: %s", r)
+	}
+}
+
+func TestParseHIDIdleTime(t *testing.T) {
+	out := "    | |   {\n    | | |   \"HIDIdleTime\" = 285749604791\n    | |   }\n"
+	d, err := parseHIDIdleTime(out)
+	if err != nil || d != 285749604791*time.Nanosecond {
+		t.Fatalf("%v %v", d, err)
+	}
+	if _, err := parseHIDIdleTime("nothing"); err == nil {
+		t.Fatal("want error")
+	}
+}
+
+func TestBestIgnoresHysteresisWhenAskedTo(t *testing.T) {
+	u := map[state.AccountKey]state.Usage{kA: use(10, 10, now), kB: use(90, 10, now), kC: {Limited: true, FiveHour: &state.Window{Pct: 100}}}
+	if k, ok := Best(accs, u, kA, set.ThresholdPct, now); !ok || k != kB {
+		t.Fatalf("Best = %v %v", k, ok)
+	}
+	if _, ok := Best(accs, u, kA, set.ThresholdPct-set.HysteresisPct, now); ok {
+		t.Fatal("90% passed the hysteresis limit")
+	}
+	if !Exhausted(use(95, 0, now), set, now) || Exhausted(use(94, 0, now), set, now) || Exhausted(state.Usage{Limited: true, Err: "x"}, set, now) {
+		t.Fatal("Exhausted wrong")
+	}
+}
+
+func TestCanRestartWaitsForNoticeAndPostpone(t *testing.T) {
+	in := RestartInputs{InputIdle: time.Hour, CurrentLimited: true, Now: now, PendingSince: now.Add(-time.Minute), Notice: DesktopNotice}
+	if g, r := CanRestartDesktop(in, set); g || r != "switching at 12:01" {
+		t.Fatalf("inside the notice: %v %q", g, r)
+	}
+	in.PendingSince = now.Add(-DesktopNotice)
+	if g, r := CanRestartDesktop(in, set); !g {
+		t.Fatalf("notice over but refused: %s", r)
+	}
+	in.PostponedUntil = now.Add(30 * time.Minute)
+	if g, r := CanRestartDesktop(in, set); g || r != "postponed until 12:30" {
+		t.Fatalf("postponed: %v %q", g, r)
+	}
+}
+
+func TestBestThreeAccountsSkipsLimitedAndDisabled(t *testing.T) {
+	cases := []struct {
+		name    string
+		accts   []state.Account
+		u       map[state.AccountKey]state.Usage
+		exclude state.AccountKey
+		want    state.AccountKey
+		ok      bool
+	}{
+		{"limited and disabled skipped", []state.Account{{Key: kA}, {Key: kB, Disabled: true}, {Key: kC}},
+			map[state.AccountKey]state.Usage{kA: {Limited: true, FiveHour: &state.Window{Pct: 100}}, kB: use(2, 0, now), kC: use(60, 0, now)},
+			state.AccountKey{}, kC, true},
+		{"active excluded, limited skipped", accs,
+			map[state.AccountKey]state.Usage{kA: use(99, 0, now), kB: {Limited: true, FiveHour: &state.Window{Pct: 100}}, kC: use(40, 0, now)},
+			kA, kC, true},
+		{"active excluded, other two out", []state.Account{{Key: kA}, {Key: kB, Disabled: true}, {Key: kC}},
+			map[state.AccountKey]state.Usage{kA: use(10, 0, now), kB: use(5, 0, now), kC: {Limited: true, FiveHour: &state.Window{Pct: 100}}},
+			kA, state.AccountKey{}, false},
+		{"lowest of two candidates", accs,
+			map[state.AccountKey]state.Usage{kA: use(99, 0, now), kB: use(50, 0, now), kC: use(20, 0, now)},
+			kA, kC, true},
+	}
+	for _, c := range cases {
+		if k, ok := Best(c.accts, c.u, c.exclude, set.ThresholdPct-set.HysteresisPct, now); k != c.want || ok != c.ok {
+			t.Errorf("%s: Best = %v %v", c.name, k, ok)
+		}
+	}
+}
+
+// What went wrong on Dec 6: the active account's reading was stale and rate-limited, and the other account sat
+// between the hysteresis limit and the threshold.
+func TestDecideAtRealLimitWithStaleReading(t *testing.T) {
+	later := now.Add(time.Hour)
+	stale := state.Usage{FiveHour: &state.Window{Pct: 100, ResetsAt: later}, Limited: true, Err: "usage rate limited"}
+	u := map[state.AccountKey]state.Usage{kA: stale, kB: use(88, 0, later)}
+	if d := Decide(now, active(), set, accs, u); !d.Switch || d.Target != kB {
+		t.Fatalf("stale 100%% must still switch to 88%%: %+v", d)
+	}
+	u[kB] = use(96, 0, later)
+	if d := Decide(now, active(), set, accs, u); d.Switch || !d.NotifyAllExhausted {
+		t.Fatalf("nowhere to go must say so: %+v", d)
+	}
+	// once A's window resets, it has room again whatever the old numbers said
+	if Exhausted(stale, set, later.Add(time.Second)) || !Exhausted(stale, set, now) {
+		t.Fatal("reset not honored")
+	}
+}
+
+func TestBestSkipsStaleTargetUntilItResets(t *testing.T) {
+	later := now.Add(time.Hour)
+	staleLow := state.Usage{FiveHour: &state.Window{Pct: 20, ResetsAt: later}, Err: "HTTP 500"}
+	u := map[state.AccountKey]state.Usage{kA: use(100, 0, later), kB: staleLow}
+	if _, ok := Best(accs[:2], u, kA, set.ThresholdPct, now); ok {
+		t.Fatal("a stale 20% may be far higher by now")
+	}
+	if k, ok := Best(accs[:2], u, kA, set.ThresholdPct, later.Add(time.Second)); !ok || k != kB {
+		t.Fatalf("after its reset it has room: %v %v", k, ok)
+	}
+}
+
+func TestNearingWarnsOnlyJustBelowTheThreshold(t *testing.T) {
+	reset := now.Add(2 * time.Hour)
+	for pct, want := range map[float64]bool{84: false, 85: true, 94: true, 95: false} {
+		if near, until := Nearing(use(pct, 0, reset), set, now); near != want || (near && !until.Equal(reset)) {
+			t.Errorf("%v%%: near %v until %v", pct, near, until)
+		}
+	}
+}
+
+func TestOrderStrategyUsesAccountsInSlotOrder(t *testing.T) {
+	order := set
+	order.Strategy = StrategyOrder
+	accts := []state.Account{{Key: kA, Slot: 1}, {Key: kB, Slot: 3}, {Key: kC, Slot: 2}}
+	u := map[state.AccountKey]state.Usage{kA: use(96, 0, now), kB: use(5, 0, now), kC: use(60, 0, now)}
+	if d := Decide(now, active(), order, accts, u); !d.Switch || d.Target != kC {
+		t.Fatalf("order: want slot 2 (C) even though B has more room, got %+v", d)
+	}
+	if d := Decide(now, active(), set, accts, u); d.Target != kB {
+		t.Fatalf("best: want B, got %+v", d)
+	}
+}
+
+// A backup whose last reading failed (429, 5xx, offline) but sat far below the limit must not block a switch,
+// nor make baton claim every account is full.
+func TestDecideFallsBackToAFailedReadingWithRoom(t *testing.T) {
+	later := now.Add(time.Hour)
+	u := map[state.AccountKey]state.Usage{kA: use(97, 0, later), kB: {FiveHour: &state.Window{Pct: 3, ResetsAt: later}, FetchedAt: now.Add(-20 * time.Minute), Err: "HTTP 502", ReadFailed: true}}
+	if d := Decide(now, active(), set, accs[:2], u); !d.Switch || d.Target != kB || d.NotifyAllExhausted {
+		t.Fatalf("want a switch to B: %+v", d)
+	}
+	// a failed reading close to the limit is still not trusted
+	u[kB] = state.Usage{FiveHour: &state.Window{Pct: 80, ResetsAt: later}, FetchedAt: now, Err: "HTTP 502", ReadFailed: true}
+	if d := Decide(now, active(), set, accs[:2], u); d.Switch {
+		t.Fatalf("an 80%% failed reading must not be a target: %+v", d)
+	}
+	// nor one whose last good numbers are hours old
+	u[kB] = state.Usage{FiveHour: &state.Window{Pct: 3, ResetsAt: later}, FetchedAt: now.Add(-3 * time.Hour), Err: "HTTP 502", ReadFailed: true}
+	if d := Decide(now, active(), set, accs[:2], u); d.Switch {
+		t.Fatalf("a 3-hour-old failed reading must not be a target: %+v", d)
+	}
+	// nor one whose login failed (Keychain unreadable, refresh error): switching there would just fail
+	u[kB] = state.Usage{FiveHour: &state.Window{Pct: 3, ResetsAt: later}, FetchedAt: now, Err: "keychain: access denied"}
+	if d := Decide(now, active(), set, accs[:2], u); d.Switch {
+		t.Fatalf("a login failure must not be a fallback target: %+v", d)
+	}
+}
+
+// An account whose saved login has started failing to refresh would leave Claude Code holding a dead login.
+func TestTargetsSkipAccountsFailingToRefresh(t *testing.T) {
+	later := now.Add(time.Hour)
+	accts := []state.Account{{Key: kA, Slot: 1}, {Key: kB, Slot: 2, RefreshFailures: 1}}
+	u := map[state.AccountKey]state.Usage{kA: use(97, 0, later), kB: use(0, 0, later)}
+	if d := Decide(now, active(), set, accts, u); d.Switch {
+		t.Fatalf("switched to an account failing to refresh: %+v", d)
+	}
+}

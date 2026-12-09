@@ -1,0 +1,338 @@
+package app
+
+import (
+	"archive/zip"
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/DogukanK/baton/internal/paths"
+	"github.com/DogukanK/baton/internal/state"
+)
+
+func TestSemverAndNewer(t *testing.T) {
+	cases := []struct {
+		v, cur string
+		want   bool
+	}{
+		{"v1.3.0", "v1.2.9", true},
+		{"v1.10.0", "v1.9.0", true},
+		{"v1.2.3", "v1.2.3", false},
+		{"v1.2.0", "v1.2.3", false},
+		{"v2.0.0", "dev", false},
+		{"v2.0.0", "v1.2.3-4-gabcdef", false},
+		{"v2.0.0", "v1.2.3-dirty", false},
+		{"v+2.0.0", "v1.0.0", false},
+		{"", "v1.0.0", false},
+		{"2.0.0", "v1.0.0", true},
+	}
+	for _, c := range cases {
+		if got := newer(c.v, c.cur); got != c.want {
+			t.Errorf("newer(%q, %q) = %v", c.v, c.cur, got)
+		}
+	}
+}
+
+type updateEnv struct {
+	*env
+	notes    []string
+	mu       sync.Mutex
+	hosts    []string // Host of every request the fake GitHub saw
+	tag      string
+	redirect string // where github.com sends the download
+	zip      []byte
+	team     string // TeamIdentifier codesign reports
+	spctl    string // spctl's output
+	launch   [][]string
+	app      string // the installed app
+}
+
+// newUpdateEnv: baton v1.2.0 installed in a temp dir; a fake GitHub (every host dials the same test server)
+// whose latest release is v1.3.0 with a properly signed and notarized zip.
+func newUpdateEnv(t *testing.T) *updateEnv {
+	t.Helper()
+	e := &updateEnv{env: newEnv(t), tag: "v1.3.0", redirect: "https://objects.githubusercontent.com/blob", team: updateTeam,
+		spctl: "baton.app: accepted\nsource=Notarized Developer ID\norigin=Developer ID Application: X (" + updateTeam + ")\n"}
+	e.a.version = "v1.2.0"
+	e.a.Notify = func(s string) { e.notes = append(e.notes, s) }
+
+	e.app = filepath.Join(e.dir, "Applications", "baton.app")
+	writeAll(t, map[string]string{filepath.Join(e.app, "Contents", "marker"): "old"})
+	e.a.appPath = e.app
+	e.pack(t, "1.3.0")
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		e.mu.Lock()
+		e.hosts = append(e.hosts, r.Host)
+		e.mu.Unlock()
+		switch r.Host + r.URL.Path {
+		case "api.github.com/repos/DogukanK/baton/releases/latest":
+			v := strings.TrimPrefix(e.tag, "v")
+			w.Write([]byte(`{"tag_name":"` + e.tag + `","assets":[{"name":"baton-` + v + `.zip","browser_download_url":"https://github.com/DogukanK/baton/releases/download/` + e.tag + `/baton-` + v + `.zip"}]}`))
+		case "github.com/DogukanK/baton/releases/download/" + e.tag + "/baton-" + strings.TrimPrefix(e.tag, "v") + ".zip":
+			http.Redirect(w, r, e.redirect, http.StatusFound)
+		case "objects.githubusercontent.com/blob", "evil.example.com/blob":
+			w.Write(e.zip)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	addr := srv.Listener.Addr().String()
+	tr := srv.Client().Transport.(*http.Transport).Clone()
+	// the URLs keep GitHub's names; the test cert is verified as the example.com it was issued for
+	tr.TLSClientConfig.ServerName = "example.com"
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	e.a.updateTransport = tr
+	e.a.run = func(name string, args ...string) ([]byte, error) {
+		switch name {
+		case "/usr/bin/codesign":
+			// the real codesign fails the requirement unless the app was signed by the team it names
+			if e.team != updateTeam || !slices.Contains(args, "-R="+updateRequirement) {
+				return []byte("test-requirement: code failed to satisfy specified code requirement(s)"), errors.New("exit status 3")
+			}
+			return nil, nil
+		case "/usr/sbin/spctl":
+			return []byte(e.spctl), nil
+		case launchctl:
+			e.launch = append(e.launch, args)
+			return nil, nil
+		}
+		return exec.Command(name, args...).CombinedOutput() // ditto
+	}
+	return e
+}
+
+// pack builds the release zip like scripts/release.sh, with an app whose Info.plist says version.
+func (e *updateEnv) pack(t *testing.T, version string) {
+	t.Helper()
+	src := filepath.Join(t.TempDir(), "baton.app")
+	writeAll(t, map[string]string{
+		filepath.Join(src, "Contents", "marker"): "new",
+		filepath.Join(src, "Contents", "Info.plist"): `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>` + version + `</string></dict></plist>
+`,
+	})
+	os.Chmod(filepath.Join(src, "Contents", "marker"), 0o755)
+	zip := filepath.Join(t.TempDir(), "baton.zip")
+	if out, err := exec.Command("/usr/bin/ditto", "-c", "-k", "--keepParent", src, zip).CombinedOutput(); err != nil {
+		t.Fatalf("ditto: %v %s", err, out)
+	}
+	e.zip, _ = os.ReadFile(zip)
+}
+
+func (e *updateEnv) installed(t *testing.T) string {
+	t.Helper()
+	return readFile(t, filepath.Join(e.app, "Contents", "marker"))
+}
+
+func TestCheckUpdate(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		version, tag, want string
+	}{
+		{"v1.2.0", "v1.3.0", "1.3.0"}, // newer
+		{"v1.2.0", "v1.2.0", ""},      // equal
+		{"v1.2.0", "v1.1.9", ""},      // older
+	} {
+		e := newUpdateEnv(t)
+		e.a.version, e.tag = c.version, c.tag
+		if err := e.a.CheckUpdate(ctx, false); err != nil {
+			t.Fatal(err)
+		}
+		st, _ := e.a.Store.State()
+		if got := e.a.UpdateAvailable(st); got != c.want {
+			t.Errorf("%s vs %s: available %q, want %q", c.tag, c.version, got, c.want)
+		}
+		if c.want != "" && (len(e.notes) != 1 || e.notes[0] != "baton 1.3.0 is available.") {
+			t.Errorf("notes = %q", e.notes)
+		}
+		if c.want == "" && len(e.notes) != 0 {
+			t.Errorf("automatic check said %q", e.notes)
+		}
+		if st.UpdateCheckedAt.IsZero() {
+			t.Error("check not remembered")
+		}
+	}
+
+	e := newUpdateEnv(t)
+	e.tag = "v1.2.0"
+	if err := e.a.CheckUpdate(ctx, true); err != nil || len(e.notes) != 1 || e.notes[0] != "baton is up to date." {
+		t.Fatalf("manual check: %v %q", err, e.notes)
+	}
+
+	// a dev build never asks GitHub
+	e = newUpdateEnv(t)
+	e.a.version = "dev"
+	if err := e.a.CheckUpdate(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.a.CheckUpdate(ctx, true); err == nil {
+		t.Fatal("manual check on a dev build should say it doesn't update")
+	}
+	if len(e.hosts) != 0 {
+		t.Fatalf("dev build asked %v", e.hosts)
+	}
+	if e.a.UpdateAvailable(e.state(t)) != "" {
+		t.Fatal("dev build offered an update")
+	}
+}
+
+func (e *updateEnv) state(t *testing.T) state.State {
+	t.Helper()
+	st, err := e.a.Store.State()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func TestAutoCheckUpdateOncePerDay(t *testing.T) {
+	e := newUpdateEnv(t)
+	now := time.Now()
+	e.a.now = func() time.Time { return now }
+	e.a.autoCheckUpdate(context.Background())
+	e.a.autoCheckUpdate(context.Background())
+	if len(e.hosts) != 1 {
+		t.Fatalf("checked %d times in a row", len(e.hosts))
+	}
+	now = now.Add(25 * time.Hour)
+	e.a.autoCheckUpdate(context.Background())
+	if len(e.hosts) != 2 {
+		t.Fatalf("no check after a day: %d", len(e.hosts))
+	}
+}
+
+func TestInstallUpdate(t *testing.T) {
+	e := newUpdateEnv(t)
+	if err := e.a.InstallUpdate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.installed(t); got != "new" {
+		t.Fatalf("installed app = %q", got)
+	}
+	if fi, err := os.Stat(filepath.Join(e.app, "Contents", "marker")); err != nil || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("file mode not kept: %v %v", fi.Mode(), err)
+	}
+	for _, p := range []string{e.app + ".tmp", e.app + ".old", filepath.Join(paths.Home(), "update")} {
+		if _, err := os.Stat(p); err == nil {
+			t.Errorf("%s left behind", p)
+		}
+	}
+	if len(e.launch) != 1 || strings.Join(e.launch[0][:2], " ") != "kickstart -k" || !strings.HasSuffix(e.launch[0][2], "/dev.baton") {
+		t.Fatalf("launchctl calls = %q", e.launch)
+	}
+}
+
+func TestInstallUpdateRefuses(t *testing.T) {
+	for name, spoil := range map[string]func(e *updateEnv){
+		"wrong team":       func(e *updateEnv) { e.team = "ABCDE12345" },
+		"not notarized":    func(e *updateEnv) { e.spctl = "baton.app: accepted\nsource=Developer ID\n" },
+		"rejected":         func(e *updateEnv) { e.spctl = "baton.app: rejected\nsource=Unnotarized Developer ID\n" },
+		"foreign redirect": func(e *updateEnv) { e.redirect = "https://evil.example.com/blob" },
+		"not newer":        func(e *updateEnv) { e.tag = "v1.2.0" },
+		"old app, new tag": func(e *updateEnv) { e.pack(t, "1.1.0") },
+		"app isn't tag":    func(e *updateEnv) { e.pack(t, "1.4.0") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newUpdateEnv(t)
+			spoil(e)
+			if err := e.a.InstallUpdate(context.Background()); err != errUpdateFailed {
+				t.Fatalf("err = %v", err)
+			}
+			if got := e.installed(t); got != "old" {
+				t.Fatalf("installed app = %q", got)
+			}
+			if _, err := os.Stat(filepath.Join(paths.Home(), "update")); err == nil {
+				t.Error("download left behind")
+			}
+			if len(e.launch) != 0 {
+				t.Errorf("restarted: %q", e.launch)
+			}
+			for _, h := range e.hosts {
+				if h == "evil.example.com" {
+					t.Fatal("followed a redirect off GitHub")
+				}
+			}
+		})
+	}
+}
+
+func TestExtractUpdateZip(t *testing.T) {
+	type entry struct {
+		name string
+		mode os.FileMode
+	}
+	write := func(t *testing.T, entries ...entry) string {
+		p := filepath.Join(t.TempDir(), "u.zip")
+		f, _ := os.Create(p)
+		w := zip.NewWriter(f)
+		for _, e := range entries {
+			h := &zip.FileHeader{Name: e.name}
+			h.SetMode(e.mode)
+			fw, _ := w.CreateHeader(h)
+			if !e.mode.IsDir() {
+				fw.Write([]byte("x"))
+			}
+		}
+		w.Close()
+		f.Close()
+		return p
+	}
+	dir := t.TempDir()
+	good := write(t, entry{"baton.app/", os.ModeDir | 0o755}, entry{"baton.app/Contents/MacOS/baton", 0o755},
+		entry{"baton.app/Contents/Info.plist", 0o644})
+	if err := extractUpdateZip(good, dir); err != nil {
+		t.Fatalf("good archive refused: %v", err)
+	}
+	for name, perm := range map[string]os.FileMode{"baton.app": 0o755, "baton.app/Contents/MacOS/baton": 0o755, "baton.app/Contents/Info.plist": 0o644} {
+		if fi, err := os.Stat(filepath.Join(dir, name)); err != nil || fi.Mode().Perm() != perm {
+			t.Errorf("%s: %v %v", name, fi.Mode(), err)
+		}
+	}
+
+	for name, entries := range map[string][]entry{
+		"dot dot":     {{"baton.app/x", 0o644}, {"baton.app/../../evil", 0o644}},
+		"absolute":    {{"baton.app/x", 0o644}, {"/tmp/evil", 0o644}},
+		"outside app": {{"baton.app/x", 0o644}, {"other.app/x", 0o644}},
+		"symlink":     {{"baton.app/x", 0o644}, {"baton.app/Contents/link", os.ModeSymlink | 0o777}},
+		"prefix only": {{"baton.app/x", 0o644}, {"baton.appx/y", 0o644}},
+		"repeated":    {{"baton.app/x", 0o644}, {"baton.app/x", 0o644}},
+	} {
+		dir := t.TempDir()
+		if err := extractUpdateZip(write(t, entries...), dir); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+		if name == "repeated" {
+			continue // refused while writing, inside dir
+		}
+		if left, _ := os.ReadDir(dir); len(left) != 0 {
+			t.Errorf("%s: wrote %v before refusing", name, left)
+		}
+	}
+}
+
+func TestInstallUpdateRefusesUnwritableFolder(t *testing.T) {
+	e := newUpdateEnv(t)
+	os.Chmod(filepath.Dir(e.app), 0o555) // e.g. /Applications for a standard user
+	t.Cleanup(func() { os.Chmod(filepath.Dir(e.app), 0o755) })
+	if err := e.a.InstallUpdate(context.Background()); err != errUpdateFailed {
+		t.Fatalf("err = %v", err)
+	}
+	if got := e.installed(t); got != "old" || len(e.launch) != 0 {
+		t.Fatalf("installed %q, launches %q", got, e.launch)
+	}
+}

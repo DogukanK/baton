@@ -1,0 +1,677 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/DogukanK/baton/internal/codeauth"
+	"github.com/DogukanK/baton/internal/desktop"
+	"github.com/DogukanK/baton/internal/keychain"
+	"github.com/DogukanK/baton/internal/paths"
+	"github.com/DogukanK/baton/internal/state"
+)
+
+var (
+	keyA = state.AccountKey{AccountUUID: acctA, OrgUUID: orgA}
+	keyB = state.AccountKey{AccountUUID: acctB, OrgUUID: orgB}
+)
+
+type switchEnv struct {
+	*env
+	dt    *fakeDesktop
+	notes []string
+	skew  time.Duration // added to the clock Tick schedules usage fetches by
+}
+
+// newSwitchEnv: accounts A ("work") and B ("home") saved; Code and Desktop on A; A is exhausted;
+// B has a Desktop snapshot; Desktop running and the user idle.
+func newSwitchEnv(t *testing.T) *switchEnv {
+	t.Helper()
+	e := &switchEnv{env: newEnv(t), dt: &fakeDesktop{running: true}}
+	e.a.Desktop = e.dt
+	e.a.Notify = func(s string) { e.notes = append(e.notes, s) }
+	e.a.now = func() time.Time { return time.Now().Add(e.skew) }
+	e.a.idle = func() (time.Duration, error) { return time.Hour, nil }
+	e.a.front = func() (bool, error) { return true, nil } // Desktop in front: the idle rule applies
+	e.a.SetChatHandoff(true)
+	oa := func(k state.AccountKey) map[string]any {
+		return map[string]any{"accountUuid": k.AccountUUID, "organizationUuid": k.OrgUUID, "emailAddress": k.AccountUUID + "@x.com"}
+	}
+	e.a.Store.SaveAccounts([]state.Account{
+		{Slot: 1, Key: keyA, Email: "a@x.com", Alias: "work", HasCode: true, HasDesktop: true, OAuthAccount: oa(keyA)},
+		{Slot: 2, Key: keyB, Email: "b@x.com", Alias: "home", HasCode: true, HasDesktop: true, OAuthAccount: oa(keyB)},
+	})
+	exp := strconv.FormatInt(hour().UnixMilli(), 10)
+	e.kc.Set("baton", acctB+":"+orgB+":code", []byte(`{"accessToken":"at-B","refreshToken":"rt-B","expiresAt":`+exp+`}`))
+	e.login(t, acctA, orgA, hour())
+	e.desktopLogin(t, acctB)
+	if err := desktop.Save(acctB); err != nil {
+		t.Fatal(err)
+	}
+	e.desktopLogin(t, acctA)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {Limited: true, FiveHour: &state.Window{Pct: 100}}})
+	e.a.Store.SaveState(state.State{ActiveCode: &keyA, ActiveDesktop: &keyA})
+	return e
+}
+
+// pendingB puts the env in the state SwitchCode(B) leaves: Code on B, Desktop pending B.
+func (e *switchEnv) pendingB(t *testing.T) {
+	t.Helper()
+	if err := e.a.SwitchCode(context.Background(), keyB); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (e *switchEnv) state(t *testing.T) state.State {
+	t.Helper()
+	st, err := e.a.Store.State()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func readFile(t *testing.T, p string) string {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// desktopFiles snapshots Desktop's live login files, to assert they were not touched.
+func desktopFiles(t *testing.T) string {
+	return readFile(t, filepath.Join(paths.DesktopDir(), "config.json")) + "|" + readFile(t, filepath.Join(paths.DesktopDir(), "Cookies"))
+}
+
+func TestSwitchCodeThenDesktopWhenIdle(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	blob, _ := e.kc.Get("Claude Code-credentials", "tester")
+	if !strings.Contains(string(blob), "rt-B") || !strings.Contains(string(blob), "mcpOAuth") {
+		t.Fatalf("live blob = %s", blob)
+	}
+	if !strings.Contains(readFile(t, filepath.Join(e.dir, ".claude.json")), acctB) {
+		t.Fatal("~/.claude.json not switched")
+	}
+	st := e.state(t)
+	if *st.ActiveCode != keyB || st.PendingDesktop == nil || *st.PendingDesktop != keyB || time.Since(st.LastSwitch) > time.Minute {
+		t.Fatalf("state after SwitchCode = %+v", st)
+	}
+
+	switched, reason, err := e.a.TryDesktop(context.Background(), false)
+	if err != nil || !switched || reason != "" {
+		t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
+	}
+	if e.dt.quits != 1 || e.dt.launches != 1 {
+		t.Fatalf("quits=%d launches=%d", e.dt.quits, e.dt.launches)
+	}
+	if got := readFile(t, filepath.Join(paths.DesktopDir(), "Cookies")); got != "cookies-"+acctB {
+		t.Fatalf("live Cookies = %q", got)
+	}
+	if got := readFile(t, filepath.Join(paths.Home(), "desktop", acctA, "Cookies")); got != "cookies-"+acctA {
+		t.Fatalf("A snapshot Cookies = %q", got)
+	}
+	st = e.state(t)
+	if st.ActiveDesktop == nil || *st.ActiveDesktop != keyB || st.PendingDesktop != nil || st.PendingReason != "" {
+		t.Fatalf("state after TryDesktop = %+v", st)
+	}
+	if !slices.Contains(e.notes, "Switching Claude Desktop to home") ||
+		!slices.Contains(e.notes, "Continue a chat from work? Pick it from the baton menu.") {
+		t.Fatalf("notes = %q", e.notes)
+	}
+	if k, ok := e.a.HandoffOffer(); !ok || k != keyA {
+		t.Fatal("handoff not offered for the previous account")
+	}
+	if switched, _, err := e.a.TryDesktop(context.Background(), false); switched || err != nil {
+		t.Fatal("nothing pending must be a no-op")
+	}
+}
+
+func TestDesktopWaitsWhenBusy(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	dir := filepath.Join(paths.ClaudeHome(), "sessions")
+	os.MkdirAll(dir, 0o700)
+	os.WriteFile(filepath.Join(dir, "1.json"), []byte(`{"pid":`+strconv.Itoa(os.Getpid())+`,"entrypoint":"claude-desktop","status":"busy"}`), 0o600)
+	before := desktopFiles(t)
+
+	switched, reason, err := e.a.TryDesktop(context.Background(), false)
+	if err != nil || switched || reason != "session busy" {
+		t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
+	}
+	if e.dt.quits != 0 || desktopFiles(t) != before {
+		t.Fatal("Desktop touched while busy")
+	}
+	if st := e.state(t); st.PendingDesktop == nil || *st.PendingDesktop != keyB || st.PendingReason != "session busy" {
+		t.Fatalf("state = %+v", st)
+	}
+}
+
+func TestDesktopQuitRefusedLeavesFilesAndBacksOff(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	e.dt.quitErr = desktop.ErrQuitRefused
+	before := desktopFiles(t)
+
+	switched, reason, err := e.a.TryDesktop(context.Background(), false)
+	if err != nil || switched || !strings.HasPrefix(reason, "retrying at ") {
+		t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
+	}
+	if desktopFiles(t) != before || desktop.HasSnapshot(acctA) || e.dt.launches != 0 {
+		t.Fatal("files touched or Desktop relaunched after a refused quit")
+	}
+	st := e.state(t)
+	if st.PendingDesktop == nil || *st.PendingDesktop != keyB {
+		t.Fatalf("pending lost: %+v", st)
+	}
+	if d := time.Until(st.DesktopBackoffUntil); d < 9*time.Minute || d > 10*time.Minute {
+		t.Fatalf("backoff = %v", d)
+	}
+	want := "Claude Desktop didn't quit. Will retry at " + st.DesktopBackoffUntil.Local().Format("15:04") + "."
+	if !slices.Contains(e.notes, want) {
+		t.Fatalf("notes = %q, want %q", e.notes, want)
+	}
+
+	// still backing off: no second quit attempt
+	if switched, reason, _ := e.a.TryDesktop(context.Background(), false); switched || !strings.HasPrefix(reason, "retrying at ") || e.dt.quits != 1 {
+		t.Fatalf("backoff ignored: %v %q quits=%d", switched, reason, e.dt.quits)
+	}
+	// --now bypasses the backoff
+	e.dt.quitErr = nil
+	if switched, _, err := e.a.TryDesktop(context.Background(), true); !switched || err != nil {
+		t.Fatalf("forced TryDesktop = %v %v", switched, err)
+	}
+	if st := e.state(t); !st.DesktopBackoffUntil.IsZero() || st.PendingDesktop != nil {
+		t.Fatalf("state after forced switch = %+v", st)
+	}
+}
+
+func TestDesktopNotRunningSwapsWithoutLaunch(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.dt.running = false
+	e.a.idle = func() (time.Duration, error) { return 0, nil } // the restart rule must not matter
+	e.pendingB(t)
+
+	switched, _, err := e.a.TryDesktop(context.Background(), false)
+	if err != nil || !switched {
+		t.Fatalf("TryDesktop = %v %v", switched, err)
+	}
+	if e.dt.quits != 0 || e.dt.launches != 0 {
+		t.Fatalf("quits=%d launches=%d", e.dt.quits, e.dt.launches)
+	}
+	if got := readFile(t, filepath.Join(paths.DesktopDir(), "Cookies")); got != "cookies-"+acctB {
+		t.Fatalf("live Cookies = %q", got)
+	}
+}
+
+// Forced, the pre-check is skipped, so this exercises the post-quit guard.
+func TestForeignDesktopLoginAborts(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	e.desktopLogin(t, "cccccccc-0000-0000-0000-000000000003")
+	before := desktopFiles(t)
+
+	switched, _, err := e.a.TryDesktop(context.Background(), true)
+	if err != nil || switched {
+		t.Fatalf("TryDesktop = %v %v", switched, err)
+	}
+	if desktopFiles(t) != before || desktop.HasSnapshot(acctA) || desktop.HasSnapshot("cccccccc-0000-0000-0000-000000000003") {
+		t.Fatal("files touched for a foreign login")
+	}
+	if e.dt.quits != 1 || e.dt.launches != 1 {
+		t.Fatalf("Desktop not relaunched: quits=%d launches=%d", e.dt.quits, e.dt.launches)
+	}
+	if !slices.Contains(e.notes, foreignDesktopMsg) {
+		t.Fatalf("notes = %q", e.notes)
+	}
+	if st := e.state(t); st.PendingDesktop == nil || *st.ActiveDesktop != keyA {
+		t.Fatalf("state = %+v", st)
+	}
+}
+
+func TestDesktopRunningErrorFailsClosed(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	e.dt.runErr = errors.New("pgrep: boom")
+	before := desktopFiles(t)
+
+	switched, reason, err := e.a.TryDesktop(context.Background(), true)
+	if err == nil || switched || reason == "" {
+		t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
+	}
+	if e.dt.quits != 0 || desktopFiles(t) != before {
+		t.Fatal("Desktop touched when its state is unknown")
+	}
+	if st := e.state(t); st.PendingDesktop == nil || st.PendingReason != reason {
+		t.Fatalf("state = %+v", st)
+	}
+}
+
+func TestDesktopLoggedOutRestoresWithoutSave(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	os.WriteFile(filepath.Join(paths.DesktopDir(), "config.json"), []byte(`{"lastKnownAccountUuid":"`+acctA+`"}`), 0o600)
+
+	switched, _, err := e.a.TryDesktop(context.Background(), false)
+	if err != nil || !switched {
+		t.Fatalf("TryDesktop = %v %v", switched, err)
+	}
+	if desktop.HasSnapshot(acctA) {
+		t.Fatal("a logged-out Desktop was saved")
+	}
+	if got := readFile(t, filepath.Join(paths.DesktopDir(), "Cookies")); got != "cookies-"+acctB {
+		t.Fatalf("live Cookies = %q", got)
+	}
+}
+
+func TestDesktopRestoreFailureStaysQuit(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	// an untagged snapshot dir makes Restore refuse, on both attempts
+	os.Remove(filepath.Join(paths.Home(), "desktop", acctB, "account-uuid"))
+
+	switched, _, err := e.a.TryDesktop(context.Background(), false)
+	if err == nil || switched {
+		t.Fatalf("TryDesktop = %v %v", switched, err)
+	}
+	if e.dt.launches != 0 {
+		t.Fatal("Desktop relaunched on a half-restored login")
+	}
+	if st := e.state(t); st.PendingDesktop == nil || *st.PendingDesktop != keyB || *st.ActiveDesktop != keyA {
+		t.Fatalf("state = %+v", st)
+	}
+	if !slices.Contains(e.notes, "Claude Desktop's switch failed. baton will retry.") {
+		t.Fatalf("notes = %q", e.notes)
+	}
+	st := e.state(t)
+	if !st.RelaunchDesktop || time.Until(st.DesktopBackoffUntil) < 9*time.Minute {
+		t.Fatalf("no relaunch debt or backoff: %+v", st)
+	}
+
+	// Desktop is quit now, but the backoff still holds: no new attempt (and no new backup) every tick
+	backups, _ := filepath.Glob(filepath.Join(paths.Home(), "backups", "*"))
+	if switched, reason, err := e.a.TryDesktop(context.Background(), false); switched || err != nil || !strings.HasPrefix(reason, "retrying at ") {
+		t.Fatalf("during backoff: TryDesktop = %v %q %v", switched, reason, err)
+	}
+	if again, _ := filepath.Glob(filepath.Join(paths.Home(), "backups", "*")); len(again) != len(backups) {
+		t.Fatal("a quit Desktop was retried during the backoff")
+	}
+
+	// once the snapshot is good and the backoff is over, the switch commits and Desktop comes back
+	os.WriteFile(filepath.Join(paths.Home(), "desktop", acctB, "account-uuid"), []byte(acctB), 0o600)
+	e.a.updateState(func(s *state.State) { s.DesktopBackoffUntil = time.Time{} })
+	if switched, _, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("retry: TryDesktop = %v %v", switched, err)
+	}
+	if st := e.state(t); e.dt.launches != 1 || st.RelaunchDesktop || *st.ActiveDesktop != keyB {
+		t.Fatalf("launches=%d state=%+v", e.dt.launches, st)
+	}
+}
+
+// A Desktop baton quit for a switch that went away meanwhile is relaunched, not left quit.
+func TestDesktopRelaunchedWhenSwitchAbandoned(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	os.Remove(filepath.Join(paths.Home(), "desktop", acctB, "account-uuid"))
+	if switched, _, _ := e.a.TryDesktop(context.Background(), false); switched || e.dt.running {
+		t.Fatal("restore should fail and leave Desktop quit")
+	}
+	e.a.updateState(func(s *state.State) { s.ClearPending() })
+	if switched, _, err := e.a.TryDesktop(context.Background(), false); switched || err != nil {
+		t.Fatalf("TryDesktop = %v %v", switched, err)
+	}
+	if e.dt.launches != 1 || e.state(t).RelaunchDesktop {
+		t.Fatalf("launches=%d relaunch=%v", e.dt.launches, e.state(t).RelaunchDesktop)
+	}
+}
+
+func TestSwitchCodeNoDesktopPendingWhenDisabled(t *testing.T) {
+	e := newSwitchEnv(t)
+	st := e.state(t)
+	st.DesktopDisabled = true
+	e.a.Store.SaveState(st)
+	e.pendingB(t)
+	if st := e.state(t); st.PendingDesktop != nil || *st.ActiveCode != keyB {
+		t.Fatalf("state = %+v", st)
+	}
+	if switched, _, err := e.a.TryDesktop(context.Background(), true); switched || err != nil || e.dt.quits != 0 {
+		t.Fatal("Desktop touched while disabled")
+	}
+}
+
+func TestBestTargetSkipsActive(t *testing.T) {
+	e := newSwitchEnv(t)
+	k, err := e.a.BestTarget()
+	if err == nil {
+		t.Fatalf("B has no usage yet, got %v", k)
+	}
+	// 90% is inside auto-switch's hysteresis band but still a manual candidate
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {}, keyB: {FiveHour: &state.Window{Pct: 90}}})
+	if k, err := e.a.BestTarget(); err != nil || k != keyB {
+		t.Fatalf("BestTarget = %v %v", k, err)
+	}
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyB: {FiveHour: &state.Window{Pct: 95}}})
+	if _, err := e.a.BestTarget(); err == nil {
+		t.Fatal("an account at the threshold was picked")
+	}
+}
+
+func TestForeignDesktopLoginNoQuitWithoutForce(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	e.desktopLogin(t, "cccccccc-0000-0000-0000-000000000003")
+	before := desktopFiles(t)
+
+	for range 2 {
+		switched, reason, err := e.a.TryDesktop(context.Background(), false)
+		if err != nil || switched || reason != foreignDesktopMsg {
+			t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
+		}
+	}
+	if e.dt.quits != 0 || e.dt.launches != 0 || desktopFiles(t) != before {
+		t.Fatal("Desktop quit or touched for a foreign login")
+	}
+	if n := slices.Index(e.notes, foreignDesktopMsg); n < 0 || slices.Contains(e.notes[n+1:], foreignDesktopMsg) {
+		t.Fatalf("want exactly one foreign notification, notes = %q", e.notes)
+	}
+	if st := e.state(t); st.PendingDesktop == nil || st.PendingReason != foreignDesktopMsg {
+		t.Fatalf("state = %+v", st)
+	}
+}
+
+func TestDesktopSwitchLockHeld(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	unlock, ok, err := e.a.Store.TryLock("desktop.lock")
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	before := desktopFiles(t)
+	switched, reason, err := e.a.TryDesktop(context.Background(), true)
+	if err != nil || switched || reason != "another Desktop switch is running" {
+		t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
+	}
+	if e.dt.quits != 0 || desktopFiles(t) != before {
+		t.Fatal("Desktop touched while another switch holds the lock")
+	}
+	unlock()
+	if switched, _, err := e.a.TryDesktop(context.Background(), true); !switched || err != nil {
+		t.Fatalf("after unlock: %v %v", switched, err)
+	}
+}
+
+func TestDesktopQuitErrorBacksOff(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	e.dt.quitErr = errors.New("osascript failed")
+	before := desktopFiles(t)
+
+	switched, reason, err := e.a.TryDesktop(context.Background(), false)
+	if err == nil || switched || !strings.HasPrefix(reason, "retrying at ") {
+		t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
+	}
+	st := e.state(t)
+	if time.Until(st.DesktopBackoffUntil) < 9*time.Minute || st.PendingDesktop == nil || desktopFiles(t) != before {
+		t.Fatalf("no backoff or files touched: %+v", st)
+	}
+	e.notes = nil
+	if switched, _, _ := e.a.TryDesktop(context.Background(), false); switched || e.dt.quits != 1 || len(e.notes) != 0 {
+		t.Fatalf("second poll quit again or re-notified: quits=%d notes=%q", e.dt.quits, e.notes)
+	}
+}
+
+func TestSwitchCodeInterruptedSwapExplains(t *testing.T) {
+	e := newSwitchEnv(t)
+	os.WriteFile(filepath.Join(paths.Home(), "swap-journal.json"), []byte("{not json"), 0o600)
+	err := e.a.SwitchCode(context.Background(), keyB)
+	if !errors.Is(err, codeauth.ErrSwapInterrupted) || !strings.Contains(err.Error(), "claude /login") {
+		t.Fatalf("err = %v", err)
+	}
+	if st := e.state(t); *st.ActiveCode != keyA || st.PendingDesktop != nil {
+		t.Fatalf("state changed: %+v", st)
+	}
+}
+
+func TestSwitchCodeJournalCleanupCountsAsDone(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.a.swap = func(keychain.Keychain, state.AccountKey, state.AccountKey, map[string]any) error {
+		return fmt.Errorf("%w: remove journal: busy", codeauth.ErrJournalCleanup)
+	}
+	if err := e.a.SwitchCode(context.Background(), keyB); err != nil {
+		t.Fatal(err)
+	}
+	if st := e.state(t); *st.ActiveCode != keyB || st.PendingDesktop == nil {
+		t.Fatalf("state = %+v", st)
+	}
+}
+
+func TestDesktopAdoptsManagedHandLogin(t *testing.T) {
+	// SwitchCode: no ActiveDesktop, Desktop signed in to A by hand -> A adopted, pending B.
+	e := newSwitchEnv(t)
+	e.a.Store.SaveState(state.State{ActiveCode: &keyA})
+	e.pendingB(t)
+	if st := e.state(t); st.ActiveDesktop == nil || *st.ActiveDesktop != keyA || *st.PendingDesktop != keyB {
+		t.Fatalf("SwitchCode did not adopt: %+v", st)
+	}
+
+	// TryDesktop: ActiveDesktop A, but Desktop was signed in to B by hand -> saved under B, not A.
+	e = newSwitchEnv(t)
+	e.pendingB(t)
+	e.desktopLogin(t, acctB)
+	os.WriteFile(filepath.Join(paths.DesktopDir(), "Cookies"), []byte("cookies-hand"), 0o600)
+	switched, _, err := e.a.TryDesktop(context.Background(), false)
+	if err != nil || !switched {
+		t.Fatalf("TryDesktop = %v %v", switched, err)
+	}
+	if desktop.HasSnapshot(acctA) {
+		t.Fatal("B's login was filed under A")
+	}
+	if got := readFile(t, filepath.Join(paths.Home(), "desktop", acctB, "Cookies")); got != "cookies-hand" {
+		t.Fatalf("B snapshot = %q", got)
+	}
+	if st := e.state(t); *st.ActiveDesktop != keyB || st.PendingDesktop != nil {
+		t.Fatalf("state = %+v", st)
+	}
+}
+
+// autoPendingB is pendingB done by auto-switch rather than the user.
+func (e *switchEnv) autoPendingB(t *testing.T) {
+	t.Helper()
+	if err := e.a.switchCode(context.Background(), keyB, &autoFrom{code: keyA}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// After an automatic switch, Desktop restarts only when its account is actually limited, not merely over the
+// auto-switch threshold.
+func TestDesktopRestartsOnlyWhenLimited(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.autoPendingB(t)
+	for _, u := range []state.Usage{
+		{FiveHour: &state.Window{Pct: 97}}, // over 95%, still has room
+		{FiveHour: &state.Window{Pct: 100, ResetsAt: time.Now().Add(-time.Minute)}, Limited: true}, // the window has reset since
+	} {
+		e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: u})
+		if switched, reason, err := e.a.TryDesktop(context.Background(), false); switched || err != nil || reason != "account still has room" {
+			t.Fatalf("usage %+v: TryDesktop = %v %q %v", u, switched, reason, err)
+		}
+	}
+	if e.dt.quits != 0 {
+		t.Fatal("Desktop restarted while its account had room")
+	}
+	// a failed fetch keeps the last reading: still at 100% until its reset
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 100, ResetsAt: time.Now().Add(time.Hour)}, Limited: true, Err: "HTTP 429"}})
+	if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("limited: TryDesktop = %v %q %v", switched, reason, err)
+	}
+}
+
+// The user's own switch moves Desktop without waiting for its account to run out, but still waits for a busy
+// session and for the notice, and only gives the notice once nothing else holds the restart back.
+func TestManualSwitchDoesNotWaitForTheLimit(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.a.notice = 2 * time.Minute
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 10}}})
+	e.autoPendingB(t)
+	e.pendingB(t) // the user asks for the switch auto-switch already queued
+	if !e.state(t).PendingManual {
+		t.Fatal("manual switch not recorded")
+	}
+
+	dir := filepath.Join(paths.ClaudeHome(), "sessions")
+	os.MkdirAll(dir, 0o700)
+	busy := filepath.Join(dir, "1.json")
+	os.WriteFile(busy, []byte(`{"pid":`+strconv.Itoa(os.Getpid())+`,"entrypoint":"claude-desktop","status":"busy"}`), 0o600)
+	if switched, reason, _ := e.a.TryDesktop(context.Background(), false); switched || reason != "session busy" || len(e.notes) != 0 {
+		t.Fatalf("busy: TryDesktop = %v %q, notes %q", switched, reason, e.notes)
+	}
+	os.Remove(busy)
+	if switched, reason, _ := e.a.TryDesktop(context.Background(), false); switched || !strings.HasPrefix(reason, "switching at ") {
+		t.Fatalf("notice: TryDesktop = %v %q", switched, reason)
+	}
+	if want := "Claude Desktop will switch to home in about 2 minutes, when you're idle. Postpone it from the baton menu."; !slices.Contains(e.notes, want) {
+		t.Fatalf("notes = %q", e.notes)
+	}
+	e.a.updateState(func(s *state.State) { s.NoticeSince = time.Now().Add(-3 * time.Minute) }) // the notice ran out
+	if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("after the notice: TryDesktop = %v %q %v", switched, reason, err)
+	}
+}
+
+// Desktop's account can fill up hours after Code switched: the 2-minute notice must still run from when the user
+// is told, not from when the switch became pending.
+func TestDesktopNoticeRunsFromTheWarning(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.a.notice = 2 * time.Minute
+	e.pendingB(t)
+	e.a.updateState(func(s *state.State) { s.PendingSince = time.Now().Add(-3 * time.Hour) })
+	if switched, reason, _ := e.a.TryDesktop(context.Background(), false); switched || !strings.HasPrefix(reason, "switching at ") {
+		t.Fatalf("restarted without a warning: TryDesktop = %v %q", switched, reason)
+	}
+	if len(e.notes) == 0 || !strings.Contains(e.notes[len(e.notes)-1], "will switch to home in about 2 minutes") {
+		t.Fatalf("notes = %q", e.notes)
+	}
+	if switched, _, _ := e.a.TryDesktop(context.Background(), false); switched {
+		t.Fatal("restarted before the notice ran out")
+	}
+}
+
+// Auto-switch decides on state read without the lock: a switch made since then wins, silently.
+func TestAutoSwitchYieldsToASwitchMadeMeanwhile(t *testing.T) {
+	e := newSwitchEnv(t)
+	before := e.state(t)
+	e.a.updateState(func(s *state.State) { s.LastSwitch = time.Now() }) // a manual switch landed
+	err := e.a.switchCode(context.Background(), keyB, &autoFrom{code: keyA, lastSwitch: before.LastSwitch})
+	if !errors.Is(err, errMovedMeanwhile) {
+		t.Fatalf("err = %v", err)
+	}
+	if st := e.state(t); *st.ActiveCode != keyA || st.PendingDesktop != nil {
+		t.Fatalf("state = %+v", st)
+	}
+	if !strings.Contains(readFile(t, filepath.Join(e.dir, ".claude.json")), acctA) {
+		t.Fatal("Claude Code moved")
+	}
+}
+
+// Code moving between two orgs of one account leaves Desktop alone: its login is per account.
+func TestSameAccountOtherOrgNeedsNoDesktopSwitch(t *testing.T) {
+	e := newSwitchEnv(t)
+	keyA2 := state.AccountKey{AccountUUID: acctA, OrgUUID: "org-a2"}
+	accts, _ := e.a.Store.Accounts()
+	accts = append(accts, state.Account{Slot: 3, Key: keyA2, Email: "a@x.com", HasCode: true, HasDesktop: true,
+		OAuthAccount: map[string]any{"accountUuid": acctA, "organizationUuid": "org-a2", "emailAddress": "a@x.com"}})
+	e.a.Store.SaveAccounts(accts)
+	e.kc.Set("baton", acctA+":org-a2:code", []byte(credsJSON("at-A2", hour())))
+	e.a.updateState(func(s *state.State) { s.PendingDesktop, s.PendingSince = &keyB, time.Now() }) // stale
+
+	if err := e.a.SwitchCode(context.Background(), keyA2); err != nil {
+		t.Fatal(err)
+	}
+	if st := e.state(t); *st.ActiveCode != keyA2 || st.PendingDesktop != nil {
+		t.Fatalf("state = %+v", st)
+	}
+	if switched, _, err := e.a.TryDesktop(context.Background(), false); switched || err != nil || e.dt.quits != 0 {
+		t.Fatal("Desktop restarted for another org of the same account")
+	}
+}
+
+// Unsaved Desktop login copies go after 30 days; the first-run backup and anything unrecognized stay.
+func TestPruneUnsavedBackups(t *testing.T) {
+	newEnv(t)
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	dir := filepath.Join(paths.Home(), "backups")
+	old := now.Add(-31 * 24 * time.Hour).Format(time.RFC3339)
+	recent := now.Add(-29 * 24 * time.Hour).Format(time.RFC3339)
+	names := map[string]bool{ // name: kept
+		old + "-unsaved-" + acctA:    false,
+		old + "-unsaved-unknown":     false,
+		recent + "-unsaved-" + acctA: true,
+		old:                          true, // the first-run backup
+		"notes-unsaved-x":            true,
+	}
+	for n := range names {
+		os.MkdirAll(filepath.Join(dir, n, "Cookies"), 0o700)
+	}
+	if err := pruneUnsavedBackups(now); err != nil {
+		t.Fatal(err)
+	}
+	for n, kept := range names {
+		if _, err := os.Stat(filepath.Join(dir, n)); (err == nil) != kept {
+			t.Errorf("%s: kept = %v, want %v", n, err == nil, kept)
+		}
+	}
+	os.RemoveAll(dir)
+	if err := pruneUnsavedBackups(now); err != nil {
+		t.Fatalf("no backups dir: %v", err)
+	}
+}
+
+// A Desktop login baton can't save (no token cache) is backed up before it is replaced, not destroyed.
+func TestDesktopUnsavedLoginBackedUp(t *testing.T) {
+	for _, c := range []struct{ cfg, dir string }{
+		{`{"lastKnownAccountUuid":"` + acctA + `"}`, "-unsaved-" + acctA},
+		{`{}`, "-unsaved-unknown"},
+	} {
+		e := newSwitchEnv(t)
+		e.pendingB(t)
+		os.WriteFile(filepath.Join(paths.DesktopDir(), "config.json"), []byte(c.cfg), 0o600)
+
+		if switched, _, err := e.a.TryDesktop(context.Background(), false); err != nil || !switched {
+			t.Fatalf("TryDesktop = %v %v", switched, err)
+		}
+		got, _ := filepath.Glob(filepath.Join(paths.Home(), "backups", "*"+c.dir, "Cookies"))
+		if len(got) != 1 || readFile(t, got[0]) != "cookies-"+acctA {
+			t.Fatalf("%s: backup = %v", c.cfg, got)
+		}
+		if readFile(t, filepath.Join(paths.DesktopDir(), "Cookies")) != "cookies-"+acctB {
+			t.Fatal("not switched")
+		}
+	}
+}
+
+// The menu bar app holds a refreshed login for B it couldn't save: a switch from another process (baton switch in
+// Terminal, with nothing in memory) must not install B's out-of-date saved copy.
+func TestSwitchRefusesAnAccountTheDaemonHasNotSaved(t *testing.T) {
+	e := newSwitchEnv(t)
+	markUnsaved(keyB)
+	if err := e.a.SwitchCode(context.Background(), keyB); err == nil || !strings.Contains(err.Error(), "hasn't saved") {
+		t.Fatalf("err = %v", err)
+	}
+	if st := e.state(t); *st.ActiveCode != keyA {
+		t.Fatal("switched anyway")
+	}
+	clearUnsaved(keyB)
+	if err := e.a.SwitchCode(context.Background(), keyB); err != nil {
+		t.Fatal(err)
+	}
+}

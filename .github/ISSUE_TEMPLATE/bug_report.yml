@@ -1,0 +1,31 @@
+name: Bug report
+description: Something doesn't work, or broke after a Claude update
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what you got.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: "`baton version`, macOS version, Claude Desktop version (About Claude)"
+      placeholder: baton 1.0.0, macOS 27.0, Claude 1.4
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: baton doctor
+      description: Output of `baton doctor`. Remove emails first.
+      render: text
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: The lines of ~/.baton/baton.log around the problem.
+      render: text
