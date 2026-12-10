@@ -20,6 +20,7 @@
 
 <p align="center">
   <a href="https://www.claudeai.directory/launches/baton" target="_blank" rel="noopener"><img src="https://www.claudeai.directory/badge/baton" alt="baton - Listed on Claude AI Directory" width="220" height="54" /></a>
+  <a href="https://www.producthunt.com/posts/baton-10?embed=true&utm_source=badge-featured&utm_medium=badge" target="_blank"><img src="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1352336&theme=light" alt="baton - Keep coding when one Claude subscription runs out | Product Hunt" width="250" height="54" /></a>
 </p>
 
 <p align="center">
