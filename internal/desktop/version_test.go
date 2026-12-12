@@ -21,8 +21,8 @@ func TestVersionReadsPlist(t *testing.T) {
 
 func TestUntested(t *testing.T) {
 	for v, want := range map[string]bool{
-		"18.35363.2": false, "18.99999.0": false, "18": false, "17.1.0": false,
-		"19.0.0": true, "19": true, "beta": true, "": true,
+		"18.35363.2": false, "19.9903.1": false, "19": false, "17.1.0": false,
+		"20.0.0": true, "20": true, "beta": true, "": true,
 	} {
 		if got := Untested(v); got != want {
 			t.Errorf("Untested(%q) = %v, want %v", v, got, want)
