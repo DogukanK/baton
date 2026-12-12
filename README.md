@@ -209,6 +209,16 @@ make install   # copy to /Applications, link the baton command, start at login
 Any Apple Development certificate works for your own Mac; pick one with `BATON_SIGN_ID="Apple Development: ..."`, or `BATON_SIGN_ID=- make sign` for ad hoc. A build made at a release tag updates itself like a download; other builds don't. See [CONTRIBUTING.md](CONTRIBUTING.md) for tests and releases, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the code fits together.
 </details>
 
+## Also by me
+
+**[Wrapped for Claude](https://wrapped.kurnaz.dev/?utm_source=baton)**: your Claude Code year as a tap-through story. Busiest hour, longest streak, top tools and a persona, read from the logs on your own Mac. One command, nothing uploaded:
+
+```
+npx wrapped-for-claude
+```
+
+Or [watch a sample](https://wrapped.kurnaz.dev/?demo&utm_source=baton) without installing anything.
+
 ## Unofficial
 
 baton is not made by or affiliated with Anthropic. It relies on undocumented parts of Claude Code and Claude Desktop, which an update can change; `baton doctor` is there to catch that before baton touches a login. Using several Claude subscriptions is your responsibility under Anthropic's terms. Security reports: [SECURITY.md](SECURITY.md). License: [MIT](LICENSE).
