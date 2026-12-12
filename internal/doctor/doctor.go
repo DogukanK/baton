@@ -80,14 +80,18 @@ func Desktop(env Env) []Check {
 	return append(out, c)
 }
 
-// desktopVersion warns about a Desktop newer than baton was tested with: baton then switches it only when asked.
+// DesktopVersionCheck names the check desktopVersion makes.
+const DesktopVersionCheck = "Desktop version"
+
+// desktopVersion warns about a Desktop newer than baton was tested with: baton then switches it automatically only
+// while every other Desktop check passes outright.
 func desktopVersion(env Env) Check {
-	c := Check{Name: "Desktop version"}
+	c := Check{Name: DesktopVersionCheck}
 	switch v, err := desktop.Version(env.DesktopPlist); {
 	case err != nil:
 		c.Warn, c.Detail = true, "can't read Claude Desktop's version"
 	case desktop.Untested(v):
-		c.Warn, c.Detail = true, v+" isn't tested yet, so baton switches Desktop only when you ask it to"
+		c.Warn, c.Detail = true, v+" isn't tested yet, so baton switches Desktop automatically only while the other Desktop checks all pass"
 	default:
 		c.OK, c.Detail = true, v
 	}

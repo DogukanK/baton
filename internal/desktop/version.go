@@ -7,8 +7,8 @@ import (
 )
 
 // TestedMajor is the newest Claude Desktop major version baton was tested with. Desktop's second number moves with
-// almost every release, so only a new major holds automatic Desktop switching back; the doctor's file checks catch
-// smaller layout changes before every switch.
+// almost every release, so only a new major makes baton stricter: it still switches automatically, but only while
+// every doctor Desktop check passes outright. The doctor's file checks run before every switch either way.
 const TestedMajor = 19
 
 // Version reads CFBundleShortVersionString from Desktop's Info.plist (XML or binary).

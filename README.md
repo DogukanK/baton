@@ -182,7 +182,7 @@ osascript -e "display notification \"now on $BATON_TO\" with title \"baton\""
 
 - **`baton doctor`** checks Desktop's login files and cookie format, the Keychain items, the Claude Code login, the usage endpoint, the LaunchAgent and other switchers still running.
 - If a Desktop check fails, baton pauses Desktop switching entirely until `baton doctor` passes, and keeps switching Claude Code. The menu says which check failed.
-- If Desktop is newer than baton was tested with, only automatic Desktop switching pauses. **Switch Desktop now** and `baton switch --now` still work.
+- If Desktop is newer than baton was tested with, baton still switches it automatically, but only while every `baton doctor` Desktop check passes outright; a warning holds the automatic switch. **Switch Desktop now** and `baton switch --now` still work.
 - The log is at `~/.baton/baton.log` (**Settings > Open log**). It never contains tokens, cookies, emails or chat text.
 
 ## Uninstall
