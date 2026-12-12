@@ -13,6 +13,7 @@ import (
 
 	"github.com/DogukanK/baton/internal/codeauth"
 	"github.com/DogukanK/baton/internal/desktop"
+	"github.com/DogukanK/baton/internal/doctor"
 	"github.com/DogukanK/baton/internal/engine"
 	"github.com/DogukanK/baton/internal/paths"
 	"github.com/DogukanK/baton/internal/sessions"
@@ -462,14 +463,29 @@ func (a *App) PostponeDesktop(d time.Duration) error {
 	return err
 }
 
-// DesktopUntested is why automatic Desktop switching is held back, when the installed Desktop is newer than
-// baton was tested with; else "". An unreadable version (Desktop not in /Applications) holds nothing back.
+// DesktopUntested is why automatic Desktop switching is held back on a Desktop newer than baton was tested with;
+// else "". Such a Desktop still switches automatically, but only while every other doctor Desktop check passes
+// outright, warnings included. An unreadable version (Desktop not in /Applications) holds nothing back.
 func (a *App) DesktopUntested() string {
 	v, err := desktop.Version(paths.DesktopInfoPlist())
 	if err != nil || !desktop.Untested(v) {
 		return ""
 	}
-	return "Claude Desktop " + v + " isn't tested yet"
+	return holdUntested(v, doctor.Desktop(a.DoctorEnv()))
+}
+
+// holdUntested picks the first Desktop check, other than the version itself, that didn't pass outright.
+func holdUntested(v string, checks []doctor.Check) string {
+	for _, c := range checks {
+		if !c.OK && c.Name != doctor.DesktopVersionCheck {
+			why := "Claude Desktop " + v + " isn't tested yet and the " + c.Name + " check didn't pass"
+			if c.Detail != "" {
+				why += ": " + c.Detail
+			}
+			return why
+		}
+	}
+	return ""
 }
 
 // restartInputs gathers the restart rule's inputs; anything unreadable counts against restarting.

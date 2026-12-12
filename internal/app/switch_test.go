@@ -14,6 +14,7 @@ import (
 
 	"github.com/DogukanK/baton/internal/codeauth"
 	"github.com/DogukanK/baton/internal/desktop"
+	"github.com/DogukanK/baton/internal/doctor"
 	"github.com/DogukanK/baton/internal/keychain"
 	"github.com/DogukanK/baton/internal/paths"
 	"github.com/DogukanK/baton/internal/state"
@@ -673,5 +674,33 @@ func TestSwitchRefusesAnAccountTheDaemonHasNotSaved(t *testing.T) {
 	clearUnsaved(keyB)
 	if err := e.a.SwitchCode(context.Background(), keyB); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestHoldUntested(t *testing.T) {
+	ok := []doctor.Check{{Name: "Desktop folder", OK: true}, {Name: doctor.DesktopVersionCheck, Warn: true}, {Name: "Desktop cookie format", OK: true}}
+	if why := holdUntested("20.1.0", ok); why != "" {
+		t.Fatalf("all other checks pass, want no hold, got %q", why)
+	}
+	warn := append(ok, doctor.Check{Name: "Desktop cookie key", Warn: true, Detail: "can't read it"})
+	if why := holdUntested("20.1.0", warn); !strings.Contains(why, "20.1.0 isn't tested yet") || !strings.Contains(why, "Desktop cookie key check didn't pass: can't read it") {
+		t.Fatalf("a warning must hold the switch, got %q", why)
+	}
+}
+
+func TestUntestedDesktopWaitsOnAWarning(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	plist := paths.DesktopInfoPlist()
+	os.MkdirAll(filepath.Dir(plist), 0o700)
+	os.WriteFile(plist, []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>99.0.0</string></dict></plist>`), 0o600)
+	// the fake Desktop's Cookies isn't a real database, so the cookie checks warn
+	switched, reason, err := e.a.TryDesktop(context.Background(), false)
+	if err != nil || switched || !strings.Contains(reason, "99.0.0 isn't tested yet and the") {
+		t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
+	}
+	if switched, _, err := e.a.TryDesktop(context.Background(), true); err != nil || !switched {
+		t.Fatalf("Switch Desktop now = %v %v", switched, err)
 	}
 }

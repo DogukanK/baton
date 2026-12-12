@@ -49,4 +49,4 @@ Off by default. When it's on, baton decrypts the previous account's saved Deskto
 
 ## Fragile parts
 
-baton depends on undocumented internals of Claude Code and Claude Desktop: the Keychain item name, Desktop's file layout and cookie encryption, and the usage endpoint. `baton doctor` checks each one. When a Desktop check fails, Desktop switching pauses entirely, forced switches included, until `baton doctor` passes. When Desktop is newer than the version baton was tested with, only automatic Desktop switching pauses. Code switching keeps working in both cases.
+baton depends on undocumented internals of Claude Code and Claude Desktop: the Keychain item name, Desktop's file layout and cookie encryption, and the usage endpoint. `baton doctor` checks each one. When a Desktop check fails, Desktop switching pauses entirely, forced switches included, until `baton doctor` passes. When Desktop is newer than the version baton was tested with, automatic Desktop switching goes ahead only while every Desktop check passes outright, warnings included. Code switching keeps working in both cases.
