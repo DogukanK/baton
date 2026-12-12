@@ -9,7 +9,7 @@ import (
 // TestedMajor is the newest Claude Desktop major version baton was tested with. Desktop's second number moves with
 // almost every release, so only a new major holds automatic Desktop switching back; the doctor's file checks catch
 // smaller layout changes before every switch.
-const TestedMajor = 18
+const TestedMajor = 19
 
 // Version reads CFBundleShortVersionString from Desktop's Info.plist (XML or binary).
 func Version(plist string) (string, error) {
