@@ -127,6 +127,10 @@ func codeLogin(env Env) Check {
 	if err := codeauth.LoginReadable(env.KC); err != nil {
 		return Check{Name: "Claude Code login", Detail: err.Error()}
 	}
+	if _, err := codeauth.ReadLive(env.KC); errors.Is(err, codeauth.ErrForeignLogin) {
+		return Check{Name: "Claude Code login", Warn: true, Detail: "the Keychain login and ~/.claude.json name different accounts; " +
+			"baton puts ~/.claude.json right when the login is a saved account, otherwise run claude, then /login"}
+	}
 	return Check{Name: "Claude Code login", OK: true}
 }
 
@@ -149,6 +153,9 @@ func usage(env Env) Check {
 	c := Check{Name: "Usage endpoint"}
 	live, err := codeauth.ReadLive(env.KC)
 	switch {
+	case errors.Is(err, codeauth.ErrForeignLogin):
+		c.Warn, c.Detail = true, "not tested: see Claude Code login"
+		return c
 	case err != nil:
 		c.Warn, c.Detail = true, "no Claude Code login to test with"
 		return c

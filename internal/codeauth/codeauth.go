@@ -419,6 +419,68 @@ func writeOAuthAccount(acct json.RawMessage) error {
 	return fsx.WriteFileAtomic(paths.ClaudeJSON(), append(b, '\n'), perm)
 }
 
+// LoginKey returns the account Claude Code's Keychain credential names itself; zero if it names none, and an
+// empty OrgUUID if it names no organization.
+func LoginKey(kc keychain.Keychain) (state.AccountKey, error) {
+	_, _, blob, err := readBlob(kc)
+	if err != nil {
+		return state.AccountKey{}, err
+	}
+	var c map[string]any
+	json.Unmarshal(blob["claudeAiOauth"], &c)
+	k, _ := ids(c)
+	return k, nil
+}
+
+// ConfigKey returns the account ~/.claude.json's oauthAccount names.
+func ConfigKey() (state.AccountKey, error) {
+	acct, err := ReadOAuthAccount()
+	if err != nil {
+		return state.AccountKey{}, err
+	}
+	k, _ := ids(acct)
+	return k, nil
+}
+
+// ErrPlaintextLogin: Claude Code also keeps a login in ~/.claude/.credentials.json (its fallback when the Keychain
+// can't be written), so the Keychain may not be the login it uses.
+var ErrPlaintextLogin = errors.New("Claude Code also has a login in ~/.claude/.credentials.json, so baton can't tell which account it uses")
+
+// FixOAuthAccount sets ~/.claude.json's oauthAccount to want when Claude Code's Keychain credential names want's
+// account and ~/.claude.json names another. Claude Code sends requests with the credential, so that is the login;
+// ~/.claude.json can fall behind it, e.g. a Claude Code process that started before a switch saves its old
+// oauthAccount back over the new one. A credential that names no organization matches on the account alone.
+// It reports whether it wrote.
+func FixOAuthAccount(kc keychain.Keychain, want map[string]any) (bool, error) {
+	key, _ := ids(want)
+	if key.AccountUUID == "" || key.OrgUUID == "" {
+		return false, errors.New("fix ~/.claude.json: saved oauthAccount has no account or organization")
+	}
+	raw, err := encode(want, false)
+	if err != nil {
+		return false, err
+	}
+	release, err := lockCredentials() // no switch or token refresh lands between the check and the write
+	if err != nil {
+		return false, fmt.Errorf("fix ~/.claude.json: %w", err)
+	}
+	defer release()
+	if _, err := os.Stat(filepath.Join(paths.ClaudeHome(), ".credentials.json")); err == nil {
+		return false, ErrPlaintextLogin
+	}
+	k, err := LoginKey(kc)
+	if err != nil || k.AccountUUID != key.AccountUUID || (k.OrgUUID != "" && k.OrgUUID != key.OrgUUID) {
+		return false, err
+	}
+	if c, err := ConfigKey(); err == nil && c == key {
+		return false, nil
+	}
+	if err := writeOAuthAccount(raw); err != nil {
+		return false, fmt.Errorf("fix ~/.claude.json: %w", err)
+	}
+	return true, nil
+}
+
 // ReadOAuthAccount returns the live oauthAccount object from ~/.claude.json (ids, emails, names; no tokens).
 func ReadOAuthAccount() (map[string]any, error) {
 	cj, _, err := readClaudeJSON()

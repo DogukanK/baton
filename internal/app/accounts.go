@@ -34,6 +34,9 @@ func (a *App) Add(ctx context.Context) (state.Account, error) {
 		return state.Account{}, interrupted
 	}
 	live, err := codeauth.ReadLive(a.KC)
+	if errors.Is(err, codeauth.ErrForeignLogin) { // ~/.claude.json left behind a saved login: put it right
+		live, err = a.fixClaudeJSON(err, false)
+	}
 	if errors.Is(err, keychain.ErrNotFound) {
 		return state.Account{}, errors.New("Claude Code isn't logged in. Run claude, then /login, and try again.")
 	}

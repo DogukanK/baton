@@ -199,3 +199,18 @@ func TestDoctorDesktopVersion(t *testing.T) {
 		t.Fatalf("a newer Desktop must only warn: %v", f)
 	}
 }
+
+// A Keychain login and ~/.claude.json that name different accounts is named as such, not as "no login".
+func TestDoctorNamesALoginMismatch(t *testing.T) {
+	env := healthyDesktop(t, "24")
+	cj := filepath.Join(t.TempDir(), ".claude.json")
+	os.WriteFile(cj, []byte(`{"oauthAccount":{"accountUuid":"a","organizationUuid":"o"}}`), 0o600)
+	t.Setenv("BATON_CLAUDE_JSON", cj)
+	env.KC.Set("Claude Code-credentials", os.Getenv("USER"), []byte(`{"claudeAiOauth":{"accessToken":"at","refreshToken":"rt","expiresAt":1,"accountUuid":"b"}}`))
+	if c := codeLogin(env); c.OK || !c.Warn || !strings.Contains(c.Detail, "different accounts") {
+		t.Fatalf("login check: %+v", c)
+	}
+	if c := usage(env); c.OK || c.Detail != "not tested: see Claude Code login" {
+		t.Fatalf("usage check: %+v", c)
+	}
+}
