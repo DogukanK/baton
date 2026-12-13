@@ -225,6 +225,11 @@ func (a *App) followLive() {
 		return
 	}
 	live, err := codeauth.ReadLive(a.KC)
+	if errors.Is(err, codeauth.ErrForeignLogin) {
+		live, err = a.fixClaudeJSON(err, true)
+	} else {
+		a.loginSeen, a.lastLoginErr = loginPair{}, ""
+	}
 	if err != nil {
 		return // logged out or unreadable: poll reports it
 	}
@@ -243,6 +248,84 @@ func (a *App) followLive() {
 		return
 	}
 	a.logf("Claude Code is on account %s: baton follows it", k.AccountUUID)
+}
+
+// loginPair is a mismatch between the account Claude Code's Keychain login names and the one ~/.claude.json names.
+type loginPair struct{ login, config state.AccountKey }
+
+// maxLoginFixes is how many times an hour the daemon puts ~/.claude.json back for one mismatch. More means a
+// Claude Code process keeps writing the old account back, and rewriting the file every tick would only fight it.
+const maxLoginFixes = 3
+
+// fixClaudeJSON handles a ~/.claude.json that names another account than Claude Code's Keychain login: when the
+// login is a saved account, it puts that account's oauthAccount back, or every usage read and switch would stop on
+// ErrForeignLogin until the user logged in again. foreign is ReadLive's error; the caller holds the store lock.
+// The daemon (daemon set) repairs a mismatch only once the tick before saw it too, since a /login writes the
+// Keychain and ~/.claude.json one after the other, and stops repairing one that keeps coming back.
+func (a *App) fixClaudeJSON(foreign error, daemon bool) (codeauth.Live, error) {
+	fail := func(err error) (codeauth.Live, error) {
+		if msg := fmt.Sprint(err); msg != a.lastLoginErr { // logged once, not every tick
+			a.lastLoginErr = msg
+			a.logf("check Claude Code's login: %v", err)
+		}
+		return codeauth.Live{}, err
+	}
+	k, err := codeauth.LoginKey(a.KC)
+	if err != nil {
+		return fail(err)
+	}
+	c, _ := codeauth.ConfigKey() // unreadable or missing: zero, still a mismatch to repair
+	p := loginPair{k, c}
+	now := a.clock()
+	var fixes []time.Time
+	if daemon {
+		if p != a.loginSeen {
+			a.loginSeen = p
+			return codeauth.Live{}, foreign
+		}
+		for _, t := range a.loginFixes[p] {
+			if now.Sub(t) < time.Hour {
+				fixes = append(fixes, t)
+			}
+		}
+		if len(fixes) >= maxLoginFixes {
+			a.notify("A Claude Code session keeps putting another account back in ~/.claude.json. Quit the Claude Code sessions that were open before the switch.")
+			return fail(fmt.Errorf("%w; a Claude Code session keeps writing account %s back, so baton stopped putting it right for now", foreign, c.AccountUUID))
+		}
+	}
+	accts, err := a.Store.Accounts()
+	if err != nil {
+		return fail(err)
+	}
+	var match []int
+	for i, x := range accts {
+		if x.HasCode && x.OAuthAccount != nil && x.Key.AccountUUID == k.AccountUUID && (k.OrgUUID == "" || x.Key.OrgUUID == k.OrgUUID) {
+			match = append(match, i)
+		}
+	}
+	if k.AccountUUID == "" || len(match) != 1 { // none saved, or no organization to tell two apart
+		return fail(fmt.Errorf("%w; run claude, then /login", foreign))
+	}
+	wrote, err := codeauth.FixOAuthAccount(a.KC, accts[match[0]].OAuthAccount)
+	if err != nil {
+		return fail(err)
+	}
+	if wrote {
+		if len(fixes) == 0 { // a repeat within the hour is not logged again
+			a.logf("~/.claude.json named account %s, not Claude Code's login %s: set it back", c.AccountUUID, k.AccountUUID)
+		}
+		if daemon {
+			if a.loginFixes == nil {
+				a.loginFixes = map[loginPair][]time.Time{}
+			}
+			a.loginFixes[p] = append(fixes, now)
+		}
+	}
+	live, err := codeauth.ReadLive(a.KC)
+	if err != nil {
+		return fail(err)
+	}
+	return live, nil
 }
 
 func (a *App) clock() time.Time {

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log"
@@ -1012,4 +1013,179 @@ func TestFollowLiveNeverUndoesASwitchInProgress(t *testing.T) {
 	if st := e.state(t); *st.ActiveCode != keyB {
 		t.Fatalf("followLive set ActiveCode back to %v while Claude Code is on B", st.ActiveCode.AccountUUID)
 	}
+}
+
+// staleClaudeJSON makes Claude Code's Keychain login name acct (and org, unless "") while ~/.claude.json names A,
+// as a Claude Code process that started before a switch leaves it.
+func (e *switchEnv) staleClaudeJSON(t *testing.T, acct, org string) {
+	t.Helper()
+	e.login(t, acctA, orgA, hour())
+	ids := `,"accountUuid":"` + acct + `"`
+	if org != "" {
+		ids += `,"organizationUuid":"` + org + `"`
+	}
+	exp := strconv.FormatInt(hour().UnixMilli(), 10)
+	e.kc.Set("Claude Code-credentials", "tester", []byte(`{"claudeAiOauth":{"accessToken":"at-`+acct+`","refreshToken":"rt-`+acct+
+		`","expiresAt":`+exp+ids+`}}`))
+}
+
+// configBackToA makes ~/.claude.json name A again and leaves the Keychain as it is.
+func (e *switchEnv) configBackToA(t *testing.T) {
+	t.Helper()
+	cj := `{"oauthAccount":{"accountUuid":"` + acctA + `","organizationUuid":"` + orgA + `","emailAddress":"` + acctA + `@x.com"}}`
+	if err := os.WriteFile(filepath.Join(e.dir, ".claude.json"), []byte(cj), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (e *switchEnv) configAcct() string { a, _ := liveKey(e.env); return a }
+
+func (e *switchEnv) captureLog() *bytes.Buffer {
+	var b bytes.Buffer
+	e.a.logger = log.New(&b, "", 0)
+	return &b
+}
+
+// The Keychain login names B while ~/.claude.json still names A. baton waits one tick (a /login writes the two one
+// after the other), then puts B's oauthAccount back and follows B. An automatic switch in the first tick must not
+// skip that wait.
+func TestTickFixesClaudeJSONLeftBehindTheLogin(t *testing.T) {
+	e := newSwitchEnv(t) // A exhausted, so the first tick tries an automatic switch to B
+	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 20, "at-" + acctB: 30}, refresh: 200}
+	api.serve(t, e)
+	logs := e.captureLog()
+	e.staleClaudeJSON(t, acctB, orgB)
+	e.a.Tick(context.Background())
+	if e.configAcct() != acctA {
+		t.Fatal("~/.claude.json changed on the first tick that saw the mismatch")
+	}
+	e.a.Tick(context.Background())
+	if live, err := codeauth.ReadLive(e.kc); err != nil || live.Key != keyB {
+		t.Fatalf("live %v, err %v", live.Key, err)
+	}
+	if st := e.state(t); *st.ActiveCode != keyB {
+		t.Fatalf("ActiveCode = %v, want B", st.ActiveCode.AccountUUID)
+	}
+	if n := strings.Count(logs.String(), "set it back"); n != 1 {
+		t.Fatalf("logged the repair %d times:\n%s", n, logs)
+	}
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if api.refreshCalls != 0 {
+		t.Fatalf("refreshed %d times", api.refreshCalls)
+	}
+}
+
+// An automatic switch runs inside the daemon, so it leaves a lagging ~/.claude.json to followLive and its wait.
+func TestAutoSwitchLeavesClaudeJSONToFollowLive(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.staleClaudeJSON(t, acctB, orgB)
+	st := e.state(t)
+	if err := e.a.switchCode(context.Background(), keyB, &autoFrom{code: *st.ActiveCode, lastSwitch: st.LastSwitch}); err == nil {
+		t.Fatal("switched over a mismatched login")
+	}
+	if e.configAcct() != acctA {
+		t.Fatal("an automatic switch rewrote ~/.claude.json")
+	}
+}
+
+// A Claude Code process that keeps writing A back is not fought every tick: after maxLoginFixes repairs in an hour
+// baton stops, logs it once and tells the user.
+func TestFollowLiveStopsFightingAStaleWriter(t *testing.T) {
+	e := newSwitchEnv(t)
+	logs := e.captureLog()
+	e.staleClaudeJSON(t, acctB, orgB)
+	for i := range maxLoginFixes {
+		e.a.followLive()
+		e.a.followLive()
+		if e.configAcct() != acctB {
+			t.Fatalf("repair %d not done", i+1)
+		}
+		e.configBackToA(t)
+	}
+	for range 3 {
+		e.a.followLive()
+	}
+	if e.configAcct() != acctA {
+		t.Fatal("kept rewriting ~/.claude.json past the limit")
+	}
+	if n := strings.Count(logs.String(), "set it back"); n != 1 {
+		t.Errorf("logged the repair %d times", n)
+	}
+	if n := strings.Count(logs.String(), "stopped putting it right"); n != 1 {
+		t.Errorf("logged the stop %d times", n)
+	}
+	if len(e.notes) != 1 {
+		t.Errorf("notes = %q", e.notes)
+	}
+}
+
+// A login baton has no saved oauthAccount for is left alone, and logged once while it lasts. A logout in between
+// ends it, so the next mismatch is logged again.
+func TestFollowLiveLeavesAnUnknownLoginAlone(t *testing.T) {
+	e := newSwitchEnv(t)
+	logs := e.captureLog()
+	e.staleClaudeJSON(t, "acct-x", "org-x")
+	before := readFile(t, filepath.Join(e.dir, ".claude.json"))
+	for range 3 {
+		e.a.followLive()
+	}
+	if readFile(t, filepath.Join(e.dir, ".claude.json")) != before {
+		t.Fatal("~/.claude.json touched")
+	}
+	if st := e.state(t); *st.ActiveCode != keyA {
+		t.Fatalf("ActiveCode = %v", st.ActiveCode.AccountUUID)
+	}
+	if n := strings.Count(logs.String(), "check Claude Code's login"); n != 1 {
+		t.Fatalf("logged %d times:\n%s", n, logs)
+	}
+	e.kc.Delete("Claude Code-credentials", "tester") // logged out
+	e.a.followLive()
+	e.staleClaudeJSON(t, "acct-x", "org-x")
+	e.a.followLive()
+	e.a.followLive()
+	if n := strings.Count(logs.String(), "check Claude Code's login"); n != 2 {
+		t.Fatalf("logged %d times after a new mismatch:\n%s", n, logs)
+	}
+}
+
+// A credential that names no organization matches the one saved account with its account id.
+func TestFollowLiveFixesALoginThatNamesNoOrganization(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.staleClaudeJSON(t, acctB, "")
+	e.a.followLive()
+	e.a.followLive()
+	if e.configAcct() != acctB {
+		t.Fatal("~/.claude.json not put back to B")
+	}
+}
+
+// baton switch and baton add put a lagging ~/.claude.json right themselves, without the daemon.
+func TestSwitchAndAddFixClaudeJSONFirst(t *testing.T) {
+	t.Run("switch", func(t *testing.T) {
+		e := newSwitchEnv(t)
+		exp := strconv.FormatInt(hour().UnixMilli(), 10)
+		e.kc.Set("baton", acctA+":"+orgA+":code", []byte(`{"accessToken":"at-A","refreshToken":"rt-A","expiresAt":`+exp+`}`))
+		e.staleClaudeJSON(t, acctB, orgB)
+		st := e.state(t)
+		st.ActiveCode = &keyB
+		e.a.Store.SaveState(st)
+		if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+			t.Fatal(err)
+		}
+		if blob, _ := e.kc.Get("Claude Code-credentials", "tester"); !strings.Contains(string(blob), "rt-A") || e.configAcct() != acctA {
+			t.Fatalf("not switched to A: %s", blob)
+		}
+		if c, err := codeauth.Load(e.kc, keyB); err != nil || c.RefreshToken != "rt-"+acctB {
+			t.Fatalf("B's live login not saved: %v %v", c.RefreshToken, err)
+		}
+	})
+	t.Run("add", func(t *testing.T) {
+		e := newSwitchEnv(t)
+		e.staleClaudeJSON(t, acctB, orgB)
+		acct, err := e.a.Add(context.Background())
+		if err != nil || acct.Key != keyB || e.configAcct() != acctB {
+			t.Fatalf("added %v, err %v, ~/.claude.json %s", acct.Key, err, e.configAcct())
+		}
+	})
 }

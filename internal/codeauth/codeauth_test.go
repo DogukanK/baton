@@ -609,3 +609,81 @@ func TestSwapRollsBack(t *testing.T) {
 		})
 	}
 }
+
+// blobNaming is liveBlob with the credential naming k, as Claude Code writes it.
+func blobNaming(t *testing.T, k state.AccountKey) []byte {
+	t.Helper()
+	var m map[string]any
+	json.Unmarshal([]byte(liveBlob), &m)
+	c := m["claudeAiOauth"].(map[string]any)
+	c["accountUuid"], c["organizationUuid"] = k.AccountUUID, k.OrgUUID
+	b, _ := json.Marshal(m)
+	return b
+}
+
+func TestFixOAuthAccount(t *testing.T) {
+	t.Run("credential names want, claude.json is stale", func(t *testing.T) {
+		kc := setup(t, keyA)
+		kc.Set(codeServices[0], "tester", blobNaming(t, keyB))
+		wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com"))
+		if err != nil || !wrote {
+			t.Fatalf("wrote %v, err %v", wrote, err)
+		}
+		live, err := ReadLive(kc)
+		if err != nil || live.Key != keyB || live.Email != "b@x.com" {
+			t.Fatalf("live %+v, err %v", live.Key, err)
+		}
+		b, _ := os.ReadFile(os.Getenv("BATON_CLAUDE_JSON"))
+		got, want := rawTop(t, b), rawTop(t, []byte(claudeJSON(keyA)))
+		delete(got, "oauthAccount")
+		delete(want, "oauthAccount")
+		for k := range want {
+			if compact(t, got[k]) != compact(t, want[k]) {
+				t.Errorf("%s changed", k)
+			}
+		}
+	})
+	for name, blob := range map[string]func(t *testing.T) []byte{
+		"credential names another account": func(t *testing.T) []byte { return blobNaming(t, keyC) },
+		"credential names no account":      func(*testing.T) []byte { return []byte(liveBlob) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			kc := setup(t, keyA)
+			kc.Set(codeServices[0], "tester", blob(t))
+			if wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com")); err != nil || wrote {
+				t.Fatalf("wrote %v, err %v", wrote, err)
+			}
+			if b, _ := os.ReadFile(os.Getenv("BATON_CLAUDE_JSON")); string(b) != claudeJSON(keyA) {
+				t.Error("~/.claude.json touched")
+			}
+		})
+	}
+	t.Run("credential names the account but no organization", func(t *testing.T) {
+		kc := setup(t, keyA)
+		kc.Set(codeServices[0], "tester", blobNaming(t, state.AccountKey{AccountUUID: keyB.AccountUUID}))
+		if wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com")); err != nil || !wrote {
+			t.Fatalf("wrote %v, err %v", wrote, err)
+		}
+	})
+	t.Run("plaintext login next to the Keychain", func(t *testing.T) {
+		kc := setup(t, keyA)
+		kc.Set(codeServices[0], "tester", blobNaming(t, keyB))
+		os.WriteFile(filepath.Join(os.Getenv("BATON_CLAUDE_HOME"), ".credentials.json"), []byte(`{}`), 0o600)
+		if wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com")); !errors.Is(err, ErrPlaintextLogin) || wrote {
+			t.Fatalf("wrote %v, err %v", wrote, err)
+		}
+		if b, _ := os.ReadFile(os.Getenv("BATON_CLAUDE_JSON")); string(b) != claudeJSON(keyA) {
+			t.Error("~/.claude.json touched")
+		}
+	})
+	t.Run("already in step", func(t *testing.T) {
+		kc := setup(t, keyB)
+		kc.Set(codeServices[0], "tester", blobNaming(t, keyB))
+		if wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com")); err != nil || wrote {
+			t.Fatalf("wrote %v, err %v", wrote, err)
+		}
+		if b, _ := os.ReadFile(os.Getenv("BATON_CLAUDE_JSON")); string(b) != claudeJSON(keyB) {
+			t.Error("~/.claude.json rewritten")
+		}
+	})
+}

@@ -130,6 +130,11 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 		if hasUnsaved(to) { // the menu bar app holds it: switching from here would install a dead login
 			return fmt.Errorf("baton's menu bar app hasn't saved %s's latest login yet, so it won't switch to it. Try again in a minute; if it keeps happening, log in to that account in Claude Code and run baton add.", a.displayName(to))
 		}
+		// A ~/.claude.json left behind the Keychain login would make Swap refuse; put it right first when it can be.
+		// Not for an automatic switch: followLive repairs those once a mismatch outlasts a tick.
+		if _, err := codeauth.ReadLive(a.KC); auto == nil && errors.Is(err, codeauth.ErrForeignLogin) {
+			a.fixClaudeJSON(err, false) // a login baton can't vouch for stays as it is, and Swap refuses it below
+		}
 		// Swap re-sends a signal it held as it returns; keep holding until state.json names the new account.
 		release := codeauth.HoldSignals()
 		defer release()
