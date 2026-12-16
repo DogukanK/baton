@@ -60,6 +60,10 @@ Or by hand:
 
 Needs macOS 13 or later. baton updates itself, and installs only builds signed by its Developer ID and notarized by Apple.
 
+### Updates
+
+baton checks GitHub for a new release once a day. When there is one, an arrow (↑) appears next to baton in the menu bar and **Update baton to x.y.z** sits at the top of the menu; `baton status` shows it too. To have baton install updates by itself, turn on **Settings → Install updates automatically** or run `baton config autoupdate on` (off by default). It installs between polls, never during a switch or while a Desktop switch is waiting, with the same signature and notarization checks. If an update fails, baton stays on the version it has, tells you once, and leaves the menu item to try again. After any update, the first start of the new version tells you so, with a line on what's new.
+
 ## Add your accounts
 
 <img src="docs/images/first-run.png" width="330" align="right" alt="baton's menu on first run: Add the account Claude Code is logged in to, Import from claude-swap">
@@ -133,11 +137,11 @@ Desktop's Chat tab history lives on Anthropic's servers, per account. Turn on **
 | Command | What it does |
 |---|---|
 | `baton list` | accounts with 5-hour and 7-day usage and reset times |
-| `baton status` | which account Code and Desktop are on, and any waiting switch |
+| `baton status` | which account Code and Desktop are on, any waiting switch, and any update |
 | `baton switch [n\|email\|alias]` | switch now. With no account it picks the one with the most room. `--now` restarts Desktop right away |
 | `baton add` / `remove` / `alias` | manage saved accounts |
 | `baton disable` / `enable` | leave an account out of auto-switch |
-| `baton config [threshold <20-100> \| strategy best\|order \| autoswitch on\|off \| handoff on\|off \| autocontinue on\|off]` | show or change settings |
+| `baton config [threshold <20-100> \| strategy best\|order \| autoswitch on\|off \| handoff on\|off \| autocontinue on\|off \| autoupdate on\|off]` | show or change settings |
 | `baton order <account>...` | renumber accounts, the ones named first |
 | `baton doctor` | check everything baton relies on |
 | `baton import [--disable-others]` | bring in accounts from claude-swap |
