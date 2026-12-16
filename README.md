@@ -165,7 +165,7 @@ Add to `~/.claude/settings.json`:
 ```
 
 - **The hook** tells baton the moment a turn stops on a usage limit, even one the usage numbers don't show yet. baton switches within a minute.
-- **The `--resume` hook** waits in the background, up to 4 minutes, for that switch. When baton has moved Claude Code to an account with room, it wakes the stopped session and tells it to continue the task. It wakes a session once per switch, so a second limit right after can't loop, and does nothing when no account has room. Turn it off with `baton config autocontinue off`. Tested in the terminal; not yet in Desktop's Code tab.
+- **The `--resume` hook** waits in the background, up to 4 minutes, for that switch. When baton has moved Claude Code to an account with room, it wakes the stopped session and tells it to continue the task. It wakes a session once per switch, so a second limit right after can't loop, and does nothing when no account has room. Turn it off with `baton config autocontinue off`. Works in the terminal and in Desktop's Code tab.
 - **The status line** shows the active account and its usage, like `baton: main 5h 42%`. It reads saved data and never touches the network.
 
 Use the full path from `which baton` if Claude Code doesn't find `baton`. `baton doctor` checks both hooks are there.
