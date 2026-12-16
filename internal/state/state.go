@@ -78,10 +78,13 @@ type State struct {
 	NotifiedAllExhausted  bool        `json:"notifiedAllExhausted"`
 	DesktopDisabled       bool        `json:"desktopDisabled"`
 	DesktopDisabledReason string      `json:"desktopDisabledReason,omitempty"`
-	WarnedAccount         *AccountKey `json:"warnedAccount,omitempty"` // the active account baton last warned was nearly full
-	WarnedUntil           time.Time   `json:"warnedUntil"`             // until that warning's window resets
-	UpdateCheckedAt       time.Time   `json:"updateCheckedAt"`         // last check for a baton update
-	UpdateVersion         string      `json:"updateVersion,omitempty"` // newer release that check found, like "1.2.3"
+	WarnedAccount         *AccountKey `json:"warnedAccount,omitempty"`       // the active account baton last warned was nearly full
+	WarnedUntil           time.Time   `json:"warnedUntil"`                   // until that warning's window resets
+	UpdateCheckedAt       time.Time   `json:"updateCheckedAt"`               // last check for a baton update
+	UpdateVersion         string      `json:"updateVersion,omitempty"`       // newer release that check found, like "1.2.3"
+	UpdateNotes           string      `json:"updateNotes,omitempty"`         // one line about UpdateVersion: its release name or first note
+	UpdateFailedVersion   string      `json:"updateFailedVersion,omitempty"` // a version auto-update failed to install: not tried again
+	RanVersion            string      `json:"ranVersion,omitempty"`          // the version the daemon last started as, to tell the user it was updated
 	// Resumed: Claude Code session id -> the LastSwitch `baton hook --resume` woke it for, so it wakes once per switch
 	Resumed map[string]time.Time `json:"resumed,omitempty"`
 }
@@ -92,6 +95,7 @@ type Settings struct {
 	Strategy                       string
 	ChatHandoff                    bool // off by default: it reads claude.ai's undocumented API
 	AutoContinue                   bool // on by default: `baton hook --resume` wakes a session stopped by a limit after a switch
+	AutoUpdate                     bool // off by default: the daemon installs a new release by itself
 }
 
 // ClearPending drops the pending Desktop switch and everything that times it.
@@ -110,10 +114,11 @@ type settingsFile struct {
 	Strategy      string  `json:"strategy"`
 	ChatHandoff   bool    `json:"chatHandoff"`
 	AutoContinue  bool    `json:"autoContinue"`
+	AutoUpdate    bool    `json:"autoUpdate"`
 }
 
 func defaultSettings() Settings {
-	return Settings{95, 10, 5 * time.Minute, 60 * time.Second, 60 * time.Second, "best", false, true}
+	return Settings{95, 10, 5 * time.Minute, 60 * time.Second, 60 * time.Second, "best", false, true, false}
 }
 
 type Store struct{ dir string }
@@ -170,11 +175,11 @@ func (s *Store) SaveUsage(u map[AccountKey]Usage) error { return s.save("usage.j
 
 func (s *Store) Settings() (Settings, error) {
 	d := defaultSettings()
-	f := settingsFile{d.ThresholdPct, d.HysteresisPct, d.Cooldown.String(), d.PollEvery.String(), d.InputIdle.String(), d.Strategy, d.ChatHandoff, d.AutoContinue}
+	f := settingsFile{d.ThresholdPct, d.HysteresisPct, d.Cooldown.String(), d.PollEvery.String(), d.InputIdle.String(), d.Strategy, d.ChatHandoff, d.AutoContinue, d.AutoUpdate}
 	if err := s.load("settings.json", &f); err != nil {
 		return d, err
 	}
-	out := Settings{ThresholdPct: f.ThresholdPct, HysteresisPct: f.HysteresisPct, Strategy: f.Strategy, ChatHandoff: f.ChatHandoff, AutoContinue: f.AutoContinue}
+	out := Settings{ThresholdPct: f.ThresholdPct, HysteresisPct: f.HysteresisPct, Strategy: f.Strategy, ChatHandoff: f.ChatHandoff, AutoContinue: f.AutoContinue, AutoUpdate: f.AutoUpdate}
 	for _, p := range []struct {
 		src string
 		dst *time.Duration
@@ -190,7 +195,7 @@ func (s *Store) Settings() (Settings, error) {
 
 func (s *Store) SaveSettings(v Settings) error {
 	return s.save("settings.json", settingsFile{v.ThresholdPct, v.HysteresisPct,
-		v.Cooldown.String(), v.PollEvery.String(), v.InputIdle.String(), v.Strategy, v.ChatHandoff, v.AutoContinue})
+		v.Cooldown.String(), v.PollEvery.String(), v.InputIdle.String(), v.Strategy, v.ChatHandoff, v.AutoContinue, v.AutoUpdate})
 }
 
 // Find matches in three passes: slot number, then email (case-insensitive), then alias (exact).

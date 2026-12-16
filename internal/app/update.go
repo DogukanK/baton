@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -83,7 +84,39 @@ func newer(v, cur string) bool {
 
 type ghRelease struct {
 	Tag    string    `json:"tag_name"`
+	Name   string    `json:"name"`
+	Body   string    `json:"body"`
 	Assets []ghAsset `json:"assets"`
+}
+
+var (
+	noteCredit = regexp.MustCompile(`\s+by @\S+ in \S+$`)        // GitHub's generated notes: "* fix: x by @me in https://..."
+	noteType   = regexp.MustCompile(`^[a-z]+(\([^)]*\))?!?:\s+`) // a Conventional Commit's "fix(daemon): "
+)
+
+// releaseLine is one short line on what a release brings: its name when that says more than the version, else
+// its notes' first entry, without markdown, commit type or credit. "" when there is nothing to say.
+func releaseLine(rel ghRelease) string {
+	v := strings.TrimPrefix(rel.Tag, "v")
+	line := strings.TrimSpace(rel.Name)
+	if rest := strings.TrimSpace(strings.NewReplacer("baton", "", rel.Tag, "", v, "").Replace(line)); rest == "" {
+		line = ""
+		for _, l := range strings.Split(rel.Body, "\n") {
+			l = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(l), "#*- "))
+			if l != "" && !strings.EqualFold(l, "What's Changed") && !strings.HasPrefix(l, "Full Changelog") {
+				line = noteType.ReplaceAllString(noteCredit.ReplaceAllString(l, ""), "")
+				break
+			}
+		}
+	}
+	if r := []rune(line); len(r) > 0 {
+		r[0] = []rune(strings.ToUpper(string(r[0])))[0]
+		if len(r) > 100 {
+			r = append(r[:99], '…')
+		}
+		line = string(r)
+	}
+	return line
 }
 
 type ghAsset struct {
@@ -140,9 +173,59 @@ func (a *App) CheckUpdate(ctx context.Context, manual bool) error {
 		return nil
 	}
 	v := strings.TrimPrefix(rel.Tag, "v")
-	err = a.updateState(func(s *state.State) { s.UpdateVersion = v })
-	a.notify("baton " + v + " is available.")
+	err = a.updateState(func(s *state.State) { s.UpdateVersion, s.UpdateNotes = v, releaseLine(rel) })
+	if manual || !a.autoUpdateOn() { // with auto-update on, the next notice is "baton updated to v"
+		a.notify("baton " + v + " is available.")
+	}
 	return err
+}
+
+func (a *App) autoUpdateOn() bool {
+	set, err := a.Store.Settings()
+	return err == nil && set.AutoUpdate
+}
+
+// autoInstallUpdate installs a found update by itself when auto-update is on. The daemon calls it between ticks,
+// and it waits while a Desktop switch is pending or Desktop is owed a relaunch. A version that failed once is
+// left to the menu's Update item, so a broken release costs one notification, not one per tick.
+func (a *App) autoInstallUpdate(ctx context.Context) {
+	st, err := a.Store.State()
+	v := a.UpdateAvailable(st)
+	if err != nil || v == "" || v == st.UpdateFailedVersion || st.PendingDesktop != nil || st.RelaunchDesktop || !a.autoUpdateOn() {
+		return
+	}
+	a.logf("auto-update: installing %s", v)
+	err = a.InstallUpdate(ctx) // on success baton restarts and this doesn't return
+	if err == nil || ctx.Err() != nil {
+		return
+	}
+	if serr := a.updateState(func(s *state.State) { s.UpdateFailedVersion = v }); serr != nil {
+		a.logf("auto-update: %v", serr)
+	}
+	if err == errUpdateFailed {
+		err = errors.New("baton couldn't install " + v + " by itself and is still on " + strings.TrimPrefix(a.version, "v") + ". See baton.log, or pick Update in the menu to try again.")
+	}
+	a.notify(err.Error())
+}
+
+// noteUpdated runs at daemon start: the first start of a newer version than last time says so once, with a line
+// on what's new when the update check saved one.
+func (a *App) noteUpdated() {
+	st, err := a.Store.State()
+	if err != nil || st.RanVersion == a.version {
+		return
+	}
+	if newer(a.version, st.RanVersion) {
+		v := strings.TrimPrefix(a.version, "v")
+		text := "baton updated to " + v + "."
+		if st.UpdateVersion == v && st.UpdateNotes != "" {
+			text += " " + st.UpdateNotes
+		}
+		a.notify(text)
+	}
+	if err := a.updateState(func(s *state.State) { s.RanVersion = a.version }); err != nil {
+		a.logf("remember version: %v", err)
+	}
 }
 
 // autoCheckUpdate is the daemon's CheckUpdate, at most once per 24 h; failures only reach the log.
