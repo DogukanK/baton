@@ -4,9 +4,11 @@ package doctor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -32,13 +34,14 @@ type Env struct {
 	KC                     keychain.Keychain
 	Client                 *oauth.Client
 	Loaded                 func(label string) bool // launchd has this agent loaded
+	Exe                    string                  // this baton's binary; "" skips checking the hooks point to it
 }
 
 const othersWarning = "claude-swap is also switching accounts; run baton import, then turn it off"
 
 // Run is every check, Desktop's first.
 func Run(env Env) []Check {
-	return append(Desktop(env), cookieKey(env), codeLogin(env), sessionsDir(env), usage(env), loginItem(env), others(env))
+	return append(Desktop(env), cookieKey(env), codeLogin(env), sessionsDir(env), ClaudeHooks(env), usage(env), loginItem(env), others(env))
 }
 
 // Desktop is the checks Desktop switching depends on: the daemon pauses Desktop switching while one fails.
@@ -189,4 +192,76 @@ func others(env Env) Check {
 		return Check{Name: "Other switchers", Warn: true, Detail: othersWarning}
 	}
 	return Check{Name: "Other switchers", OK: true}
+}
+
+// ClaudeHooksCheck names the check ClaudeHooks makes.
+const ClaudeHooksCheck = "Claude Code hooks"
+
+// ClaudeHooks checks ~/.claude/settings.json for baton's two StopFailure hooks: `baton hook`, and
+// `baton hook --resume` with asyncRewake, both running this baton. Warn only: baton works without them.
+func ClaudeHooks(env Env) Check {
+	c := Check{Name: ClaudeHooksCheck, Warn: true}
+	var set struct {
+		Hooks struct {
+			StopFailure []struct {
+				Hooks []struct {
+					Command     string `json:"command"`
+					AsyncRewake bool   `json:"asyncRewake"`
+				} `json:"hooks"`
+			} `json:"StopFailure"`
+		} `json:"hooks"`
+	}
+	b, err := os.ReadFile(filepath.Join(env.ClaudeHome, "settings.json"))
+	if err == nil {
+		err = json.Unmarshal(b, &set)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		c.Detail = "can't read ~/.claude/settings.json"
+		return c
+	}
+	var hook, resume string
+	rewake := false
+	for _, m := range set.Hooks.StopFailure {
+		for _, h := range m.Hooks {
+			switch f := strings.Fields(h.Command); {
+			case len(f) == 2 && f[1] == "hook" && filepath.Base(f[0]) == "baton":
+				hook = f[0]
+			case len(f) == 3 && f[1] == "hook" && f[2] == "--resume" && filepath.Base(f[0]) == "baton":
+				resume, rewake = f[0], h.AsyncRewake
+			}
+		}
+	}
+	switch {
+	case hook == "":
+		c.Detail = "no `baton hook` StopFailure hook, so baton learns of a limit only from the usage numbers; see the README"
+	case resume == "":
+		c.Detail = "no `baton hook --resume` StopFailure hook, so a session stopped by a limit waits for a message after a switch; see the README"
+	case !rewake:
+		c.Detail = "`baton hook --resume` needs \"asyncRewake\": true, or it can't wake the session"
+	default:
+		for _, p := range []string{hook, resume} {
+			if d := otherBaton(p, env.Exe); d != "" {
+				c.Detail = d
+				return c
+			}
+		}
+		c.OK, c.Warn = true, false
+	}
+	return c
+}
+
+// otherBaton says why the hook command prog doesn't run exe, or "" when it does (or exe is unknown).
+func otherBaton(prog, exe string) string {
+	if exe == "" {
+		return ""
+	}
+	p, err := exec.LookPath(prog)
+	if err != nil {
+		return prog + " isn't found; use the full path from `which baton` in the hooks"
+	}
+	p, _ = filepath.EvalSymlinks(p)
+	if e, _ := filepath.EvalSymlinks(exe); p != e {
+		return "the hooks run " + p + ", not this baton (" + e + ")"
+	}
+	return ""
 }

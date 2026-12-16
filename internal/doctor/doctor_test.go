@@ -214,3 +214,39 @@ func TestDoctorNamesALoginMismatch(t *testing.T) {
 		t.Fatalf("usage check: %+v", c)
 	}
 }
+
+func TestClaudeHooks(t *testing.T) {
+	env := Env{ClaudeHome: t.TempDir()}
+	write := func(hooks string) {
+		os.WriteFile(filepath.Join(env.ClaudeHome, "settings.json"), []byte(`{"hooks":{"StopFailure":[{"matcher":"rate_limit","hooks":[`+hooks+`]}]}}`), 0o600)
+	}
+	const hook = `{"type":"command","command":"baton hook"}`
+	for _, tc := range []struct{ hooks, detail string }{
+		{"", "no `baton hook`"},
+		{hook, "no `baton hook --resume`"},
+		{hook + `,{"type":"command","command":"baton hook --resume"}`, "asyncRewake"},
+		{hook + `,{"type":"command","command":"/opt/x/baton hook --resume","asyncRewake":true,"timeout":300}`, ""},
+	} {
+		write(tc.hooks)
+		c := ClaudeHooks(env)
+		if tc.detail == "" {
+			if !c.OK || c.Warn {
+				t.Fatalf("%s: %+v", tc.hooks, c)
+			}
+		} else if !c.Warn || !strings.Contains(c.Detail, tc.detail) {
+			t.Fatalf("%s: %+v, want a warning about %s", tc.hooks, c, tc.detail)
+		}
+	}
+	// a hook that runs another baton binary
+	other := filepath.Join(t.TempDir(), "baton")
+	os.WriteFile(other, []byte("#!/bin/sh\n"), 0o755)
+	write(`{"type":"command","command":"` + other + ` hook"},{"type":"command","command":"` + other + ` hook --resume","asyncRewake":true}`)
+	env.Exe = os.Args[0]
+	if c := ClaudeHooks(env); !c.Warn || !strings.Contains(c.Detail, "not this baton") {
+		t.Fatalf("%+v", c)
+	}
+	env.Exe = other
+	if c := ClaudeHooks(env); !c.OK {
+		t.Fatalf("%+v", c)
+	}
+}

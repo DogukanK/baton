@@ -5,6 +5,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/DogukanK/baton/internal/engine"
 	"github.com/DogukanK/baton/internal/state"
 )
 
@@ -62,4 +63,73 @@ func (a *App) LimitHit(now time.Time) (bool, error) {
 	}
 	a.logf("account %s hit its limit in Claude Code", st.ActiveCode.AccountUUID)
 	return true, nil
+}
+
+// resumeWait bounds how long ResumeAfterSwitch waits for the daemon to switch; it polls every resumePoll.
+// Vars so tests can shorten them. The hook's own timeout (300 s in the README) must stay above resumeWait.
+var resumeWait, resumePoll = 4 * time.Minute, 2 * time.Second
+
+// ResumeAfterSwitch serves `baton hook --resume`, an asyncRewake StopFailure hook. After a rate_limit stop it waits
+// until baton has switched Claude Code to an account with room, then returns the message that wakes the session
+// (the caller prints it to stderr and exits 2). It returns "" to leave the session alone: another event, the
+// autocontinue setting off, no switch within resumeWait, or this session already woken for this switch.
+func (a *App) ResumeAfterSwitch(r io.Reader) (string, error) {
+	var ev struct {
+		Event   string `json:"hook_event_name"`
+		Error   string `json:"error"`
+		Session string `json:"session_id"`
+	}
+	if json.NewDecoder(io.LimitReader(r, 1<<20)).Decode(&ev) != nil || ev.Event != "StopFailure" || ev.Error != "rate_limit" || ev.Session == "" {
+		return "", nil
+	}
+	if set, err := a.Store.Settings(); err != nil || !set.AutoContinue {
+		return "", err
+	}
+	// a switch just before the stop counts too: the turn may have failed on the old account (see limitHitGrace)
+	since := time.Now().Add(-limitHitGrace)
+	for deadline := time.Now().Add(resumeWait); ; time.Sleep(resumePoll) {
+		st, err := a.Store.State()
+		if err != nil {
+			return "", err
+		}
+		if st.ActiveCode != nil && st.LastSwitch.After(since) {
+			us, err := a.Store.Usage()
+			if err != nil {
+				return "", err
+			}
+			if !engine.Limited(us[*st.ActiveCode], time.Now()) {
+				return a.resumeOnce(ev.Session, *st.ActiveCode)
+			}
+		}
+		if time.Now().After(deadline) {
+			return "", nil
+		}
+	}
+}
+
+// resumeOnce records that session was woken for the current switch and returns the wake message, or "" when it
+// already was: a session that hits a limit again right after waking must not loop.
+func (a *App) resumeOnce(session string, to state.AccountKey) (msg string, err error) {
+	err = a.updateState(func(st *state.State) {
+		if st.Resumed[session].Equal(st.LastSwitch) {
+			return
+		}
+		for s, t := range st.Resumed {
+			if time.Since(t) > 24*time.Hour {
+				delete(st.Resumed, s)
+			}
+		}
+		if st.Resumed == nil {
+			st.Resumed = map[string]time.Time{}
+		}
+		st.Resumed[session] = st.LastSwitch
+		msg = "baton switched Claude Code to " + a.displayName(to) + ". Continue the task you were doing before the usage limit."
+	})
+	if err != nil {
+		return "", err
+	}
+	if msg != "" {
+		a.logf("woke session %s after the switch to %s", session, to.AccountUUID)
+	}
+	return msg, nil
 }

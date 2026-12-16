@@ -39,16 +39,17 @@ const usage = `usage: baton [--json] <command>
   switch [n|email|alias] [--now]
                             move Code now and Desktop when safe (no account: the one with the most room;
                             --now: restart Desktop now)
-  config [threshold <20-100> | strategy best|order | autoswitch on|off | handoff on|off]
+  config [threshold <20-100> | strategy best|order | autoswitch on|off | handoff on|off | autocontinue on|off]
                             show settings; set the usage % at which auto-switch moves on, whether it
                             picks the account with the most room (best) or the next one in order (order),
-                            and turn auto-switch or chat handoff on or off
+                            and turn auto-switch, chat handoff or auto-continue on or off
   order <account>...        renumber accounts: the ones named first, in that order
   daemon                    run the menu bar app and auto-switch loop
   doctor                    check that everything baton relies on looks right
   import [--disable-others] bring in accounts from claude-swap
                             (--disable-others: also turn their agents off)
   hook                      for Claude Code's StopFailure hook: marks the account full when a turn hits a limit
+  hook --resume             for a second, asyncRewake StopFailure hook: wakes the session once baton has switched
   statusline                for Claude Code's status line: the active account and its 5h usage
   install                   start baton at login
   uninstall [--purge] [--yes]
@@ -111,9 +112,10 @@ func showConfig(a *app.App, jsonOut bool) error {
 		return err
 	}
 	if jsonOut {
-		return emit(map[string]any{"threshold": set.ThresholdPct, "strategy": set.Strategy, "autoSwitch": st.AutoSwitch, "chatHandoff": set.ChatHandoff})
+		return emit(map[string]any{"threshold": set.ThresholdPct, "strategy": set.Strategy, "autoSwitch": st.AutoSwitch, "chatHandoff": set.ChatHandoff, "autoContinue": set.AutoContinue})
 	}
-	fmt.Printf("threshold    %.0f%%\nstrategy     %s\nauto-switch  %s\nchat handoff %s\n", set.ThresholdPct, set.Strategy, onOff(st.AutoSwitch), onOff(set.ChatHandoff))
+	fmt.Printf("threshold     %.0f%%\nstrategy      %s\nauto-switch   %s\nchat handoff  %s\nauto-continue %s\n",
+		set.ThresholdPct, set.Strategy, onOff(st.AutoSwitch), onOff(set.ChatHandoff), onOff(set.AutoContinue))
 	return nil
 }
 
@@ -198,15 +200,18 @@ func run(args []string, jsonOut bool) error {
 				fmt.Println("Auto-switch now picks the account with the most room.")
 			}
 			return nil
-		case len(rest) == 2 && (rest[0] == "autoswitch" || rest[0] == "handoff"):
+		case len(rest) == 2 && (rest[0] == "autoswitch" || rest[0] == "handoff" || rest[0] == "autocontinue"):
 			on, err := parseOnOff(rest[1])
 			if err != nil {
 				return err
 			}
-			if rest[0] == "autoswitch" {
+			switch rest[0] {
+			case "autoswitch":
 				err = a.SetAutoSwitch(on)
-			} else {
+			case "handoff":
 				err = a.SetChatHandoff(on)
+			default:
+				err = a.SetAutoContinue(on)
 			}
 			if err != nil {
 				return err
@@ -214,7 +219,7 @@ func run(args []string, jsonOut bool) error {
 			if jsonOut {
 				return showConfig(a, true)
 			}
-			name := map[string]string{"autoswitch": "Auto-switch", "handoff": "Chat handoff"}[rest[0]]
+			name := map[string]string{"autoswitch": "Auto-switch", "handoff": "Chat handoff", "autocontinue": "Auto-continue"}[rest[0]]
 			fmt.Printf("%s is now %s.\n", name, onOff(on))
 			return nil
 		case len(rest) == 2 && rest[0] == "threshold":
@@ -231,13 +236,24 @@ func run(args []string, jsonOut bool) error {
 			fmt.Printf("Auto-switch now moves on at %.0f%%.\n", pct)
 			return nil
 		}
-		return usageErr("config takes: threshold <20-100>, strategy best|order, autoswitch on|off or handoff on|off")
+		return usageErr("config takes: threshold <20-100>, strategy best|order, autoswitch on|off, handoff on|off or autocontinue on|off")
 	case "switch":
 		a.LogToFile() // the switch and its hook scripts show up in baton.log
 		return switchCmd(a, rest, jsonOut)
 	case "hook":
 		a.LogToFile()
-		return a.ClaudeHook(os.Stdin)
+		switch {
+		case len(rest) == 0:
+			return a.ClaudeHook(os.Stdin)
+		case len(rest) == 1 && rest[0] == "--resume":
+			msg, err := a.ResumeAfterSwitch(os.Stdin)
+			if err != nil || msg == "" {
+				return err
+			}
+			fmt.Fprintln(os.Stderr, msg)
+			os.Exit(2) // asyncRewake: exit 2 wakes the session with stderr as its message
+		}
+		return errUsage
 	case "daemon":
 		if len(rest) != 0 {
 			return errUsage
