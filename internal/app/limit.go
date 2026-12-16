@@ -92,13 +92,16 @@ func (a *App) ResumeAfterSwitch(r io.Reader) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if st.ActiveCode != nil && st.LastSwitch.After(since) {
+		// a session already woken for this switch waits for the next one
+		if st.ActiveCode != nil && st.LastSwitch.After(since) && !st.Resumed[ev.Session].Equal(st.LastSwitch) {
 			us, err := a.Store.Usage()
 			if err != nil {
 				return "", err
 			}
 			if !engine.Limited(us[*st.ActiveCode], time.Now()) {
-				return a.resumeOnce(ev.Session, *st.ActiveCode)
+				if msg, err := a.resumeOnce(ev.Session, *st.ActiveCode); msg != "" || err != nil {
+					return msg, err
+				}
 			}
 		}
 		if time.Now().After(deadline) {

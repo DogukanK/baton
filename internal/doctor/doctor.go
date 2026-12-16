@@ -35,6 +35,7 @@ type Env struct {
 	Client                 *oauth.Client
 	Loaded                 func(label string) bool // launchd has this agent loaded
 	Exe                    string                  // this baton's binary; "" skips checking the hooks point to it
+	BinDirs                []string                // where the baton command is linked, for a bare `baton` off PATH
 }
 
 const othersWarning = "claude-swap is also switching accounts; run baton import, then turn it off"
@@ -201,6 +202,8 @@ const ClaudeHooksCheck = "Claude Code hooks"
 // `baton hook --resume` with asyncRewake, both running this baton. Warn only: baton works without them.
 func ClaudeHooks(env Env) Check {
 	c := Check{Name: ClaudeHooksCheck, Warn: true}
+	var hook, resume string
+	rewake := false
 	var set struct {
 		Hooks struct {
 			StopFailure []struct {
@@ -211,25 +214,26 @@ func ClaudeHooks(env Env) Check {
 			} `json:"StopFailure"`
 		} `json:"hooks"`
 	}
-	b, err := os.ReadFile(filepath.Join(env.ClaudeHome, "settings.json"))
-	if err == nil {
-		err = json.Unmarshal(b, &set)
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		c.Detail = "can't read ~/.claude/settings.json"
-		return c
-	}
-	var hook, resume string
-	rewake := false
-	for _, m := range set.Hooks.StopFailure {
-		for _, h := range m.Hooks {
-			switch f := strings.Fields(h.Command); {
-			case len(f) == 2 && f[1] == "hook" && filepath.Base(f[0]) == "baton":
-				hook = f[0]
-			case len(f) == 3 && f[1] == "hook" && f[2] == "--resume" && filepath.Base(f[0]) == "baton":
-				resume, rewake = f[0], h.AsyncRewake
+	// settings.local.json too: Claude Code merges the hooks of both
+	for _, name := range []string{"settings.json", "settings.local.json"} {
+		b, err := os.ReadFile(filepath.Join(env.ClaudeHome, name))
+		if err == nil {
+			err = json.Unmarshal(b, &set)
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			c.Detail = "can't read ~/.claude/" + name
+			return c
+		}
+		for _, m := range set.Hooks.StopFailure {
+			for _, h := range m.Hooks {
+				if p, ok := batonProg(h.Command, " hook"); ok {
+					hook = p
+				} else if p, ok := batonProg(h.Command, " hook --resume"); ok {
+					resume, rewake = p, h.AsyncRewake
+				}
 			}
 		}
+		set.Hooks.StopFailure = nil
 	}
 	switch {
 	case hook == "":
@@ -240,7 +244,7 @@ func ClaudeHooks(env Env) Check {
 		c.Detail = "`baton hook --resume` needs \"asyncRewake\": true, or it can't wake the session"
 	default:
 		for _, p := range []string{hook, resume} {
-			if d := otherBaton(p, env.Exe); d != "" {
+			if d := otherBaton(p, env.Exe, env.BinDirs); d != "" {
 				c.Detail = d
 				return c
 			}
@@ -250,12 +254,26 @@ func ClaudeHooks(env Env) Check {
 	return c
 }
 
-// otherBaton says why the hook command prog doesn't run exe, or "" when it does (or exe is unknown).
-func otherBaton(prog, exe string) string {
+// batonProg returns the program of a hook command "<prog><args>" whose program is a baton binary, quotes trimmed.
+func batonProg(cmd, args string) (string, bool) {
+	prog, ok := strings.CutSuffix(strings.TrimSpace(cmd), args)
+	prog = strings.Trim(strings.TrimSpace(prog), `"'`)
+	return prog, ok && filepath.Base(prog) == "baton"
+}
+
+// otherBaton says why the hook command prog doesn't run exe, or "" when it does (or exe is unknown). A bare
+// "baton" is looked up on PATH, then in binDirs: the daemon runs with launchd's PATH, which has none of them.
+func otherBaton(prog, exe string, binDirs []string) string {
 	if exe == "" {
 		return ""
 	}
 	p, err := exec.LookPath(prog)
+	for _, d := range binDirs {
+		if err == nil || strings.Contains(prog, "/") {
+			break
+		}
+		p, err = exec.LookPath(filepath.Join(d, prog))
+	}
 	if err != nil {
 		return prog + " isn't found; use the full path from `which baton` in the hooks"
 	}

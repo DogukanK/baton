@@ -98,6 +98,16 @@ func TestResumeWakesOncePerSwitch(t *testing.T) {
 	if msg, err := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); msg != "" || err != nil {
 		t.Fatalf("woke twice for one switch: %q, %v", msg, err)
 	}
+	// stopped again before another switch, it wakes on the next switch rather than giving up
+	resumeWait = 5 * time.Second
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		e.a.updateState(func(s *state.State) { s.LastSwitch = time.Now() })
+	}()
+	if msg, err := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); msg == "" || err != nil {
+		t.Fatalf("not woken by the next switch: %q, %v", msg, err)
+	}
+	resumeWait = 100 * time.Millisecond
 	// another session stopped by the same limit wakes too
 	if msg, _ := e.a.ResumeAfterSwitch(strings.NewReader(strings.Replace(stopRateLimit, "s1", "s2", 1))); msg == "" {
 		t.Fatal("second session not woken")

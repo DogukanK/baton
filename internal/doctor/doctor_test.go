@@ -249,4 +249,21 @@ func TestClaudeHooks(t *testing.T) {
 	if c := ClaudeHooks(env); !c.OK {
 		t.Fatalf("%+v", c)
 	}
+	// a bare `baton` off PATH is found in the link dirs, as the daemon under launchd needs
+	t.Setenv("PATH", "/usr/bin:/bin")
+	write(`{"type":"command","command":"baton hook"},{"type":"command","command":"baton hook --resume","asyncRewake":true}`)
+	env.BinDirs = []string{filepath.Dir(other)}
+	if c := ClaudeHooks(env); !c.OK {
+		t.Fatalf("bare baton in a link dir: %+v", c)
+	}
+	// quoted paths with spaces, kept in settings.local.json
+	spaced := filepath.Join(t.TempDir(), "My Tools")
+	os.MkdirAll(spaced, 0o755)
+	os.Symlink(other, filepath.Join(spaced, "baton"))
+	os.Remove(filepath.Join(env.ClaudeHome, "settings.json"))
+	q := `\"` + filepath.Join(spaced, "baton") + `\"`
+	os.WriteFile(filepath.Join(env.ClaudeHome, "settings.local.json"), []byte(`{"hooks":{"StopFailure":[{"hooks":[{"type":"command","command":"`+q+` hook"},{"type":"command","command":"`+q+` hook --resume","asyncRewake":true}]}]}}`), 0o600)
+	if c := ClaudeHooks(env); !c.OK {
+		t.Fatalf("quoted path in settings.local.json: %+v", c)
+	}
 }
