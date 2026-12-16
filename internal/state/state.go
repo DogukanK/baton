@@ -83,7 +83,8 @@ type State struct {
 	UpdateCheckedAt       time.Time   `json:"updateCheckedAt"`               // last check for a baton update
 	UpdateVersion         string      `json:"updateVersion,omitempty"`       // newer release that check found, like "1.2.3"
 	UpdateNotes           string      `json:"updateNotes,omitempty"`         // one line about UpdateVersion: its release name or first note
-	UpdateFailedVersion   string      `json:"updateFailedVersion,omitempty"` // a version auto-update failed to install: not tried again
+	UpdateFailedVersion   string      `json:"updateFailedVersion,omitempty"` // a version auto-update failed to install: told once, retried daily
+	UpdateFailedAt        time.Time   `json:"updateFailedAt"`                // when auto-update last failed to install UpdateFailedVersion
 	RanVersion            string      `json:"ranVersion,omitempty"`          // the version the daemon last started as, to tell the user it was updated
 	// Resumed: Claude Code session id -> the LastSwitch `baton hook --resume` woke it for, so it wakes once per switch
 	Resumed map[string]time.Time `json:"resumed,omitempty"`

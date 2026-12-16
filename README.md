@@ -62,7 +62,7 @@ Needs macOS 13 or later. baton updates itself, and installs only builds signed b
 
 ### Updates
 
-baton checks GitHub for a new release once a day. When there is one, an arrow (↑) appears next to baton in the menu bar and **Update baton to x.y.z** sits at the top of the menu; `baton status` shows it too. To have baton install updates by itself, turn on **Settings → Install updates automatically** or run `baton config autoupdate on` (off by default). It installs between polls, never during a switch or while a Desktop switch is waiting, with the same signature and notarization checks. If an update fails, baton stays on the version it has, tells you once, and leaves the menu item to try again. After any update, the first start of the new version tells you so, with a line on what's new.
+baton checks GitHub for a new release once a day. When there is one, an arrow (↑) appears next to baton in the menu bar and **Update baton to x.y.z** sits at the top of the menu; `baton status` shows it too. To have baton install updates by itself, turn on **Settings → Install updates automatically** or run `baton config autoupdate on` (off by default). It installs between polls, never during a switch or while a Desktop switch is waiting, with the same signature and notarization checks. If an update fails, baton stays on the version it has, tells you once, and tries again a day later; the menu item tries right away. After any update, the first start of the new version tells you so, with a line on what's new.
 
 ## Add your accounts
 

@@ -186,12 +186,13 @@ func (a *App) autoUpdateOn() bool {
 }
 
 // autoInstallUpdate installs a found update by itself when auto-update is on. The daemon calls it between ticks,
-// and it waits while a Desktop switch is pending or Desktop is owed a relaunch. A version that failed once is
-// left to the menu's Update item, so a broken release costs one notification, not one per tick.
+// and it waits while a Desktop switch is pending or Desktop is owed a relaunch. A version that failed is tried
+// again once a day, so a network blip doesn't stop it for good, and the user hears about its failure only once.
 func (a *App) autoInstallUpdate(ctx context.Context) {
 	st, err := a.Store.State()
 	v := a.UpdateAvailable(st)
-	if err != nil || v == "" || v == st.UpdateFailedVersion || st.PendingDesktop != nil || st.RelaunchDesktop || !a.autoUpdateOn() {
+	if err != nil || v == "" || st.PendingDesktop != nil || st.RelaunchDesktop || !a.autoUpdateOn() ||
+		(v == st.UpdateFailedVersion && a.clock().Sub(st.UpdateFailedAt) < updateEvery) {
 		return
 	}
 	a.logf("auto-update: installing %s", v)
@@ -199,11 +200,14 @@ func (a *App) autoInstallUpdate(ctx context.Context) {
 	if err == nil || ctx.Err() != nil {
 		return
 	}
-	if serr := a.updateState(func(s *state.State) { s.UpdateFailedVersion = v }); serr != nil {
+	if serr := a.updateState(func(s *state.State) { s.UpdateFailedVersion, s.UpdateFailedAt = v, a.clock() }); serr != nil {
 		a.logf("auto-update: %v", serr)
 	}
+	if v == st.UpdateFailedVersion {
+		return // already told
+	}
 	if err == errUpdateFailed {
-		err = errors.New("baton couldn't install " + v + " by itself and is still on " + strings.TrimPrefix(a.version, "v") + ". See baton.log, or pick Update in the menu to try again.")
+		err = errors.New("baton couldn't install " + v + " by itself and is still on " + strings.TrimPrefix(a.version, "v") + ". It will try again tomorrow, or pick Update in the menu now.")
 	}
 	a.notify(err.Error())
 }
@@ -215,8 +219,9 @@ func (a *App) noteUpdated() {
 	if err != nil || st.RanVersion == a.version {
 		return
 	}
-	if newer(a.version, st.RanVersion) {
-		v := strings.TrimPrefix(a.version, "v")
+	v := strings.TrimPrefix(a.version, "v")
+	// no RanVersion: the last baton predates it, and a check it made found this version, so this start is the update
+	if newer(a.version, st.RanVersion) || (st.RanVersion == "" && newer(a.version, "v0.0.0") && st.UpdateVersion == v) {
 		text := "baton updated to " + v + "."
 		if st.UpdateVersion == v && st.UpdateNotes != "" {
 			text += " " + st.UpdateNotes

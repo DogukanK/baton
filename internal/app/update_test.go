@@ -407,6 +407,8 @@ func TestAutoInstallUpdate(t *testing.T) {
 func TestAutoInstallUpdateFailsOnce(t *testing.T) {
 	ctx := context.Background()
 	e := autoUpdateEnv(t)
+	now := time.Now()
+	e.a.now = func() time.Time { return now }
 	e.spctl = "baton.app: rejected\n"
 	e.a.autoInstallUpdate(ctx)
 	asked := len(e.hosts)
@@ -415,13 +417,18 @@ func TestAutoInstallUpdateFailsOnce(t *testing.T) {
 		t.Fatal("a rejected update was installed")
 	}
 	if len(e.hosts) != asked {
-		t.Fatal("tried a failed version again")
+		t.Fatal("tried a failed version again right away")
 	}
 	if len(e.notes) != 1 || !strings.Contains(e.notes[0], "couldn't install 1.3.0") {
 		t.Fatalf("notes = %q", e.notes)
 	}
 	if e.state(t).UpdateFailedVersion != "1.3.0" || e.a.UpdateAvailable(e.state(t)) != "1.3.0" {
 		t.Fatal("the menu should still offer the update")
+	}
+	now = now.Add(25 * time.Hour) // a day later it tries again, without telling again
+	e.a.autoInstallUpdate(ctx)
+	if len(e.hosts) == asked || len(e.notes) != 1 {
+		t.Fatalf("daily retry: hosts %d -> %d, notes %q", asked, len(e.hosts), e.notes)
 	}
 	// the menu's Update still tries
 	e.spctl = "baton.app: accepted\nsource=Notarized Developer ID\n"
@@ -447,5 +454,19 @@ func TestNoteUpdated(t *testing.T) {
 	e.a.noteUpdated()
 	if len(e.notes) != 2 || e.notes[1] != "baton updated to 1.4.0." {
 		t.Fatalf("notes = %q", e.notes)
+	}
+}
+
+func TestNoteUpdatedFromOldBaton(t *testing.T) {
+	e := autoUpdateEnv(t) // a baton before RanVersion found 1.3.0 and saved no RanVersion
+	e.a.version = "v1.3.0"
+	e.a.noteUpdated()
+	if len(e.notes) != 1 || !strings.HasPrefix(e.notes[0], "baton updated to 1.3.0.") {
+		t.Fatalf("notes = %q", e.notes)
+	}
+	f := newUpdateEnv(t) // a fresh install of a release says nothing
+	f.a.noteUpdated()
+	if len(f.notes) != 0 {
+		t.Fatalf("fresh install: %q", f.notes)
 	}
 }
