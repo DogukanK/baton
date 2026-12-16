@@ -36,6 +36,7 @@ type Env struct {
 	Loaded                 func(label string) bool // launchd has this agent loaded
 	Exe                    string                  // this baton's binary; "" skips checking the hooks point to it
 	BinDirs                []string                // where the baton command is linked, for a bare `baton` off PATH
+	AutoContinue           bool                    // auto-continue is on, so the `--resume` hook is expected
 }
 
 const othersWarning = "claude-swap is also switching accounts; run baton import, then turn it off"
@@ -199,7 +200,8 @@ func others(env Env) Check {
 const ClaudeHooksCheck = "Claude Code hooks"
 
 // ClaudeHooks checks ~/.claude/settings.json for baton's two StopFailure hooks: `baton hook`, and
-// `baton hook --resume` with asyncRewake, both running this baton. Warn only: baton works without them.
+// `baton hook --resume` with asyncRewake (expected only with auto-continue on), both running this baton. Warn only:
+// baton works without them.
 func ClaudeHooks(env Env) Check {
 	c := Check{Name: ClaudeHooksCheck, Warn: true}
 	var hook, resume string
@@ -238,12 +240,15 @@ func ClaudeHooks(env Env) Check {
 	switch {
 	case hook == "":
 		c.Detail = "no `baton hook` StopFailure hook, so baton learns of a limit only from the usage numbers; see the README"
-	case resume == "":
-		c.Detail = "no `baton hook --resume` StopFailure hook, so a session stopped by a limit waits for a message after a switch; see the README"
-	case !rewake:
+	case resume == "" && env.AutoContinue:
+		c.Detail = "auto-continue is on but there's no `baton hook --resume` StopFailure hook, so a session stopped by a limit waits for a message after a switch; see the README"
+	case resume != "" && !rewake:
 		c.Detail = "`baton hook --resume` needs \"asyncRewake\": true, or it can't wake the session"
 	default:
 		for _, p := range []string{hook, resume} {
+			if p == "" {
+				continue
+			}
 			if d := otherBaton(p, env.Exe, env.BinDirs); d != "" {
 				c.Detail = d
 				return c

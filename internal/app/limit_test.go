@@ -84,6 +84,7 @@ func shortResume(t *testing.T) {
 func TestResumeWakesOncePerSwitch(t *testing.T) {
 	e := newSwitchEnv(t)
 	shortResume(t)
+	e.a.SetAutoContinue(true) // opt-in
 	resumeWait = 5 * time.Second
 	go func() { // the daemon switches while the hook waits
 		time.Sleep(50 * time.Millisecond)
@@ -123,6 +124,7 @@ func TestResumeWakesOncePerSwitch(t *testing.T) {
 func TestResumeLeavesSessionAlone(t *testing.T) {
 	e := newSwitchEnv(t)
 	shortResume(t)
+	e.a.SetAutoContinue(true) // opt-in
 	for _, in := range []string{`not json`, `{"hook_event_name":"StopFailure","error":"server_error","session_id":"s1"}`, `{"hook_event_name":"StopFailure","error":"rate_limit"}`} {
 		if msg, err := e.a.ResumeAfterSwitch(strings.NewReader(in)); msg != "" || err != nil {
 			t.Fatalf("%s: %q, %v", in, msg, err)
