@@ -4,9 +4,11 @@ package doctor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -32,13 +34,15 @@ type Env struct {
 	KC                     keychain.Keychain
 	Client                 *oauth.Client
 	Loaded                 func(label string) bool // launchd has this agent loaded
+	Exe                    string                  // this baton's binary; "" skips checking the hooks point to it
+	BinDirs                []string                // where the baton command is linked, for a bare `baton` off PATH
 }
 
 const othersWarning = "claude-swap is also switching accounts; run baton import, then turn it off"
 
 // Run is every check, Desktop's first.
 func Run(env Env) []Check {
-	return append(Desktop(env), cookieKey(env), codeLogin(env), sessionsDir(env), usage(env), loginItem(env), others(env))
+	return append(Desktop(env), cookieKey(env), codeLogin(env), sessionsDir(env), ClaudeHooks(env), usage(env), loginItem(env), others(env))
 }
 
 // Desktop is the checks Desktop switching depends on: the daemon pauses Desktop switching while one fails.
@@ -189,4 +193,93 @@ func others(env Env) Check {
 		return Check{Name: "Other switchers", Warn: true, Detail: othersWarning}
 	}
 	return Check{Name: "Other switchers", OK: true}
+}
+
+// ClaudeHooksCheck names the check ClaudeHooks makes.
+const ClaudeHooksCheck = "Claude Code hooks"
+
+// ClaudeHooks checks ~/.claude/settings.json for baton's two StopFailure hooks: `baton hook`, and
+// `baton hook --resume` with asyncRewake, both running this baton. Warn only: baton works without them.
+func ClaudeHooks(env Env) Check {
+	c := Check{Name: ClaudeHooksCheck, Warn: true}
+	var hook, resume string
+	rewake := false
+	var set struct {
+		Hooks struct {
+			StopFailure []struct {
+				Hooks []struct {
+					Command     string `json:"command"`
+					AsyncRewake bool   `json:"asyncRewake"`
+				} `json:"hooks"`
+			} `json:"StopFailure"`
+		} `json:"hooks"`
+	}
+	// settings.local.json too: Claude Code merges the hooks of both
+	for _, name := range []string{"settings.json", "settings.local.json"} {
+		b, err := os.ReadFile(filepath.Join(env.ClaudeHome, name))
+		if err == nil {
+			err = json.Unmarshal(b, &set)
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			c.Detail = "can't read ~/.claude/" + name
+			return c
+		}
+		for _, m := range set.Hooks.StopFailure {
+			for _, h := range m.Hooks {
+				if p, ok := batonProg(h.Command, " hook"); ok {
+					hook = p
+				} else if p, ok := batonProg(h.Command, " hook --resume"); ok {
+					resume, rewake = p, h.AsyncRewake
+				}
+			}
+		}
+		set.Hooks.StopFailure = nil
+	}
+	switch {
+	case hook == "":
+		c.Detail = "no `baton hook` StopFailure hook, so baton learns of a limit only from the usage numbers; see the README"
+	case resume == "":
+		c.Detail = "no `baton hook --resume` StopFailure hook, so a session stopped by a limit waits for a message after a switch; see the README"
+	case !rewake:
+		c.Detail = "`baton hook --resume` needs \"asyncRewake\": true, or it can't wake the session"
+	default:
+		for _, p := range []string{hook, resume} {
+			if d := otherBaton(p, env.Exe, env.BinDirs); d != "" {
+				c.Detail = d
+				return c
+			}
+		}
+		c.OK, c.Warn = true, false
+	}
+	return c
+}
+
+// batonProg returns the program of a hook command "<prog><args>" whose program is a baton binary, quotes trimmed.
+func batonProg(cmd, args string) (string, bool) {
+	prog, ok := strings.CutSuffix(strings.TrimSpace(cmd), args)
+	prog = strings.Trim(strings.TrimSpace(prog), `"'`)
+	return prog, ok && filepath.Base(prog) == "baton"
+}
+
+// otherBaton says why the hook command prog doesn't run exe, or "" when it does (or exe is unknown). A bare
+// "baton" is looked up on PATH, then in binDirs: the daemon runs with launchd's PATH, which has none of them.
+func otherBaton(prog, exe string, binDirs []string) string {
+	if exe == "" {
+		return ""
+	}
+	p, err := exec.LookPath(prog)
+	for _, d := range binDirs {
+		if err == nil || strings.Contains(prog, "/") {
+			break
+		}
+		p, err = exec.LookPath(filepath.Join(d, prog))
+	}
+	if err != nil {
+		return prog + " isn't found; use the full path from `which baton` in the hooks"
+	}
+	p, _ = filepath.EvalSymlinks(p)
+	if e, _ := filepath.EvalSymlinks(exe); p != e {
+		return "the hooks run " + p + ", not this baton (" + e + ")"
+	}
+	return ""
 }

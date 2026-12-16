@@ -72,3 +72,83 @@ func TestLimitHitSurvivesALowerReading(t *testing.T) {
 		t.Fatalf("no switch after Claude Code hit the limit at a 93%% reading: %+v", st)
 	}
 }
+
+const stopRateLimit = `{"hook_event_name":"StopFailure","error":"rate_limit","session_id":"s1","cwd":"/tmp"}`
+
+func shortResume(t *testing.T) {
+	oldWait, oldPoll := resumeWait, resumePoll
+	resumeWait, resumePoll = 300*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { resumeWait, resumePoll = oldWait, oldPoll })
+}
+
+func TestResumeWakesOncePerSwitch(t *testing.T) {
+	e := newSwitchEnv(t)
+	shortResume(t)
+	resumeWait = 5 * time.Second
+	go func() { // the daemon switches while the hook waits
+		time.Sleep(50 * time.Millisecond)
+		e.a.updateState(func(s *state.State) { s.ActiveCode, s.LastSwitch = &keyB, time.Now() })
+	}()
+	msg, err := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit))
+	if err != nil || msg != "baton switched Claude Code to home. Continue the task you were doing before the usage limit." {
+		t.Fatalf("msg = %q, %v", msg, err)
+	}
+	// the woken session hits a limit again before another switch: no second wake
+	resumeWait = 100 * time.Millisecond
+	if msg, err := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); msg != "" || err != nil {
+		t.Fatalf("woke twice for one switch: %q, %v", msg, err)
+	}
+	// stopped again before another switch, it wakes on the next switch rather than giving up
+	resumeWait = 5 * time.Second
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		e.a.updateState(func(s *state.State) { s.LastSwitch = time.Now() })
+	}()
+	if msg, err := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); msg == "" || err != nil {
+		t.Fatalf("not woken by the next switch: %q, %v", msg, err)
+	}
+	resumeWait = 100 * time.Millisecond
+	// another session stopped by the same limit wakes too
+	if msg, _ := e.a.ResumeAfterSwitch(strings.NewReader(strings.Replace(stopRateLimit, "s1", "s2", 1))); msg == "" {
+		t.Fatal("second session not woken")
+	}
+	// a later switch wakes s1 again
+	e.a.updateState(func(s *state.State) { s.ActiveCode, s.LastSwitch = &keyA, time.Now() })
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{})
+	if msg, _ := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); !strings.Contains(msg, "to work.") {
+		t.Fatalf("msg = %q after a new switch", msg)
+	}
+}
+
+func TestResumeLeavesSessionAlone(t *testing.T) {
+	e := newSwitchEnv(t)
+	shortResume(t)
+	for _, in := range []string{`not json`, `{"hook_event_name":"StopFailure","error":"server_error","session_id":"s1"}`, `{"hook_event_name":"StopFailure","error":"rate_limit"}`} {
+		if msg, err := e.a.ResumeAfterSwitch(strings.NewReader(in)); msg != "" || err != nil {
+			t.Fatalf("%s: %q, %v", in, msg, err)
+		}
+	}
+	// no switch: times out quietly
+	start := time.Now()
+	if msg, err := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); msg != "" || err != nil {
+		t.Fatalf("no switch: %q, %v", msg, err)
+	}
+	if d := time.Since(start); d < resumeWait {
+		t.Fatalf("returned after %v, before the wait ran out", d)
+	}
+	// switched, but to an account that is full too
+	e.a.updateState(func(s *state.State) { s.LastSwitch = time.Now() })
+	if msg, _ := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); msg != "" {
+		t.Fatalf("woke on a full account: %q", msg)
+	}
+	// switched to room, but auto-continue is off
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{})
+	e.a.SetAutoContinue(false)
+	if msg, _ := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); msg != "" {
+		t.Fatalf("woke with auto-continue off: %q", msg)
+	}
+	e.a.SetAutoContinue(true)
+	if msg, _ := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); msg == "" {
+		t.Fatal("no wake with auto-continue back on")
+	}
+}

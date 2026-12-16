@@ -82,6 +82,8 @@ type State struct {
 	WarnedUntil           time.Time   `json:"warnedUntil"`             // until that warning's window resets
 	UpdateCheckedAt       time.Time   `json:"updateCheckedAt"`         // last check for a baton update
 	UpdateVersion         string      `json:"updateVersion,omitempty"` // newer release that check found, like "1.2.3"
+	// Resumed: Claude Code session id -> the LastSwitch `baton hook --resume` woke it for, so it wakes once per switch
+	Resumed map[string]time.Time `json:"resumed,omitempty"`
 }
 
 type Settings struct {
@@ -89,6 +91,7 @@ type Settings struct {
 	Cooldown, PollEvery, InputIdle time.Duration
 	Strategy                       string
 	ChatHandoff                    bool // off by default: it reads claude.ai's undocumented API
+	AutoContinue                   bool // on by default: `baton hook --resume` wakes a session stopped by a limit after a switch
 }
 
 // ClearPending drops the pending Desktop switch and everything that times it.
@@ -106,10 +109,11 @@ type settingsFile struct {
 	InputIdle     string  `json:"inputIdle"`
 	Strategy      string  `json:"strategy"`
 	ChatHandoff   bool    `json:"chatHandoff"`
+	AutoContinue  bool    `json:"autoContinue"`
 }
 
 func defaultSettings() Settings {
-	return Settings{95, 10, 5 * time.Minute, 60 * time.Second, 60 * time.Second, "best", false}
+	return Settings{95, 10, 5 * time.Minute, 60 * time.Second, 60 * time.Second, "best", false, true}
 }
 
 type Store struct{ dir string }
@@ -166,11 +170,11 @@ func (s *Store) SaveUsage(u map[AccountKey]Usage) error { return s.save("usage.j
 
 func (s *Store) Settings() (Settings, error) {
 	d := defaultSettings()
-	f := settingsFile{d.ThresholdPct, d.HysteresisPct, d.Cooldown.String(), d.PollEvery.String(), d.InputIdle.String(), d.Strategy, d.ChatHandoff}
+	f := settingsFile{d.ThresholdPct, d.HysteresisPct, d.Cooldown.String(), d.PollEvery.String(), d.InputIdle.String(), d.Strategy, d.ChatHandoff, d.AutoContinue}
 	if err := s.load("settings.json", &f); err != nil {
 		return d, err
 	}
-	out := Settings{ThresholdPct: f.ThresholdPct, HysteresisPct: f.HysteresisPct, Strategy: f.Strategy, ChatHandoff: f.ChatHandoff}
+	out := Settings{ThresholdPct: f.ThresholdPct, HysteresisPct: f.HysteresisPct, Strategy: f.Strategy, ChatHandoff: f.ChatHandoff, AutoContinue: f.AutoContinue}
 	for _, p := range []struct {
 		src string
 		dst *time.Duration
@@ -186,7 +190,7 @@ func (s *Store) Settings() (Settings, error) {
 
 func (s *Store) SaveSettings(v Settings) error {
 	return s.save("settings.json", settingsFile{v.ThresholdPct, v.HysteresisPct,
-		v.Cooldown.String(), v.PollEvery.String(), v.InputIdle.String(), v.Strategy, v.ChatHandoff})
+		v.Cooldown.String(), v.PollEvery.String(), v.InputIdle.String(), v.Strategy, v.ChatHandoff, v.AutoContinue})
 }
 
 // Find matches in three passes: slot number, then email (case-insensitive), then alias (exact).

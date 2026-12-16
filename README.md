@@ -84,7 +84,7 @@ macOS asks for Keychain access twice, for **Claude Code-credentials** and **Clau
 
 **When it switches.** Every minute baton reads each account's 5-hour and 7-day usage. When the active account reaches the switch point (95% by default), it moves to the account with the most room. If Claude Code hits a limit first, its `StopFailure` hook tells baton at once.
 
-**Before it switches,** at 10 points under the switch point, baton tells you where it will go. **When everything is full,** it tells you once, with the earliest reset time, and again when an account has room. A Claude Code session that stopped at the limit goes on when you send it any message.
+**Before it switches,** at 10 points under the switch point, baton tells you where it will go. **When everything is full,** it tells you once, with the earliest reset time, and again when an account has room. A Claude Code session that stopped at the limit goes on by itself once baton has switched, with the `--resume` hook below; without it, it goes on when you send it any message.
 
 <details>
 <summary><b>When does Claude Desktop restart?</b></summary>
@@ -137,11 +137,11 @@ Desktop's Chat tab history lives on Anthropic's servers, per account. Turn on **
 | `baton switch [n\|email\|alias]` | switch now. With no account it picks the one with the most room. `--now` restarts Desktop right away |
 | `baton add` / `remove` / `alias` | manage saved accounts |
 | `baton disable` / `enable` | leave an account out of auto-switch |
-| `baton config [threshold <20-100> \| strategy best\|order \| autoswitch on\|off \| handoff on\|off]` | show or change settings |
+| `baton config [threshold <20-100> \| strategy best\|order \| autoswitch on\|off \| handoff on\|off \| autocontinue on\|off]` | show or change settings |
 | `baton order <account>...` | renumber accounts, the ones named first |
 | `baton doctor` | check everything baton relies on |
 | `baton import [--disable-others]` | bring in accounts from claude-swap |
-| `baton statusline` / `baton hook` | for Claude Code's status line and `StopFailure` hook, see below |
+| `baton statusline` / `baton hook [--resume]` | for Claude Code's status line and `StopFailure` hook, see below |
 | `baton install` / `uninstall [--purge]` | start at login, or stop |
 
 `list`, `status`, `config`, `switch` and `order` take `--json`.
@@ -154,7 +154,10 @@ Add to `~/.claude/settings.json`:
 {
   "hooks": {
     "StopFailure": [
-      { "matcher": "rate_limit", "hooks": [{ "type": "command", "command": "baton hook" }] }
+      { "matcher": "rate_limit", "hooks": [
+        { "type": "command", "command": "baton hook" },
+        { "type": "command", "command": "baton hook --resume", "asyncRewake": true, "timeout": 300 }
+      ]}
     ]
   },
   "statusLine": { "type": "command", "command": "baton statusline" }
@@ -162,9 +165,10 @@ Add to `~/.claude/settings.json`:
 ```
 
 - **The hook** tells baton the moment a turn stops on a usage limit, even one the usage numbers don't show yet. baton switches within a minute.
+- **The `--resume` hook** waits in the background, up to 4 minutes, for that switch. When baton has moved Claude Code to an account with room, it wakes the stopped session and tells it to continue the task. It wakes a session once per switch, so a second limit right after can't loop, and does nothing when no account has room. Turn it off with `baton config autocontinue off`. Works in the terminal and in Desktop's Code tab.
 - **The status line** shows the active account and its usage, like `baton: main 5h 42%`. It reads saved data and never touches the network.
 
-Use the full path from `which baton` if Claude Code doesn't find `baton`.
+Use the full path from `which baton` if Claude Code doesn't find `baton`. `baton doctor` checks both hooks are there.
 
 <details>
 <summary><b>Run your own script on a switch</b></summary>

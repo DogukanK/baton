@@ -653,8 +653,12 @@ func (a *App) autoSwitch(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("auto-switch: %w", err))
 			break
 		}
-		a.notify(fmt.Sprintf("Switched Claude Code from %s to %s. A session stopped by the limit goes on when you send it a message.",
-			a.displayName(from), a.displayName(d.Target)))
+		goesOn := "goes on when you send it a message"
+		if set.AutoContinue && doctor.ClaudeHooks(a.DoctorEnv()).OK {
+			goesOn = "goes on by itself"
+		}
+		a.notify(fmt.Sprintf("Switched Claude Code from %s to %s. A session stopped by the limit %s.",
+			a.displayName(from), a.displayName(d.Target), goesOn))
 	case d.NotifyAllExhausted:
 		a.logf("all accounts are near their limit")
 		msg := "All accounts are near their limit. Staying on " + a.displayName(*st.ActiveCode) + "."
@@ -769,6 +773,11 @@ func (a *App) SetStrategy(s string) error {
 
 func (a *App) SetChatHandoff(on bool) error {
 	return a.updateSettings(func(s *state.Settings) { s.ChatHandoff = on })
+}
+
+// SetAutoContinue turns on or off waking a Claude Code session stopped by a limit once baton has switched.
+func (a *App) SetAutoContinue(on bool) error {
+	return a.updateSettings(func(s *state.Settings) { s.AutoContinue = on })
 }
 
 // updateSettings is updateState for settings.json.
