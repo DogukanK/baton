@@ -34,7 +34,7 @@
 - **Claude Code switches in place.** Running sessions keep going on the new account.
 - **Claude Desktop follows** when it's safe, without stealing focus.
 - **Sessions follow you** across accounts, in the terminal and in Desktop's Code tab.
-- **Menu bar and CLI**, signed and notarized, updates itself.
+- **Menu bar and CLI**, signed and notarized, with one-click or automatic updates.
 
 <p align="center"><img src="docs/images/demo.gif" width="760" alt="Claude Code hits the usage limit on one account; baton switches it to the other account and the session continues after one message"></p>
 
@@ -58,7 +58,7 @@ Or by hand:
 1. Download **[baton.dmg](https://github.com/DogukanK/baton/releases/latest/download/baton.dmg)**, the latest release.
 2. Drag baton to Applications and open it. It appears in the menu bar, starts at every login, and adds the `baton` command to Terminal.
 
-Needs macOS 13 or later. baton updates itself, and installs only builds signed by its Developer ID and notarized by Apple.
+Needs macOS 13 or later. baton tells you about new versions and installs them from the menu, or by itself if you [turn that on](#updates). It installs only builds signed by its Developer ID and notarized by Apple.
 
 ### Updates
 

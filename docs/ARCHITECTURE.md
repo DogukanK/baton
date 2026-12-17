@@ -24,10 +24,10 @@ baton is a single Go binary. `baton daemon` hosts the menu bar item and the poll
 Everything lives in `~/.baton/` (mode 0700). Secrets live in the Keychain, never in these files.
 
 - `accounts.json`: email, account and org ids, alias, disabled flag
-- `state.json`: active account for Code and for Desktop, a pending Desktop switch, backoffs, the last update check
+- `state.json`: active account for Code and for Desktop, a pending Desktop switch, backoffs, the last update check and what it found, a failed auto-update, the version that last ran
 - `update/`: a release download while it is checked; deleted right after
 - `usage.json`: last usage reading per account
-- `settings.json`: threshold, poll interval, idle time, chat handoff on or off
+- `settings.json`: threshold, poll interval, idle time, and chat handoff, auto-continue and auto-update on or off
 - `desktop/<account uuid>/`: that account's saved Desktop login
 - `backups/`: the first `baton add` saves Claude Code's login in the Keychain as `backup:<time>` and copies Desktop's login to `backups/<time>/desktop`. A Desktop login baton can't file under an account is copied to `backups/<time>-unsaved-<account uuid>` before a switch replaces it; those copies are kept 30 days
 - Keychain, service `baton`, account `<account uuid>:<org uuid>:code`: that account's Claude Code token
