@@ -37,7 +37,10 @@ const (
 // redirect to one of its githubusercontent.com hosts.
 var updateHosts = []string{"api.github.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
 
-var errUpdateFailed = errors.New("Update failed. See baton.log.")
+var (
+	errUpdateFailed  = errors.New("Update failed. See baton.log.")
+	errUpdateRestart = errors.New("baton was updated. Quit it and open it again to finish.")
+)
 
 // updateGuard sees every request the updater makes, redirects included: GET over https to updateHosts only.
 type updateGuard struct{ next http.RoundTripper }
@@ -173,8 +176,14 @@ func (a *App) CheckUpdate(ctx context.Context, manual bool) error {
 		return nil
 	}
 	v := strings.TrimPrefix(rel.Tag, "v")
-	err = a.updateState(func(s *state.State) { s.UpdateVersion, s.UpdateNotes = v, releaseLine(rel) })
-	if manual || !a.autoUpdateOn() { // with auto-update on, the next notice is "baton updated to v"
+	found := false
+	err = a.updateState(func(s *state.State) {
+		found = s.UpdateVersion != v
+		s.UpdateVersion, s.UpdateNotes = v, releaseLine(rel)
+	})
+	// the daily check announces a version once; the menu bar's arrow keeps showing it.
+	// With auto-update on, the next notice is "baton updated to v".
+	if manual || (found && !a.autoUpdateOn()) {
 		a.notify("baton " + v + " is available.")
 	}
 	return err
@@ -191,7 +200,7 @@ func (a *App) autoUpdateOn() bool {
 func (a *App) autoInstallUpdate(ctx context.Context) {
 	st, err := a.Store.State()
 	v := a.UpdateAvailable(st)
-	if err != nil || v == "" || st.PendingDesktop != nil || st.RelaunchDesktop || !a.autoUpdateOn() ||
+	if err != nil || v == "" || a.updated.Load() || st.PendingDesktop != nil || st.RelaunchDesktop || !a.autoUpdateOn() ||
 		(v == st.UpdateFailedVersion && a.clock().Sub(st.UpdateFailedAt) < updateEvery) {
 		return
 	}
@@ -216,12 +225,12 @@ func (a *App) autoInstallUpdate(ctx context.Context) {
 // on what's new when the update check saved one.
 func (a *App) noteUpdated() {
 	st, err := a.Store.State()
-	if err != nil || st.RanVersion == a.version {
-		return
+	if _, release := semver(a.version); err != nil || !release || st.RanVersion == a.version {
+		return // a dev build neither says it nor counts as the version that ran
 	}
 	v := strings.TrimPrefix(a.version, "v")
 	// no RanVersion: the last baton predates it, and a check it made found this version, so this start is the update
-	if newer(a.version, st.RanVersion) || (st.RanVersion == "" && newer(a.version, "v0.0.0") && st.UpdateVersion == v) {
+	if newer(a.version, st.RanVersion) || (st.RanVersion == "" && st.UpdateVersion == v) {
 		text := "baton updated to " + v + "."
 		if st.UpdateVersion == v && st.UpdateNotes != "" {
 			text += " " + st.UpdateNotes
@@ -268,7 +277,8 @@ func (a *App) InstallUpdate(ctx context.Context) error {
 	a.logf("update installed, restarting")
 	if _, err := a.runCmd(launchctl, "kickstart", "-k", guiDomain()+"/"+agentLabel); err != nil { // ends this process
 		a.logf("update: restart: %v", err)
-		return errors.New("baton was updated. Quit it and open it again to finish.")
+		a.updated.Store(true)
+		return errUpdateRestart
 	}
 	return nil
 }

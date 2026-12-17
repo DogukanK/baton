@@ -169,7 +169,23 @@ func TestCheckUpdate(t *testing.T) {
 		}
 	}
 
+	// the next day's check doesn't announce the same version again; a manual check does
 	e := newUpdateEnv(t)
+	for range 2 {
+		e.a.notified = nil // past the 10-minute dedup
+		if err := e.a.CheckUpdate(ctx, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(e.notes) != 1 {
+		t.Fatalf("daily checks said %q", e.notes)
+	}
+	e.a.notified = nil
+	if e.a.CheckUpdate(ctx, true); len(e.notes) != 2 {
+		t.Fatalf("manual check said %q", e.notes)
+	}
+
+	e = newUpdateEnv(t)
 	e.tag = "v1.2.0"
 	if err := e.a.CheckUpdate(ctx, true); err != nil || len(e.notes) != 1 || e.notes[0] != "baton is up to date." {
 		t.Fatalf("manual check: %v %q", err, e.notes)
@@ -468,5 +484,34 @@ func TestNoteUpdatedFromOldBaton(t *testing.T) {
 	f.a.noteUpdated()
 	if len(f.notes) != 0 {
 		t.Fatalf("fresh install: %q", f.notes)
+	}
+	g := newUpdateEnv(t) // a dev build in between doesn't hide the next release's notice
+	g.a.noteUpdated()
+	g.a.version = "dev"
+	g.a.noteUpdated()
+	g.a.version = "v1.4.0"
+	g.a.noteUpdated()
+	if len(g.notes) != 1 || g.notes[0] != "baton updated to 1.4.0." || g.state(t).RanVersion != "v1.4.0" {
+		t.Fatalf("after a dev build: %q", g.notes)
+	}
+}
+
+func TestAutoInstallUpdateStopsAfterRestartFails(t *testing.T) {
+	ctx := context.Background()
+	e := autoUpdateEnv(t)
+	run := e.a.run
+	e.a.run = func(name string, args ...string) ([]byte, error) {
+		if name == launchctl {
+			e.launch = append(e.launch, args)
+			return nil, errors.New("kickstart failed")
+		}
+		return run(name, args...)
+	}
+	e.a.autoInstallUpdate(ctx)
+	asked := len(e.hosts)
+	e.a.now = func() time.Time { return time.Now().Add(25 * time.Hour) }
+	e.a.autoInstallUpdate(ctx)
+	if e.installed(t) != "new" || len(e.hosts) != asked || len(e.notes) != 1 || !strings.Contains(e.notes[0], "Quit it") {
+		t.Fatalf("hosts %d -> %d, notes %q", asked, len(e.hosts), e.notes)
 	}
 }

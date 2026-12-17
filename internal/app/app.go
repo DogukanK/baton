@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/DogukanK/baton/internal/chats"
@@ -24,7 +25,8 @@ type App struct {
 	Desktop desktop.Process
 
 	mu             sync.Mutex
-	ticking        sync.Mutex // held by each daemon tick; ImportFromMenu holds it to pause the loop
+	ticking        sync.Mutex  // held by each daemon tick; ImportFromMenu holds it to pause the loop
+	updated        atomic.Bool // an update is in place but baton couldn't restart into it; auto-update stops
 	offer          *state.AccountKey
 	wantChats      bool                             // the next menu build fetches chats; set by WantChats and OfferHandoff
 	notified       map[string]time.Time             // last time each notification text was shown
