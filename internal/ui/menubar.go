@@ -226,6 +226,9 @@ func (m *Menu) Refresh() {
 	m.on(settings.AddSubMenuItemCheckbox("Chat handoff (unofficial)", "", set.ChatHandoff), "chat handoff", func() error {
 		return m.a.SetChatHandoff(!set.ChatHandoff)
 	})
+	m.on(settings.AddSubMenuItemCheckbox("Continue after a switch", "", set.AutoContinue), "auto-continue", func() error {
+		return m.a.SetAutoContinue(!set.AutoContinue)
+	})
 	settings.AddSeparator()
 	m.on(settings.AddSubMenuItem("Open log", ""), "open log", func() error {
 		return exec.Command("/usr/bin/open", app.LogPath()).Run()
