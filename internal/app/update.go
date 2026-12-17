@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -36,7 +37,10 @@ const (
 // redirect to one of its githubusercontent.com hosts.
 var updateHosts = []string{"api.github.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
 
-var errUpdateFailed = errors.New("Update failed. See baton.log.")
+var (
+	errUpdateFailed  = errors.New("Update failed. See baton.log.")
+	errUpdateRestart = errors.New("baton was updated. Quit it and open it again to finish.")
+)
 
 // updateGuard sees every request the updater makes, redirects included: GET over https to updateHosts only.
 type updateGuard struct{ next http.RoundTripper }
@@ -83,7 +87,39 @@ func newer(v, cur string) bool {
 
 type ghRelease struct {
 	Tag    string    `json:"tag_name"`
+	Name   string    `json:"name"`
+	Body   string    `json:"body"`
 	Assets []ghAsset `json:"assets"`
+}
+
+var (
+	noteCredit = regexp.MustCompile(`\s+by @\S+ in \S+$`)        // GitHub's generated notes: "* fix: x by @me in https://..."
+	noteType   = regexp.MustCompile(`^[a-z]+(\([^)]*\))?!?:\s+`) // a Conventional Commit's "fix(daemon): "
+)
+
+// releaseLine is one short line on what a release brings: its name when that says more than the version, else
+// its notes' first entry, without markdown, commit type or credit. "" when there is nothing to say.
+func releaseLine(rel ghRelease) string {
+	v := strings.TrimPrefix(rel.Tag, "v")
+	line := strings.TrimSpace(rel.Name)
+	if rest := strings.TrimSpace(strings.NewReplacer("baton", "", rel.Tag, "", v, "").Replace(line)); rest == "" {
+		line = ""
+		for _, l := range strings.Split(rel.Body, "\n") {
+			l = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(l), "#*- "))
+			if l != "" && !strings.EqualFold(l, "What's Changed") && !strings.HasPrefix(l, "Full Changelog") {
+				line = noteType.ReplaceAllString(noteCredit.ReplaceAllString(l, ""), "")
+				break
+			}
+		}
+	}
+	if r := []rune(line); len(r) > 0 {
+		r[0] = []rune(strings.ToUpper(string(r[0])))[0]
+		if len(r) > 100 {
+			r = append(r[:99], '…')
+		}
+		line = string(r)
+	}
+	return line
 }
 
 type ghAsset struct {
@@ -140,9 +176,70 @@ func (a *App) CheckUpdate(ctx context.Context, manual bool) error {
 		return nil
 	}
 	v := strings.TrimPrefix(rel.Tag, "v")
-	err = a.updateState(func(s *state.State) { s.UpdateVersion = v })
-	a.notify("baton " + v + " is available.")
+	found := false
+	err = a.updateState(func(s *state.State) {
+		found = s.UpdateVersion != v
+		s.UpdateVersion, s.UpdateNotes = v, releaseLine(rel)
+	})
+	// the daily check announces a version once; the menu bar's arrow keeps showing it.
+	// With auto-update on, the next notice is "baton updated to v".
+	if manual || (found && !a.autoUpdateOn()) {
+		a.notify("baton " + v + " is available.")
+	}
 	return err
+}
+
+func (a *App) autoUpdateOn() bool {
+	set, err := a.Store.Settings()
+	return err == nil && set.AutoUpdate
+}
+
+// autoInstallUpdate installs a found update by itself when auto-update is on. The daemon calls it between ticks,
+// and it waits while a Desktop switch is pending or Desktop is owed a relaunch. A version that failed is tried
+// again once a day, so a network blip doesn't stop it for good, and the user hears about its failure only once.
+func (a *App) autoInstallUpdate(ctx context.Context) {
+	st, err := a.Store.State()
+	v := a.UpdateAvailable(st)
+	if err != nil || v == "" || a.updated.Load() || st.PendingDesktop != nil || st.RelaunchDesktop || !a.autoUpdateOn() ||
+		(v == st.UpdateFailedVersion && a.clock().Sub(st.UpdateFailedAt) < updateEvery) {
+		return
+	}
+	a.logf("auto-update: installing %s", v)
+	err = a.InstallUpdate(ctx) // on success baton restarts and this doesn't return
+	if err == nil || ctx.Err() != nil {
+		return
+	}
+	if serr := a.updateState(func(s *state.State) { s.UpdateFailedVersion, s.UpdateFailedAt = v, a.clock() }); serr != nil {
+		a.logf("auto-update: %v", serr)
+	}
+	if v == st.UpdateFailedVersion {
+		return // already told
+	}
+	if err == errUpdateFailed {
+		err = errors.New("baton couldn't install " + v + " by itself and is still on " + strings.TrimPrefix(a.version, "v") + ". It will try again tomorrow, or pick Update in the menu now.")
+	}
+	a.notify(err.Error())
+}
+
+// noteUpdated runs at daemon start: the first start of a newer version than last time says so once, with a line
+// on what's new when the update check saved one.
+func (a *App) noteUpdated() {
+	st, err := a.Store.State()
+	if _, release := semver(a.version); err != nil || !release || st.RanVersion == a.version {
+		return // a dev build neither says it nor counts as the version that ran
+	}
+	v := strings.TrimPrefix(a.version, "v")
+	// no RanVersion: the last baton predates it, and a check it made found this version, so this start is the update
+	if newer(a.version, st.RanVersion) || (st.RanVersion == "" && st.UpdateVersion == v) {
+		text := "baton updated to " + v + "."
+		if st.UpdateVersion == v && st.UpdateNotes != "" {
+			text += " " + st.UpdateNotes
+		}
+		a.notify(text)
+	}
+	if err := a.updateState(func(s *state.State) { s.RanVersion = a.version }); err != nil {
+		a.logf("remember version: %v", err)
+	}
 }
 
 // autoCheckUpdate is the daemon's CheckUpdate, at most once per 24 h; failures only reach the log.
@@ -180,7 +277,8 @@ func (a *App) InstallUpdate(ctx context.Context) error {
 	a.logf("update installed, restarting")
 	if _, err := a.runCmd(launchctl, "kickstart", "-k", guiDomain()+"/"+agentLabel); err != nil { // ends this process
 		a.logf("update: restart: %v", err)
-		return errors.New("baton was updated. Quit it and open it again to finish.")
+		a.updated.Store(true)
+		return errUpdateRestart
 	}
 	return nil
 }

@@ -69,6 +69,7 @@ func (a *App) RunDaemon(ctx context.Context, fe Frontend) error {
 	defer unlock()
 	a.LogToFile()
 	a.logf("daemon started")
+	a.noteUpdated()
 	if err := a.checkDesktop(); err != nil {
 		a.logf("desktop checks: %v", err)
 	}
@@ -122,6 +123,7 @@ func (a *App) loop(ctx context.Context, refresh func()) {
 		}
 		a.ticking.Unlock()
 		a.autoCheckUpdate(ctx)
+		a.autoInstallUpdate(ctx) // between ticks, so never mid-switch; a success restarts baton
 		refresh()
 		select {
 		case <-ctx.Done():
@@ -778,6 +780,11 @@ func (a *App) SetChatHandoff(on bool) error {
 // SetAutoContinue turns on or off waking a Claude Code session stopped by a limit once baton has switched.
 func (a *App) SetAutoContinue(on bool) error {
 	return a.updateSettings(func(s *state.Settings) { s.AutoContinue = on })
+}
+
+// SetAutoUpdate turns on or off installing a new baton release without asking.
+func (a *App) SetAutoUpdate(on bool) error {
+	return a.updateSettings(func(s *state.Settings) { s.AutoUpdate = on })
 }
 
 // updateSettings is updateState for settings.json.

@@ -81,6 +81,17 @@ func MenuTitle(rows []Row) string {
 	return "baton"
 }
 
+// UpdateTitle marks the menu bar title while update v waits to be installed, so it's seen without opening the menu.
+func UpdateTitle(title, v string) string {
+	if v == "" {
+		return title
+	}
+	if title == "" {
+		return "↑"
+	}
+	return title + " ↑"
+}
+
 // StatusLine is `baton statusline`'s text: `baton: personal 5h 42%` for the active Code account, or "" when
 // none is active.
 func StatusLine(rows []Row) string {

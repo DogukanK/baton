@@ -244,6 +244,8 @@ type Status struct {
 	ActiveDesktop string `json:"activeDesktop,omitempty"`
 	AutoSwitch    bool   `json:"autoSwitch"`
 	PendingReason string `json:"pendingReason,omitempty"`
+	AutoUpdate    bool   `json:"autoUpdate"`
+	Update        string `json:"updateAvailable,omitempty"` // a newer release not installed yet, like "1.3.0"
 	Accounts      []Row  `json:"accounts"`
 }
 
@@ -256,7 +258,7 @@ func (a *App) Status() (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	s := Status{AutoSwitch: st.AutoSwitch, PendingReason: st.PendingReason, Accounts: rows}
+	s := Status{AutoSwitch: st.AutoSwitch, PendingReason: st.PendingReason, AutoUpdate: a.autoUpdateOn(), Update: a.UpdateAvailable(st), Accounts: rows}
 	for _, r := range rows {
 		if st.ActiveCode != nil && r.Key == *st.ActiveCode {
 			s.ActiveCode = r.Email

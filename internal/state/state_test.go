@@ -22,7 +22,7 @@ func TestSettingsDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Settings{95, 10, 5 * time.Minute, 60 * time.Second, 60 * time.Second, "best", false, false}
+	want := Settings{95, 10, 5 * time.Minute, 60 * time.Second, 60 * time.Second, "best", false, false, false}
 	if got != want {
 		t.Fatalf("got %+v want %+v", got, want)
 	}
@@ -30,7 +30,7 @@ func TestSettingsDefaults(t *testing.T) {
 
 func TestSettingsRoundTrip(t *testing.T) {
 	s := open(t)
-	in := Settings{90, 5, 2 * time.Minute, 30 * time.Second, 15 * time.Second, "round-robin", true, false}
+	in := Settings{90, 5, 2 * time.Minute, 30 * time.Second, 15 * time.Second, "round-robin", true, false, true}
 	if err := s.SaveSettings(in); err != nil {
 		t.Fatal(err)
 	}

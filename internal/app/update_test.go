@@ -49,6 +49,7 @@ type updateEnv struct {
 	mu       sync.Mutex
 	hosts    []string // Host of every request the fake GitHub saw
 	tag      string
+	body     string // release notes, already JSON-escaped
 	redirect string // where github.com sends the download
 	zip      []byte
 	team     string // TeamIdentifier codesign reports
@@ -78,7 +79,7 @@ func newUpdateEnv(t *testing.T) *updateEnv {
 		switch r.Host + r.URL.Path {
 		case "api.github.com/repos/DogukanK/baton/releases/latest":
 			v := strings.TrimPrefix(e.tag, "v")
-			w.Write([]byte(`{"tag_name":"` + e.tag + `","assets":[{"name":"baton-` + v + `.zip","browser_download_url":"https://github.com/DogukanK/baton/releases/download/` + e.tag + `/baton-` + v + `.zip"}]}`))
+			w.Write([]byte(`{"tag_name":"` + e.tag + `","name":"baton ` + v + `","body":"` + e.body + `","assets":[{"name":"baton-` + v + `.zip","browser_download_url":"https://github.com/DogukanK/baton/releases/download/` + e.tag + `/baton-` + v + `.zip"}]}`))
 		case "github.com/DogukanK/baton/releases/download/" + e.tag + "/baton-" + strings.TrimPrefix(e.tag, "v") + ".zip":
 			http.Redirect(w, r, e.redirect, http.StatusFound)
 		case "objects.githubusercontent.com/blob", "evil.example.com/blob":
@@ -168,7 +169,23 @@ func TestCheckUpdate(t *testing.T) {
 		}
 	}
 
+	// the next day's check doesn't announce the same version again; a manual check does
 	e := newUpdateEnv(t)
+	for range 2 {
+		e.a.notified = nil // past the 10-minute dedup
+		if err := e.a.CheckUpdate(ctx, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(e.notes) != 1 {
+		t.Fatalf("daily checks said %q", e.notes)
+	}
+	e.a.notified = nil
+	if e.a.CheckUpdate(ctx, true); len(e.notes) != 2 {
+		t.Fatalf("manual check said %q", e.notes)
+	}
+
+	e = newUpdateEnv(t)
 	e.tag = "v1.2.0"
 	if err := e.a.CheckUpdate(ctx, true); err != nil || len(e.notes) != 1 || e.notes[0] != "baton is up to date." {
 		t.Fatalf("manual check: %v %q", err, e.notes)
@@ -334,5 +351,167 @@ func TestInstallUpdateRefusesUnwritableFolder(t *testing.T) {
 	}
 	if got := e.installed(t); got != "old" || len(e.launch) != 0 {
 		t.Fatalf("installed %q, launches %q", got, e.launch)
+	}
+}
+
+func TestReleaseLine(t *testing.T) {
+	for _, c := range []struct{ name, body, want string }{
+		{"baton 0.1.2", "## What's Changed\n* fix(daemon): put a lagging ~/.claude.json back in step by @DogukanK in https://github.com/DogukanK/baton/pull/5\n\n**Full Changelog**: x", "Put a lagging ~/.claude.json back in step"},
+		{"Faster switching", "* feat: other", "Faster switching"},
+		{"v1.3.0", "", ""},
+		{"", "**Full Changelog**: x", ""},
+		{"", "- feat(update)!: " + strings.Repeat("x", 200), "X" + strings.Repeat("x", 98) + "…"},
+	} {
+		got := releaseLine(ghRelease{Tag: "v1.3.0", Name: strings.ReplaceAll(c.name, "0.1.2", "1.3.0"), Body: c.body})
+		if got != c.want {
+			t.Errorf("%q / %q: got %q", c.name, c.body, got)
+		}
+	}
+}
+
+func TestUpdateTitle(t *testing.T) {
+	for _, c := range []struct{ title, v, want string }{{"work 42%", "", "work 42%"}, {"work 42%", "1.3.0", "work 42% ↑"}, {"", "1.3.0", "↑"}} {
+		if got := UpdateTitle(c.title, c.v); got != c.want {
+			t.Errorf("UpdateTitle(%q, %q) = %q", c.title, c.v, got)
+		}
+	}
+}
+
+// autoUpdateEnv has found v1.3.0, with auto-update on.
+func autoUpdateEnv(t *testing.T) *updateEnv {
+	t.Helper()
+	e := newUpdateEnv(t)
+	e.body = `* feat(update): install updates by themselves by @DogukanK in https://github.com/DogukanK/baton/pull/8`
+	if err := e.a.SetAutoUpdate(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.a.CheckUpdate(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.notes) != 0 {
+		t.Fatalf("with auto-update on, the check said %q", e.notes)
+	}
+	if st := e.state(t); st.UpdateVersion != "1.3.0" || st.UpdateNotes != "Install updates by themselves" {
+		t.Fatalf("found %q %q", st.UpdateVersion, st.UpdateNotes)
+	}
+	return e
+}
+
+func TestAutoInstallUpdate(t *testing.T) {
+	ctx := context.Background()
+
+	e := autoUpdateEnv(t)
+	e.a.SetAutoUpdate(false)
+	e.a.autoInstallUpdate(ctx)
+	if e.installed(t) != "old" || len(e.launch) != 0 {
+		t.Fatal("installed with auto-update off")
+	}
+
+	e = autoUpdateEnv(t)
+	e.a.updateState(func(s *state.State) { s.PendingDesktop = &state.AccountKey{AccountUUID: "a", OrgUUID: "o"} })
+	e.a.autoInstallUpdate(ctx)
+	if e.installed(t) != "old" {
+		t.Fatal("installed while a Desktop switch was pending")
+	}
+	e.a.updateState(func(s *state.State) { s.ClearPending() })
+	e.a.autoInstallUpdate(ctx)
+	if e.installed(t) != "new" || len(e.launch) != 1 || len(e.notes) != 0 {
+		t.Fatalf("installed %q, launches %q, notes %q", e.installed(t), e.launch, e.notes)
+	}
+}
+
+func TestAutoInstallUpdateFailsOnce(t *testing.T) {
+	ctx := context.Background()
+	e := autoUpdateEnv(t)
+	now := time.Now()
+	e.a.now = func() time.Time { return now }
+	e.spctl = "baton.app: rejected\n"
+	e.a.autoInstallUpdate(ctx)
+	asked := len(e.hosts)
+	e.a.autoInstallUpdate(ctx)
+	if e.installed(t) != "old" || len(e.launch) != 0 {
+		t.Fatal("a rejected update was installed")
+	}
+	if len(e.hosts) != asked {
+		t.Fatal("tried a failed version again right away")
+	}
+	if len(e.notes) != 1 || !strings.Contains(e.notes[0], "couldn't install 1.3.0") {
+		t.Fatalf("notes = %q", e.notes)
+	}
+	if e.state(t).UpdateFailedVersion != "1.3.0" || e.a.UpdateAvailable(e.state(t)) != "1.3.0" {
+		t.Fatal("the menu should still offer the update")
+	}
+	now = now.Add(25 * time.Hour) // a day later it tries again, without telling again
+	e.a.autoInstallUpdate(ctx)
+	if len(e.hosts) == asked || len(e.notes) != 1 {
+		t.Fatalf("daily retry: hosts %d -> %d, notes %q", asked, len(e.hosts), e.notes)
+	}
+	// the menu's Update still tries
+	e.spctl = "baton.app: accepted\nsource=Notarized Developer ID\n"
+	if err := e.a.InstallUpdate(ctx); err != nil || e.installed(t) != "new" {
+		t.Fatalf("manual install after a failure: %v", err)
+	}
+}
+
+func TestNoteUpdated(t *testing.T) {
+	e := autoUpdateEnv(t)
+	e.a.noteUpdated() // first start ever: nothing to say
+	if len(e.notes) != 0 || e.state(t).RanVersion != "v1.2.0" {
+		t.Fatalf("first start: %q %q", e.notes, e.state(t).RanVersion)
+	}
+	e.a.noteUpdated()
+	e.a.version = "v1.3.0" // restarted as the update
+	e.a.noteUpdated()
+	e.a.noteUpdated()
+	if len(e.notes) != 1 || e.notes[0] != "baton updated to 1.3.0. Install updates by themselves" {
+		t.Fatalf("notes = %q", e.notes)
+	}
+	e.a.version = "v1.4.0" // updated some other way, nothing saved about it
+	e.a.noteUpdated()
+	if len(e.notes) != 2 || e.notes[1] != "baton updated to 1.4.0." {
+		t.Fatalf("notes = %q", e.notes)
+	}
+}
+
+func TestNoteUpdatedFromOldBaton(t *testing.T) {
+	e := autoUpdateEnv(t) // a baton before RanVersion found 1.3.0 and saved no RanVersion
+	e.a.version = "v1.3.0"
+	e.a.noteUpdated()
+	if len(e.notes) != 1 || !strings.HasPrefix(e.notes[0], "baton updated to 1.3.0.") {
+		t.Fatalf("notes = %q", e.notes)
+	}
+	f := newUpdateEnv(t) // a fresh install of a release says nothing
+	f.a.noteUpdated()
+	if len(f.notes) != 0 {
+		t.Fatalf("fresh install: %q", f.notes)
+	}
+	g := newUpdateEnv(t) // a dev build in between doesn't hide the next release's notice
+	g.a.noteUpdated()
+	g.a.version = "dev"
+	g.a.noteUpdated()
+	g.a.version = "v1.4.0"
+	g.a.noteUpdated()
+	if len(g.notes) != 1 || g.notes[0] != "baton updated to 1.4.0." || g.state(t).RanVersion != "v1.4.0" {
+		t.Fatalf("after a dev build: %q", g.notes)
+	}
+}
+
+func TestAutoInstallUpdateStopsAfterRestartFails(t *testing.T) {
+	ctx := context.Background()
+	e := autoUpdateEnv(t)
+	run := e.a.run
+	e.a.run = func(name string, args ...string) ([]byte, error) {
+		if name == launchctl {
+			e.launch = append(e.launch, args)
+			return nil, errors.New("kickstart failed")
+		}
+		return run(name, args...)
+	}
+	e.a.autoInstallUpdate(ctx)
+	asked := len(e.hosts)
+	e.a.now = func() time.Time { return time.Now().Add(25 * time.Hour) }
+	e.a.autoInstallUpdate(ctx)
+	if e.installed(t) != "new" || len(e.hosts) != asked || len(e.notes) != 1 || !strings.Contains(e.notes[0], "Quit it") {
+		t.Fatalf("hosts %d -> %d, notes %q", asked, len(e.hosts), e.notes)
 	}
 }

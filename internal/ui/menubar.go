@@ -79,13 +79,21 @@ func (m *Menu) Refresh() {
 	}
 
 	systray.ResetMenu()
+	update := m.a.UpdateAvailable(st)
+	if update != "" {
+		systray.SetTooltip("baton " + update + " is available")
+		m.on(systray.AddMenuItem("Update baton to "+update, ""), "install update", func() error { return m.a.InstallUpdate(ctx) })
+		systray.AddSeparator()
+	} else {
+		systray.SetTooltip("baton")
+	}
 	title := app.MenuTitle(rows)
 	if title == "" {
 		systray.SetTemplateIcon(assets.IconTemplate, assets.IconTemplate)
 	} else {
 		systray.SetTemplateIcon(noIcon, noIcon)
 	}
-	systray.SetTitle(title)
+	systray.SetTitle(app.UpdateTitle(title, update))
 	addItems := func() {
 		m.on(systray.AddMenuItem("Add the account Claude Code is logged in to", ""), "add", func() error {
 			acct, err := m.a.Add(ctx)
@@ -186,11 +194,6 @@ func (m *Menu) Refresh() {
 		}
 	}
 
-	if v := m.a.UpdateAvailable(st); v != "" {
-		systray.AddSeparator()
-		m.on(systray.AddMenuItem("Install baton "+v, ""), "install update", func() error { return m.a.InstallUpdate(ctx) })
-	}
-
 	systray.AddSeparator()
 	m.on(systray.AddMenuItemCheckbox("Auto-switch", "", st.AutoSwitch), "auto-switch", func() error {
 		return m.a.SetAutoSwitch(!st.AutoSwitch)
@@ -228,6 +231,9 @@ func (m *Menu) Refresh() {
 	})
 	m.on(settings.AddSubMenuItemCheckbox("Continue after a switch", "", set.AutoContinue), "auto-continue", func() error {
 		return m.a.SetAutoContinue(!set.AutoContinue)
+	})
+	m.on(settings.AddSubMenuItemCheckbox("Install updates automatically", "", set.AutoUpdate), "auto-update", func() error {
+		return m.a.SetAutoUpdate(!set.AutoUpdate)
 	})
 	settings.AddSeparator()
 	m.on(settings.AddSubMenuItem("Open log", ""), "open log", func() error {
