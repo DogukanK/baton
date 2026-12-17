@@ -153,4 +153,15 @@ func TestResumeLeavesSessionAlone(t *testing.T) {
 	if msg, _ := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); msg == "" {
 		t.Fatal("no wake with auto-continue back on")
 	}
+	// turned off while the hook waits: the next switch doesn't wake it
+	resumeWait = 5 * time.Second
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		e.a.SetAutoContinue(false)
+		e.a.updateState(func(s *state.State) { s.LastSwitch = time.Now() })
+	}()
+	start = time.Now()
+	if msg, _ := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); msg != "" || time.Since(start) > time.Second {
+		t.Fatalf("woke after auto-continue went off: %q after %v", msg, time.Since(start))
+	}
 }
