@@ -31,7 +31,7 @@
 </p>
 
 - **Auto-switch** at 95% of the 5-hour or 7-day limit, or the moment Claude Code hits it.
-- **Claude Code switches in place.** Running sessions keep going on the new account.
+- **Claude Code switches in place.** Running sessions keep going on the new account, and one stopped by the limit can [pick up by itself](#auto-continue-optional).
 - **Claude Desktop follows** when it's safe, without stealing focus.
 - **Sessions follow you** across accounts, in the terminal and in Desktop's Code tab.
 - **Menu bar and CLI**, signed and notarized, with one-click or automatic updates.
@@ -62,7 +62,14 @@ Needs macOS 13 or later. baton tells you about new versions and installs them fr
 
 ### Updates
 
-baton checks GitHub for a new release once a day. When there is one, an arrow (↑) appears next to baton in the menu bar and **Update baton to x.y.z** sits at the top of the menu; `baton status` shows it too. To have baton install updates by itself, turn on **Settings → Install updates automatically** or run `baton config autoupdate on` (off by default). It installs between polls, never during a switch or while a Desktop switch is waiting, with the same signature and notarization checks. If an update fails, baton stays on the version it has, tells you once, and tries again a day later; the menu item tries right away. After any update, the first start of the new version tells you so, with a line on what's new.
+baton checks GitHub for a new release once a day.
+
+- **A new version waits:** an arrow (↑) appears next to baton in the menu bar, and **Update baton to x.y.z** sits at the top of the menu. `baton status` shows it too.
+- **Automatic updates** are off by default. Turn them on with **Settings > Install updates automatically** or `baton config autoupdate on`. baton then installs between polls, never during a switch or while a Desktop switch is waiting.
+- **If an update fails,** baton stays on the version it has, tells you once, and tries again a day later. The menu item tries right away.
+- **After an update,** the first start of the new version tells you so, with a line on what's new.
+
+Every update gets the same checks as a download: signed by baton's Developer ID and notarized by Apple.
 
 ## Add your accounts
 
@@ -128,6 +135,8 @@ Desktop's Chat tab history lives on Anthropic's servers, per account. Turn on **
 | Account order | order added | `baton order backup main` puts backup first |
 | Auto-switch | on | **Auto-switch** in the menu, or `baton config autoswitch off`. Manual switching always works |
 | Chat handoff | off | **Settings > Chat handoff (unofficial)**, or `baton config handoff on` |
+| Auto-continue | off | **Settings > Continue after a switch**, or `baton config autocontinue on`. Needs the [`--resume` hook](#auto-continue-optional) |
+| Automatic updates | off | **Settings > Install updates automatically**, or `baton config autoupdate on` |
 | Account in auto-switch | all | account row > **Disable from auto-switch**, or `baton disable <account>` |
 
 `baton config` shows the current values.
@@ -174,7 +183,7 @@ Use the full path from `which baton` if Claude Code doesn't find `baton`. `baton
 
 ### Auto-continue (optional)
 
-Off by default. With it on, a session stopped by a limit goes on by itself once baton has switched, so you don't have to send it a message. Turn it on:
+Off by default. With it on, a session stopped by a limit goes on by itself once baton has switched, so you don't have to send it a message. Turn it on with **Settings > Continue after a switch**, or:
 
 ```sh
 baton config autocontinue on
@@ -186,7 +195,7 @@ and add a second hook next to `baton hook`:
 { "type": "command", "command": "baton hook --resume", "asyncRewake": true, "timeout": 300 }
 ```
 
-The `--resume` hook waits in the background, up to 4 minutes, for the switch. When baton has moved Claude Code to an account with room, it wakes the stopped session and tells it to continue the task. It wakes a session once per switch, so a second limit right after can't loop, and does nothing when no account has room. `baton config autocontinue off`, or **Continue after a switch** in the menu's Settings, turns it off again; the hook then does nothing.
+The `--resume` hook waits in the background, up to 4 minutes, for the switch. When baton has moved Claude Code to an account with room, it wakes the stopped session and tells it to continue the task. It wakes a session once per switch, so a second limit right after can't loop, and does nothing when no account has room. `baton config autocontinue off`, or **Settings > Continue after a switch**, turns it off again; the hook then does nothing.
 
 <details>
 <summary><b>Run your own script on a switch</b></summary>

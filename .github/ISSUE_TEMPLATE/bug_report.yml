@@ -24,6 +24,12 @@ body:
       description: Output of `baton doctor`. Remove emails first.
       render: text
   - type: textarea
+    id: config
+    attributes:
+      label: baton config
+      description: Output of `baton config`.
+      render: text
+  - type: textarea
     id: log
     attributes:
       label: Log
