@@ -221,9 +221,15 @@ func TestClaudeHooks(t *testing.T) {
 		os.WriteFile(filepath.Join(env.ClaudeHome, "settings.json"), []byte(`{"hooks":{"StopFailure":[{"matcher":"rate_limit","hooks":[`+hooks+`]}]}}`), 0o600)
 	}
 	const hook = `{"type":"command","command":"baton hook"}`
+	// auto-continue is opt-in: off, the `--resume` hook isn't needed
+	write(hook)
+	if c := ClaudeHooks(env); !c.OK {
+		t.Fatalf("auto-continue off, no --resume hook: %+v", c)
+	}
+	env.AutoContinue = true
 	for _, tc := range []struct{ hooks, detail string }{
 		{"", "no `baton hook`"},
-		{hook, "no `baton hook --resume`"},
+		{hook, "auto-continue is on but there's no `baton hook --resume`"},
 		{hook + `,{"type":"command","command":"baton hook --resume"}`, "asyncRewake"},
 		{hook + `,{"type":"command","command":"/opt/x/baton hook --resume","asyncRewake":true,"timeout":300}`, ""},
 	} {
