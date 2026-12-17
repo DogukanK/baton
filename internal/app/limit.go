@@ -82,12 +82,13 @@ func (a *App) ResumeAfterSwitch(r io.Reader) (string, error) {
 	if json.NewDecoder(io.LimitReader(r, 1<<20)).Decode(&ev) != nil || ev.Event != "StopFailure" || ev.Error != "rate_limit" || ev.Session == "" {
 		return "", nil
 	}
-	if set, err := a.Store.Settings(); err != nil || !set.AutoContinue {
-		return "", err
-	}
 	// a switch just before the stop counts too: the turn may have failed on the old account (see limitHitGrace)
 	since := time.Now().Add(-limitHitGrace)
 	for deadline := time.Now().Add(resumeWait); ; time.Sleep(resumePoll) {
+		// read each poll: turning auto-continue off also stops a hook that is already waiting
+		if set, err := a.Store.Settings(); err != nil || !set.AutoContinue {
+			return "", err
+		}
 		st, err := a.Store.State()
 		if err != nil {
 			return "", err

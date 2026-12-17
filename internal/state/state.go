@@ -95,7 +95,7 @@ type Settings struct {
 	Cooldown, PollEvery, InputIdle time.Duration
 	Strategy                       string
 	ChatHandoff                    bool // off by default: it reads claude.ai's undocumented API
-	AutoContinue                   bool // on by default: `baton hook --resume` wakes a session stopped by a limit after a switch
+	AutoContinue                   bool // opt-in, off by default: `baton hook --resume` wakes a session stopped by a limit after a switch
 	AutoUpdate                     bool // off by default: the daemon installs a new release by itself
 }
 
@@ -119,7 +119,7 @@ type settingsFile struct {
 }
 
 func defaultSettings() Settings {
-	return Settings{95, 10, 5 * time.Minute, 60 * time.Second, 60 * time.Second, "best", false, true, false}
+	return Settings{95, 10, 5 * time.Minute, 60 * time.Second, 60 * time.Second, "best", false, false, false}
 }
 
 type Store struct{ dir string }

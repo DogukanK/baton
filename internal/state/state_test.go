@@ -22,7 +22,7 @@ func TestSettingsDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Settings{95, 10, 5 * time.Minute, 60 * time.Second, 60 * time.Second, "best", false, true, false}
+	want := Settings{95, 10, 5 * time.Minute, 60 * time.Second, 60 * time.Second, "best", false, false, false}
 	if got != want {
 		t.Fatalf("got %+v want %+v", got, want)
 	}

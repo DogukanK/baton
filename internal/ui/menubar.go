@@ -229,6 +229,9 @@ func (m *Menu) Refresh() {
 	m.on(settings.AddSubMenuItemCheckbox("Chat handoff (unofficial)", "", set.ChatHandoff), "chat handoff", func() error {
 		return m.a.SetChatHandoff(!set.ChatHandoff)
 	})
+	m.on(settings.AddSubMenuItemCheckbox("Continue after a switch", "", set.AutoContinue), "auto-continue", func() error {
+		return m.a.SetAutoContinue(!set.AutoContinue)
+	})
 	m.on(settings.AddSubMenuItemCheckbox("Install updates automatically", "", set.AutoUpdate), "auto-update", func() error {
 		return m.a.SetAutoUpdate(!set.AutoUpdate)
 	})

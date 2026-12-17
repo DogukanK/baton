@@ -88,7 +88,7 @@ macOS asks for Keychain access twice, for **Claude Code-credentials** and **Clau
 
 **When it switches.** Every minute baton reads each account's 5-hour and 7-day usage. When the active account reaches the switch point (95% by default), it moves to the account with the most room. If Claude Code hits a limit first, its `StopFailure` hook tells baton at once.
 
-**Before it switches,** at 10 points under the switch point, baton tells you where it will go. **When everything is full,** it tells you once, with the earliest reset time, and again when an account has room. A Claude Code session that stopped at the limit goes on by itself once baton has switched, with the `--resume` hook below; without it, it goes on when you send it any message.
+**Before it switches,** at 10 points under the switch point, baton tells you where it will go. **When everything is full,** it tells you once, with the earliest reset time, and again when an account has room. A Claude Code session that stopped at the limit goes on when you send it any message. Turn on [auto-continue](#auto-continue-optional) and it goes on by itself once baton has switched.
 
 <details>
 <summary><b>When does Claude Desktop restart?</b></summary>
@@ -159,8 +159,7 @@ Add to `~/.claude/settings.json`:
   "hooks": {
     "StopFailure": [
       { "matcher": "rate_limit", "hooks": [
-        { "type": "command", "command": "baton hook" },
-        { "type": "command", "command": "baton hook --resume", "asyncRewake": true, "timeout": 300 }
+        { "type": "command", "command": "baton hook" }
       ]}
     ]
   },
@@ -169,10 +168,25 @@ Add to `~/.claude/settings.json`:
 ```
 
 - **The hook** tells baton the moment a turn stops on a usage limit, even one the usage numbers don't show yet. baton switches within a minute.
-- **The `--resume` hook** waits in the background, up to 4 minutes, for that switch. When baton has moved Claude Code to an account with room, it wakes the stopped session and tells it to continue the task. It wakes a session once per switch, so a second limit right after can't loop, and does nothing when no account has room. Turn it off with `baton config autocontinue off`. Works in the terminal and in Desktop's Code tab.
 - **The status line** shows the active account and its usage, like `baton: main 5h 42%`. It reads saved data and never touches the network.
 
-Use the full path from `which baton` if Claude Code doesn't find `baton`. `baton doctor` checks both hooks are there.
+Use the full path from `which baton` if Claude Code doesn't find `baton`. `baton doctor` checks the hooks are there.
+
+### Auto-continue (optional)
+
+Off by default. With it on, a session stopped by a limit goes on by itself once baton has switched, so you don't have to send it a message. Turn it on:
+
+```sh
+baton config autocontinue on
+```
+
+and add a second hook next to `baton hook`:
+
+```json
+{ "type": "command", "command": "baton hook --resume", "asyncRewake": true, "timeout": 300 }
+```
+
+The `--resume` hook waits in the background, up to 4 minutes, for the switch. When baton has moved Claude Code to an account with room, it wakes the stopped session and tells it to continue the task. It wakes a session once per switch, so a second limit right after can't loop, and does nothing when no account has room. `baton config autocontinue off`, or **Continue after a switch** in the menu's Settings, turns it off again; the hook then does nothing.
 
 <details>
 <summary><b>Run your own script on a switch</b></summary>
