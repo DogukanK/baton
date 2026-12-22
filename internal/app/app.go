@@ -25,8 +25,9 @@ type App struct {
 	Desktop desktop.Process
 
 	mu             sync.Mutex
-	ticking        sync.Mutex  // held by each daemon tick; ImportFromMenu holds it to pause the loop
-	updated        atomic.Bool // an update is in place but baton couldn't restart into it; auto-update stops
+	ticking        sync.Mutex  // held by each daemon tick; ImportFromMenu and InstallUpdate hold it to pause the loop
+	updating       sync.Mutex  // held by InstallUpdate: one update at a time
+	updated        atomic.Bool // an update is in place but this baton hasn't restarted into it; only the restart is left
 	offer          *state.AccountKey
 	wantChats      bool                             // the next menu build fetches chats; set by WantChats and OfferHandoff
 	notified       map[string]time.Time             // last time each notification text was shown
@@ -53,6 +54,7 @@ type App struct {
 
 	updateTransport http.RoundTripper // test seam; nil means http.DefaultTransport
 	appPath         string            // test seam; "" means the bundle this process runs from
+	restartGrace    time.Duration     // how long launchd gets to end this process after an update; tests leave 0
 }
 
 type chatCacheEntry struct {
@@ -67,7 +69,7 @@ func New(version string) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &App{Store: st, KC: keychain.System(), Client: oauth.New(version), Desktop: desktop.SystemProcess(), notice: engine.DesktopNotice, version: version}, nil
+	return &App{Store: st, KC: keychain.System(), Client: oauth.New(version), Desktop: desktop.SystemProcess(), notice: engine.DesktopNotice, version: version, restartGrace: restartGrace}, nil
 }
 
 func NewForTest(st *state.Store, kc keychain.Keychain, c *oauth.Client) *App {
