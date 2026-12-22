@@ -195,7 +195,7 @@ and add a second hook next to `baton hook`:
 { "type": "command", "command": "baton hook --resume", "asyncRewake": true, "timeout": 300 }
 ```
 
-The `--resume` hook waits in the background, up to 4 minutes, for the switch. When baton has moved Claude Code to an account with room, it wakes the stopped session and tells it to continue the task. It wakes a session once per switch, so a second limit right after can't loop, and does nothing when no account has room. `baton config autocontinue off`, or **Settings > Continue after a switch**, turns it off again; the hook then does nothing.
+The `--resume` hook waits in the background, up to 4 minutes, for the switch. When baton has moved Claude Code to an account with room, it gives Claude Code about 35 seconds to pick up the new account, then wakes the stopped session and tells it to continue the task. It wakes a session once per switch, so a second limit right after can't loop, and does nothing when no account has room. `baton config autocontinue off`, or **Settings > Continue after a switch**, turns it off again; the hook then does nothing.
 
 <details>
 <summary><b>Run your own script on a switch</b></summary>
