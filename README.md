@@ -146,7 +146,7 @@ Desktop's Chat tab history lives on Anthropic's servers, per account. Turn on **
 | Command | What it does |
 |---|---|
 | `baton list` | accounts with 5-hour and 7-day usage and reset times |
-| `baton status` | which account Code and Desktop are on, any waiting switch, and any update |
+| `baton status` | which account Code and Desktop are on, any waiting switch or why Desktop switching is paused, and any update |
 | `baton switch [n\|email\|alias]` | switch now. With no account it picks the one with the most room. `--now` restarts Desktop right away |
 | `baton add` / `remove` / `alias` | manage saved accounts |
 | `baton disable` / `enable` | leave an account out of auto-switch |
