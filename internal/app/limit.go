@@ -38,7 +38,9 @@ func (a *App) LimitHit(now time.Time) (bool, error) {
 	}
 	defer unlock()
 	st, err := a.Store.State()
-	if err != nil || st.ActiveCode == nil || now.Sub(st.LastSwitch) < limitHitGrace {
+	// Abs: a switch that finished while this waited for the lock is a little ahead of now and still counts; one dated
+	// far ahead (the clock was wrong) doesn't
+	if err != nil || st.ActiveCode == nil || now.Sub(st.LastSwitch).Abs() < limitHitGrace {
 		return false, err
 	}
 	us, err := a.Store.Usage()
@@ -66,13 +68,19 @@ func (a *App) LimitHit(now time.Time) (bool, error) {
 }
 
 // resumeWait bounds how long ResumeAfterSwitch waits for the daemon to switch; it polls every resumePoll.
-// Vars so tests can shorten them. The hook's own timeout (300 s in the README) must stay above resumeWait.
+// Vars so tests can shorten them. The hook's own timeout (300 s in the README) must stay above resumeWait
+// plus resumeSettle.
 var resumeWait, resumePoll = 4 * time.Minute, 2 * time.Second
 
+// resumeSettle is how long after a switch a session is woken. Claude Code keeps the login it read from the Keychain
+// for up to 30 s; woken sooner, a session could go on with the old account and stop again, with no second wake.
+var resumeSettle = 35 * time.Second
+
 // ResumeAfterSwitch serves `baton hook --resume`, an asyncRewake StopFailure hook. After a rate_limit stop it waits
-// until baton has switched Claude Code to an account with room, then returns the message that wakes the session
-// (the caller prints it to stderr and exits 2). It returns "" to leave the session alone: another event, the
-// autocontinue setting off, no switch within resumeWait, or this session already woken for this switch.
+// until baton has switched Claude Code to an account with room and resumeSettle has passed, then returns the message
+// that wakes the session (the caller prints it to stderr and exits 2). It returns "" to leave the session alone:
+// another event, the autocontinue setting off, no switch within resumeWait, or this session already woken for this
+// switch.
 func (a *App) ResumeAfterSwitch(r io.Reader) (string, error) {
 	var ev struct {
 		Event   string `json:"hook_event_name"`
@@ -93,19 +101,24 @@ func (a *App) ResumeAfterSwitch(r io.Reader) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		settling := false
 		// a session already woken for this switch waits for the next one
 		if st.ActiveCode != nil && st.LastSwitch.After(since) && !st.Resumed[ev.Session].Equal(st.LastSwitch) {
 			us, err := a.Store.Usage()
 			if err != nil {
 				return "", err
 			}
-			if !engine.Limited(us[*st.ActiveCode], time.Now()) {
+			switch {
+			case engine.Limited(us[*st.ActiveCode], time.Now()):
+			case time.Since(st.LastSwitch) < resumeSettle:
+				settling = st.LastSwitch.Before(deadline) // a switch in time gets its full delay, past the deadline too
+			default:
 				if msg, err := a.resumeOnce(ev.Session, *st.ActiveCode); msg != "" || err != nil {
 					return msg, err
 				}
 			}
 		}
-		if time.Now().After(deadline) {
+		if !settling && time.Now().After(deadline) {
 			return "", nil
 		}
 	}

@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/pbkdf2"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DogukanK/baton/internal/fsx"
 	"github.com/DogukanK/baton/internal/keychain"
 	"github.com/DogukanK/baton/internal/paths"
 )
@@ -361,7 +363,7 @@ type fakeRunner struct {
 
 func (f *fakeRunner) proc() sysProcess {
 	return sysProcess{
-		run: func(name string, args ...string) error {
+		run: func(_ context.Context, name string, args ...string) error {
 			f.calls = append(f.calls, name+" "+strings.Join(args, " "))
 			if strings.HasSuffix(name, "pgrep") {
 				switch {
@@ -418,7 +420,7 @@ func TestQuitSendsTermWhenAppleScriptFails(t *testing.T) {
 	var calls []string
 	termed := false
 	p := sysProcess{
-		run: func(name string, args ...string) error {
+		run: func(_ context.Context, name string, args ...string) error {
 			calls = append(calls, name+" "+strings.Join(args, " "))
 			switch {
 			case strings.HasSuffix(name, "osascript"):
@@ -452,6 +454,35 @@ func TestQuitSendsTermAfterGracePeriod(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("TERM sent %d times", n)
+	}
+}
+
+// osascript blocks while Desktop shows a dialog or macOS asks for permission: that time counts too, and SIGTERM
+// still goes out.
+func TestQuitDoesNotWaitForAStuckAppleScript(t *testing.T) {
+	termed := false
+	p := sysProcess{
+		run: func(ctx context.Context, name string, args ...string) error {
+			switch {
+			case strings.HasSuffix(name, "osascript"):
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(10 * time.Second):
+				}
+			case strings.HasSuffix(name, "pkill"):
+				termed = true
+			}
+			return nil
+		},
+		sleep: func(time.Duration) {},
+	}
+	start := time.Now()
+	if err := p.Quit(time.Second); !errors.Is(err, ErrQuitRefused) {
+		t.Fatalf("err = %v", err)
+	}
+	if d := time.Since(start); d > 5*time.Second || !termed {
+		t.Fatalf("Quit(1s) took %v, SIGTERM sent: %v", d, termed)
 	}
 }
 
@@ -527,6 +558,144 @@ func TestPartialRestoreBlocksSave(t *testing.T) {
 	}
 	if config(t, d)["locale"] != "en-US" {
 		t.Fatal("unrelated keys lost by partial restore")
+	}
+}
+
+// busyCopy copies like SaveLive while Desktop writes: Cookies changes during every copy.
+func busyCopy(d string) func(src, dst string) error {
+	return func(src, dst string) error {
+		p := filepath.Join(d, "Cookies")
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(p, append(b, 'x'), 0o600); err != nil {
+			return err
+		}
+		return fsx.CopyLive(src, dst)
+	}
+}
+
+// Saving while Desktop writes never fails on a file that vanishes, and never replaces a snapshot taken at rest.
+func TestSaveLiveKeepsTheSnapshotWhileDesktopWrites(t *testing.T) {
+	d := env(t)
+	login(t, d, uuidA, "A")
+	if err := SaveLive(uuidA); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveLive(uuidA, busyCopy(d)); !errors.Is(err, ErrInUse) {
+		t.Fatalf("err = %v, want ErrInUse", err)
+	}
+	if got := read(t, filepath.Join(paths.Home(), "desktop", uuidA, "Cookies")); got != "cookies-A" {
+		t.Fatalf("snapshot replaced by an inconsistent copy: %q", got)
+	}
+	// at rest again: a new sign-in replaces it
+	login(t, d, uuidA, "A2")
+	if err := SaveLive(uuidA); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, filepath.Join(paths.Home(), "desktop", uuidA, "Cookies")); got != "cookies-A2" {
+		t.Fatalf("snapshot = %q", got)
+	}
+}
+
+func TestSaveLiveTakesABusyCopyWhenNothingIsSaved(t *testing.T) {
+	d := env(t)
+	login(t, d, uuidA, "A")
+	if err := saveLive(uuidA, busyCopy(d)); err != nil || !HasSnapshot(uuidA) {
+		t.Fatalf("saved = %v, err %v", HasSnapshot(uuidA), err)
+	}
+}
+
+// Files Desktop deletes and recreates during the copy (LevelDB tables, the cookie journal) don't fail it.
+func TestLiveCopiesSurviveVanishingFiles(t *testing.T) {
+	d := env(t)
+	login(t, d, uuidA, "A")
+	done, stopped := make(chan struct{}), make(chan struct{})
+	ldb := filepath.Join(d, "Local Storage", "leveldb", "000009.ldb")
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				os.WriteFile(ldb, []byte("x"), 0o600)
+				os.Remove(ldb)
+			}
+		}
+	}()
+	defer func() { close(done); <-stopped }()
+	for i := range 20 {
+		if err := BackupLogin(filepath.Join(t.TempDir(), "b")); err != nil {
+			t.Fatalf("backup %d: %v", i, err)
+		}
+		os.RemoveAll(paths.Home())
+		if err := SaveLive(uuidA); err != nil {
+			t.Fatalf("save %d: %v", i, err)
+		}
+	}
+}
+
+func TestFailedBackupLeavesNothing(t *testing.T) {
+	d := env(t)
+	login(t, d, uuidA, "A")
+	locked := filepath.Join(d, "IndexedDB")
+	os.Chmod(locked, 0)
+	t.Cleanup(func() { os.Chmod(locked, 0o700) })
+	dst := filepath.Join(t.TempDir(), "b")
+	if err := BackupLogin(dst); err == nil {
+		t.Fatal("unreadable login backed up")
+	}
+	if _, err := os.Stat(dst); !os.IsNotExist(err) {
+		t.Fatalf("partial backup left: %v", err)
+	}
+}
+
+// A token cache key baton has never seen still belongs to the login: it is saved with it and never left behind
+// next to another account's.
+func TestUnknownTokenCacheKeyMovesWithTheLogin(t *testing.T) {
+	d := env(t)
+	login(t, d, uuidB, "B")
+	if err := Save(uuidB); err != nil {
+		t.Fatal(err)
+	}
+	login(t, d, uuidA, "A")
+	setConfigKey(t, d, "oauth:tokenCacheV3", "tc3-A")
+	if err := Save(uuidA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Restore(uuidB); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := config(t, d)["oauth:tokenCacheV3"]; ok {
+		t.Fatalf("A's %v left next to B's login", v)
+	}
+	if _, err := Restore(uuidA); err != nil {
+		t.Fatal(err)
+	}
+	if v := config(t, d)["oauth:tokenCacheV3"]; v != "tc3-A" {
+		t.Fatalf("tokenCacheV3 = %v", v)
+	}
+	write(t, filepath.Join(d, "config.json"), `{"lastKnownAccountUuid":"`+uuidA+`","oauth:tokenCacheV3":"x"}`)
+	if _, signedIn, err := LoginState(d); !signedIn || err != nil {
+		t.Fatalf("signedIn = %v, %v", signedIn, err)
+	}
+}
+
+// An interrupted save leaves copies of the login next to the snapshot; removing the account removes them too.
+func TestRemoveSnapshotRemovesInterruptedCopies(t *testing.T) {
+	d := env(t)
+	login(t, d, uuidB, "B")
+	snap := filepath.Join(paths.Home(), "desktop", uuidB)
+	for _, p := range []string{snap, snap + ".old", snap + ".tmp"} {
+		write(t, filepath.Join(p, "Cookies"), "cookies-B")
+	}
+	if err := RemoveSnapshot(uuidB); err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := filepath.Glob(snap + "*"); len(left) != 0 {
+		t.Fatalf("left: %v", left)
 	}
 }
 

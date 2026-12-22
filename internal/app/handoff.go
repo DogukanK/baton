@@ -221,15 +221,12 @@ func (a *App) OfferHandoff(from state.AccountKey) {
 	a.notify(fmt.Sprintf("Continue a chat from %s? Pick it from the baton menu.", a.displayName(from)))
 }
 
-// displayName is the account's alias, else the local part of its email, else its uuid.
+// displayName is what baton calls the account (names), or its uuid when it isn't saved.
 func (a *App) displayName(k state.AccountKey) string {
-	name := k.AccountUUID
 	if accts, err := a.Store.Accounts(); err == nil {
-		for _, ac := range accts {
-			if ac.Key == k {
-				name = shortName(ac.Alias, ac.Email)
-			}
+		if name := names(accts)[k]; name != "" {
+			return name
 		}
 	}
-	return name
+	return k.AccountUUID
 }

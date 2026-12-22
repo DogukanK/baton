@@ -35,7 +35,7 @@ const usage = `usage: baton [--json] <command>
   disable|enable <n|email|alias>
                             leave an account out of auto-switch, or take it back in
   alias <n|email|alias> <name> | --unset
-                            show the account under a short name, or its email again
+                            show the account under a short name, or its email name again
   switch [n|email|alias] [--now]
                             move Code now and Desktop when safe (no account: the one with the most room;
                             --now: restart Desktop now)
@@ -144,11 +144,14 @@ func run(args []string, jsonOut bool) error {
 		if err != nil {
 			return err
 		}
-		if acct.HasDesktop {
-			fmt.Printf("Added %d  %s (Code and Desktop).\n", acct.Slot, app.AccountName(acct))
-		} else {
+		switch name := a.AccountName(acct.Key); {
+		case acct.HasDesktop:
+			fmt.Printf("Added %d  %s (Code and Desktop).\n", acct.Slot, name)
+		case app.DesktopElsewhere(acct):
 			fmt.Printf("Added %d  %s. Claude Desktop is on another account, so only Claude Code was saved. "+
-				"Sign Desktop in to this account and run baton add again.\n", acct.Slot, app.AccountName(acct))
+				"Sign Desktop in to this account and run baton add again.\n", acct.Slot, name)
+		default:
+			fmt.Printf("Added %d  %s for Claude Code.\n", acct.Slot, name)
 		}
 	case "list", "ls":
 		if len(rest) != 0 {
@@ -169,6 +172,9 @@ func run(args []string, jsonOut bool) error {
 		fmt.Printf("Claude Code:    %s\nClaude Desktop: %s\n", orNone(s.ActiveCode), orNone(s.ActiveDesktop))
 		if s.PendingReason != "" {
 			fmt.Println("Pending:", s.PendingReason)
+		}
+		if s.DesktopPaused != "" {
+			fmt.Println(s.DesktopPaused)
 		}
 		if s.Update != "" {
 			fmt.Printf("Update:         baton %s is available (auto-update %s)\n", s.Update, onOff(s.AutoUpdate))
@@ -344,7 +350,7 @@ func accountCmd(a *app.App, cmd string, rest []string) error {
 	if err != nil {
 		return err
 	}
-	name := app.AccountName(acct)
+	name := a.AccountName(acct.Key)
 	switch cmd {
 	case "remove":
 		if err := a.Remove(rest[0]); err != nil {
@@ -366,7 +372,7 @@ func accountCmd(a *app.App, cmd string, rest []string) error {
 			return err
 		}
 		if alias == "" {
-			fmt.Printf("Account %d shows its email again.\n", acct.Slot)
+			fmt.Printf("Account %d is called %s again.\n", acct.Slot, a.AccountName(acct.Key))
 		} else {
 			fmt.Printf("Account %d is now called %s.\n", acct.Slot, alias)
 		}
@@ -469,14 +475,16 @@ func switchCmd(a *app.App, rest []string, jsonOut bool) error {
 			query = s
 		}
 	}
+	a.FollowCodeLogin() // a /login since the last switch, with no daemon to notice it
 	st, err := a.Store.State()
 	if err != nil {
 		return err
 	}
 	var to state.AccountKey
+	finish := query == "" && now && st.PendingDesktop != nil // only the waiting Desktop switch: Claude Code stays put
 	switch {
-	case query == "" && now && st.PendingDesktop != nil && st.ActiveCode != nil:
-		to = *st.ActiveCode // bare --now finishes the pending Desktop switch
+	case finish:
+		to = *st.PendingDesktop
 	case query == "":
 		k, err := a.BestTarget()
 		if err != nil {
@@ -494,8 +502,14 @@ func switchCmd(a *app.App, rest []string, jsonOut bool) error {
 		a.Notify = func(text string) { fmt.Println(text) }
 	}
 	ctx := context.Background()
-	if err := a.SwitchCode(ctx, to); err != nil {
-		return err
+	if !finish {
+		if err := a.SwitchCode(ctx, to); err != nil {
+			return err
+		}
+	}
+	moved := true
+	if after, err := a.Store.State(); err == nil {
+		moved = !after.LastSwitch.Equal(st.LastSwitch)
 	}
 	switched, reason, err := a.TryDesktop(ctx, now)
 	if jsonOut {
@@ -503,37 +517,32 @@ func switchCmd(a *app.App, rest []string, jsonOut bool) error {
 		if serr != nil {
 			return errors.Join(err, serr)
 		}
-		if jerr := emit(map[string]any{"to": accountName(a, to), "desktopSwitched": switched, "desktopPending": after.PendingDesktop != nil, "desktopReason": reason}); jerr != nil {
+		if jerr := emit(map[string]any{"to": a.AccountName(to), "desktopSwitched": switched, "desktopPending": after.PendingDesktop != nil, "desktopReason": reason}); jerr != nil {
 			return jerr
 		}
 		return err
 	}
-	if st.ActiveCode != nil && *st.ActiveCode == to {
-		fmt.Printf("Claude Code is already on %s.\n", accountName(a, to))
-	} else {
-		fmt.Printf("Claude Code switched to %s.\n", accountName(a, to))
+	switch {
+	case finish:
+	case !moved:
+		fmt.Printf("Claude Code is already on %s.\n", a.AccountName(to))
+	default:
+		fmt.Printf("Claude Code switched to %s.\n", a.AccountName(to))
 	}
 	reason = strings.TrimSuffix(reason, ".")
 	switch {
 	case switched:
 		fmt.Println("Claude Desktop switched.")
 	case reason == "":
+		if finish && err == nil {
+			fmt.Printf("Claude Desktop is already on %s.\n", a.AccountName(to))
+		}
 	case now:
 		fmt.Printf("Claude Desktop didn't switch: %s.\n", reason)
 	default:
 		fmt.Printf("Claude Desktop will follow: %s. Run baton switch --now to restart it now.\n", reason)
 	}
 	return err
-}
-
-func accountName(a *app.App, k state.AccountKey) string {
-	accts, _ := a.Store.Accounts()
-	for _, x := range accts {
-		if x.Key == k {
-			return app.AccountName(x)
-		}
-	}
-	return k.AccountUUID
 }
 
 func orNone(s string) string {

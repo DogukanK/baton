@@ -39,6 +39,7 @@ var updateHosts = []string{"api.github.com", "github.com", "objects.githubuserco
 
 var (
 	errUpdateFailed  = errors.New("Update failed. See baton.log.")
+	errUpdateUnsaved = errors.New("baton couldn't save an account's latest login to the Keychain, so it can't restart to update yet. Try again in a minute.")
 	errUpdateRestart = errors.New("baton was updated. Quit it and open it again to finish.")
 )
 
@@ -204,6 +205,9 @@ func (a *App) autoInstallUpdate(ctx context.Context) {
 		(v == st.UpdateFailedVersion && a.clock().Sub(st.UpdateFailedAt) < updateEvery) {
 		return
 	}
+	if a.saveAllUnsaved() != nil { // a restart would lose that login: wait for a later tick
+		return
+	}
 	a.logf("auto-update: installing %s", v)
 	err = a.InstallUpdate(ctx) // on success baton restarts and this doesn't return
 	if err == nil || ctx.Err() != nil {
@@ -267,6 +271,10 @@ func (a *App) InstallUpdate(ctx context.Context) error {
 	// no tick may be mid-switch when the app is replaced and restarted; kickstart ends this process with it held
 	a.ticking.Lock()
 	defer a.ticking.Unlock()
+	if err := a.saveAllUnsaved(); err != nil { // no tick runs until the restart, so none adds another
+		a.logf("update: %v", err)
+		return errUpdateUnsaved
+	}
 	dir := filepath.Join(paths.Home(), "update")
 	err := a.installUpdate(ctx, dir)
 	os.RemoveAll(dir)

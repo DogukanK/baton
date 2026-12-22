@@ -24,7 +24,7 @@ baton is a single Go binary. `baton daemon` hosts the menu bar item and the poll
 Everything lives in `~/.baton/` (mode 0700). Secrets live in the Keychain, never in these files.
 
 - `accounts.json`: email, account and org ids, alias, disabled flag
-- `state.json`: active account for Code and for Desktop, a pending Desktop switch, backoffs, the last update check and what it found, a failed auto-update, the version that last ran
+- `state.json`: active account for Code and for Desktop, a Claude Code switch in progress, a pending Desktop switch, whether a restore of Desktop's login was cut off, backoffs, the last update check and what it found, a failed auto-update, the version that last ran
 - `update/`: a release download while it is checked; deleted right after
 - `usage.json`: last usage reading per account
 - `settings.json`: threshold, poll interval, idle time, and chat handoff, auto-continue and auto-update on or off
@@ -36,12 +36,16 @@ An account is the pair of account id and org id, because limits are per subscrip
 
 ## A switch
 
-1. **Decide.** Each tick the daemon reads usage for every enabled account. If the active account crosses the threshold (default 95%), the engine picks the account with the most room. A cooldown and a hysteresis margin stop it from flapping; at a real limit the margin is dropped. A refused or failed reading keeps its last numbers until the window's reset time, because usage only grows inside a window. `baton hook`, run by Claude Code's `StopFailure` hook, marks the active account full the moment a turn stops on a limit.
-2. **Code, right away.** Under Claude Code's own lock, baton saves the live token back to the account it belongs to, writes the target's token into Claude Code's Keychain item, and updates `~/.claude.json`. Running Claude Code sessions pick it up on their next request.
-3. **Desktop, when it's safe.** Desktop has to restart to change accounts, so the switch waits until no Code tab session is busy, Desktop is in the background or you haven't touched the keyboard or mouse for a minute, the current Desktop account is actually out of room, and the advance notice has passed. A switch you start yourself skips the out-of-room condition. You can postpone it or force it from the menu.
-4. **Desktop swap.** baton quits Desktop, saves its login files to the old account's snapshot, restores the target's snapshot, merges Code tab sessions so both accounts see all of them, and relaunches.
+1. **Decide.** The daemon ticks every minute. It reads each enabled account's usage every 3 minutes, and the active account's every tick once it is at 80%. If the active account crosses the threshold (default 95%), the engine picks the account with the most room. A cooldown and a hysteresis margin stop it from flapping; at a real limit the margin is dropped. A refused or failed reading keeps its last numbers until the window's reset time, because usage only grows inside a window. `baton hook`, run by Claude Code's `StopFailure` hook, marks the active account full the moment a turn stops on a limit.
+2. **Code, right away.** Under Claude Code's own lock, baton saves the live token back to the account it belongs to, writes the target's token into Claude Code's Keychain item, and updates `~/.claude.json`. Running Claude Code sessions pick it up within about 30 s, the time Claude Code caches its login; `baton hook --resume` waits that long before it wakes a session.
+3. **Desktop, when it's safe.** Desktop has to restart to change accounts, so the switch waits until no Code tab session is busy, Desktop is in the background or you haven't touched the keyboard or mouse for a minute, the current Desktop account is actually out of room and the next one is not, and the advance notice has passed. A switch you start yourself skips the out-of-room conditions. You can postpone it or force it from the menu.
+4. **Desktop swap.** baton quits Desktop, saves its login files to the old account's snapshot, restores the target's snapshot, merges Code tab sessions so both accounts see all of them, and relaunches. If the restore fails or baton is killed during it, Desktop stays closed until a retry has put a whole login in place: the target's, or the old one when the switch has gone away. If you open Desktop yourself before that, the retry waits like any switch, but not for the out-of-room conditions.
 
 Every write goes to a temp file and is renamed into place. The first time baton changes a login it backs up what was there.
+
+### Whose login is it
+
+A saved login must never be overwritten with another account's, so baton checks who Claude Code's Keychain login belongs to before it saves it anywhere. The ids in the login decide. Some Claude Code versions write none; baton then looks for the saved account with the same refresh token, and asks the profile endpoint whose it is when Claude Code has replaced that token. If the answer is an account baton has no login for while `~/.claude.json` names a saved one, it refuses to switch until you log in again. If `~/.claude.json` names a different account, an older Claude Code process wrote its old state back. baton then goes by the Keychain login, puts `~/.claude.json` in step with it, and follows Claude Code to that account. The daemon does this once the mismatch has lasted a tick, `baton switch` right away.
 
 ## Chat handoff
 

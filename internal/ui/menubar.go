@@ -104,7 +104,7 @@ func (m *Menu) Refresh() {
 			var acct state.Account
 			err := m.a.Work(func() (err error) { acct, err = m.a.Add(ctx); return err })
 			if err == nil {
-				Notify(app.AddedText(acct))
+				Notify(m.a.AddedText(acct))
 			}
 			return err
 		})
@@ -139,7 +139,7 @@ func (m *Menu) Refresh() {
 			return m.a.SetDisabledKey(r.Key, !r.Disabled)
 		})
 		m.on(row.AddSubMenuItem("Rename…", ""), "rename", func() error {
-			name, ok := askText("Name for "+r.Email+" in the menu. Leave it empty to show the email.", r.Alias)
+			name, ok := askText("Name for "+r.Email+" in the menu. Leave it empty to show the part of the email before the @.", r.Alias)
 			if !ok {
 				return nil
 			}

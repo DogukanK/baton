@@ -35,6 +35,8 @@ type fakeAPI struct {
 	calls        map[string]int
 	refresh      int
 	refreshCalls int
+	profileCalls int
+	owner        map[string]state.AccountKey // whose token the profile endpoint says it is; others get HTTP 500
 }
 
 func (f *fakeAPI) serve(t *testing.T, e *switchEnv) {
@@ -66,6 +68,16 @@ func (f *fakeAPI) serve(t *testing.T, e *switchEnv) {
 			}
 			reset := time.Now().Add(3 * time.Hour).UTC().Format(time.RFC3339)
 			w.Write([]byte(`{"five_hour":{"utilization":` + strconv.Itoa(pct) + `,"resets_at":"` + reset + `"},"seven_day":{"utilization":5,"resets_at":"` + reset + `"}}`))
+			return
+		}
+		if r.URL.Path == "/api/oauth/profile" {
+			f.profileCalls++
+			k, ok := f.owner[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]
+			if !ok {
+				w.WriteHeader(500)
+				return
+			}
+			w.Write([]byte(`{"account":{"uuid":"` + k.AccountUUID + `"},"organization":{"uuid":"` + k.OrgUUID + `"}}`))
 			return
 		}
 		f.refreshCalls++
@@ -712,6 +724,36 @@ func TestReportLogsUUIDNotName(t *testing.T) {
 	}
 }
 
+// Errors that name an account, or repeat an email the user typed, reach baton.log without the name.
+func TestLogNeverNamesAnAccount(t *testing.T) {
+	e := newSwitchEnv(t)
+	accts, _ := e.a.Store.Accounts()
+	accts[1].Alias = "" // named by its email's local part
+	accts[1].Email = "secretname@x.com"
+	e.a.Store.SaveAccounts(accts)
+	buf := e.captureLog()
+
+	err := e.a.SetAliasKey(keyA, "secretname@x.com")
+	if err == nil || !strings.Contains(err.Error(), "already in use") {
+		t.Fatalf("SetAliasKey = %v", err)
+	}
+	e.a.Report("rename", err)
+	markUnsaved(keyB)
+	if err = e.a.SwitchCode(context.Background(), keyB); err == nil || !strings.Contains(err.Error(), "secretname") {
+		t.Fatalf("SwitchCode = %v", err)
+	}
+	e.a.Report("switch", err)
+	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 100, "at-B": 10}}
+	api.serve(t, e)
+	e.autoSwitch(t)
+	if err = e.a.Tick(context.Background()); err == nil || strings.Contains(err.Error(), "secretname") || !strings.Contains(err.Error(), acctB) {
+		t.Fatalf("Tick = %v", err) // the daemon logs it
+	}
+	if got := buf.String(); strings.Contains(got, "secretname") || !strings.Contains(got, "rename: ") {
+		t.Fatalf("log = %q", got)
+	}
+}
+
 // tickAt moves the schedule clock to d after the start, then ticks.
 func (e *switchEnv) tickAt(t *testing.T, d time.Duration) {
 	t.Helper()
@@ -1188,4 +1230,175 @@ func TestSwitchAndAddFixClaudeJSONFirst(t *testing.T) {
 			t.Fatalf("added %v, err %v, ~/.claude.json %s", acct.Key, err, e.configAcct())
 		}
 	})
+}
+
+func TestWarningNamesTheAccountAutoSwitchWouldPick(t *testing.T) {
+	e := newSwitchEnv(t)
+	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 90}, limit: map[string]string{"at-B": ""}}
+	api.serve(t, e)
+	e.autoSwitch(t)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyB: {FiveHour: &state.Window{Pct: 3, ResetsAt: hour()}, FetchedAt: time.Now().Add(-40 * time.Minute)}})
+	e.tickAt(t, 0)
+	if !slices.Contains(e.notes, "work is at 90%. baton moves Claude Code to home at 95%.") {
+		t.Fatalf("notes = %q", e.notes)
+	}
+}
+
+// While an automatic Desktop switch waits for Desktop's account to run out, that account is read even if disabled.
+func TestTickReadsDisabledAccountDesktopIsLeaving(t *testing.T) {
+	e := newSwitchEnv(t)
+	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 97, "at-B": 10}}
+	api.serve(t, e)
+	e.autoSwitch(t)
+	e.kc.Set("baton", acctA+":"+orgA+":code", []byte(credsJSON(acctA, hour())))
+	if err := e.a.SetDisabledKey(keyA, true); err != nil {
+		t.Fatal(err)
+	}
+	e.tickAt(t, 0)
+	if st := e.state(t); *st.ActiveCode != keyB || st.PendingDesktop == nil || st.PendingReason != "account still has room" {
+		t.Fatalf("state = %+v", st)
+	}
+	api.set(func() { api.usage["at-"+acctA] = 100 })
+	e.tickAt(t, usageEvery)
+	if st := e.state(t); st.PendingDesktop != nil || *st.ActiveDesktop != keyB {
+		t.Fatalf("Desktop didn't follow once its account ran out: %+v", st)
+	}
+	n := api.count("at-" + acctA)
+	e.tickAt(t, 2*usageEvery)
+	if api.count("at-"+acctA) != n {
+		t.Fatal("a disabled account nothing waits for was read")
+	}
+}
+
+// Go's monotonic clock stands still while the Mac sleeps, so the schedule must hold wall-clock times only.
+func TestScheduleCountsTimeAsleep(t *testing.T) {
+	e := newSwitchEnv(t)
+	api := &fakeAPI{usage: map[string]int{"at-B": 10}, limit: map[string]string{"at-" + acctA: "1800"}}
+	api.serve(t, e)
+	e.tickAt(t, 0)
+	for _, k := range []state.AccountKey{keyA, keyB} {
+		if f := e.sched(k); f.at.IsZero() || f.at != f.at.Round(0) || f.until != f.until.Round(0) {
+			t.Fatalf("the schedule holds a monotonic time: %v %v", f.at, f.until)
+		}
+	}
+}
+
+func TestTickReadsUsageAfterTheClockMovedBack(t *testing.T) {
+	e := newSwitchEnv(t)
+	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 50}, limit: map[string]string{"at-B": "600"}}
+	api.serve(t, e)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 50}, FetchedAt: time.Now().Add(24 * time.Hour)}})
+	e.tickAt(t, 0) // daemon start: A's reading is dated tomorrow
+	if n := api.count("at-" + acctA); n != 1 {
+		t.Fatalf("A read %d times, want 1", n)
+	}
+	e.tickAt(t, -10*time.Minute) // the clock moves back while baton runs, with B waiting out a 429
+	if a, b := api.count("at-"+acctA), api.count("at-B"); a != 2 || b != 2 {
+		t.Fatalf("A read %d times, B %d, want 2 each", a, b)
+	}
+	e.tickAt(t, -9*time.Minute) // and the schedule holds again from there
+	if a, b := api.count("at-"+acctA), api.count("at-B"); a != 2 || b != 2 {
+		t.Fatalf("A read %d times, B %d, want 2 each", a, b)
+	}
+}
+
+// Restarting for an update must not drop a refreshed login that so far exists in memory only.
+func TestUpdateWaitsForAnUnsavedLogin(t *testing.T) {
+	e := newSwitchEnv(t)
+	kc := &flakyKC{Fake: e.kc}
+	e.a.KC = kc
+	asked := 0
+	e.a.updateTransport = roundTrip(func(*http.Request) (*http.Response, error) { asked++; return nil, errors.New("offline") })
+	e.a.version = "v1.2.0"
+	e.a.SetAutoUpdate(true)
+	e.a.updateState(func(s *state.State) { s.UpdateVersion = "1.3.0" })
+	saved := func() string { b, _ := e.kc.Get("baton", acctB+":"+orgB+":code"); return string(b) }
+	e.a.unsaved = map[state.AccountKey]oauth.Creds{keyB: {AccessToken: "at-B2", RefreshToken: "rt-B2", ExpiresAt: hour().Add(time.Hour).UnixMilli()}}
+	markUnsaved(keyB)
+
+	kc.fails.Store(1)
+	e.a.autoInstallUpdate(context.Background())
+	if st := e.state(t); asked != 0 || st.UpdateFailedVersion != "" || len(e.notes) != 0 {
+		t.Fatalf("asked GitHub %d times, failed version %q, notes %q", asked, st.UpdateFailedVersion, e.notes)
+	}
+	kc.fails.Store(1)
+	if err := e.a.InstallUpdate(context.Background()); err != errUpdateUnsaved || asked != 0 {
+		t.Fatalf("Update in the menu: %v, asked GitHub %d times", err, asked)
+	}
+	kc.fails.Store(0)
+	e.a.autoInstallUpdate(context.Background())
+	if asked == 0 || !strings.Contains(saved(), "rt-B2") || hasUnsaved(keyB) {
+		t.Fatalf("asked GitHub %d times; saved login has rt-B2: %v", asked, strings.Contains(saved(), "rt-B2"))
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestQuitSavesAnUnsavedLogin(t *testing.T) {
+	e := newSwitchEnv(t)
+	(&fakeAPI{usage: map[string]int{"at-" + acctA: 20, "at-B": 10}}).serve(t, e)
+	gone := state.AccountKey{AccountUUID: "gone", OrgUUID: "o"} // removed from baton meanwhile: must not come back
+	cr := oauth.Creds{AccessToken: "at-B2", RefreshToken: "rt-B2", ExpiresAt: hour().Add(time.Hour).UnixMilli()}
+	e.a.unsaved = map[state.AccountKey]oauth.Creds{keyB: cr, gone: cr}
+	e.a.updateState(func(s *state.State) { s.UpdateCheckedAt = time.Now() })
+	if err := e.a.SetDisabledKey(keyB, true); err != nil { // so no tick saves it
+		t.Fatal(err)
+	}
+	if err := e.a.RunDaemon(context.Background(), quitFrontend{}); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := e.kc.Get("baton", acctB+":"+orgB+":code"); !strings.Contains(string(b), "rt-B2") {
+		t.Fatal("quitting dropped the refreshed login")
+	}
+	if _, err := e.kc.Get("baton", "gone:o:code"); !errors.Is(err, keychain.ErrNotFound) {
+		t.Fatalf("a removed account's login came back: %v", err)
+	}
+}
+
+// A 429 comes after a working login, so it replaces an earlier login error: that must not keep blocking the account.
+func TestTick429ReplacesAnOldLoginError(t *testing.T) {
+	e := newSwitchEnv(t)
+	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 100}, limit: map[string]string{"at-B": ""}}
+	api.serve(t, e)
+	e.autoSwitch(t)
+	at := time.Now().Add(-10 * time.Minute)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{
+		keyB: {FiveHour: &state.Window{Pct: 40, ResetsAt: time.Now().Add(-time.Minute)}, FetchedAt: at, Err: "offline"},
+	})
+	e.tickAt(t, 0)
+	if u := e.usage(t)[keyB]; !u.ReadFailed || u.Err == "offline" || u.FiveHour == nil || !u.FetchedAt.Equal(at) {
+		t.Fatalf("usage B = %+v", u)
+	}
+	if st := e.state(t); *st.ActiveCode != keyB {
+		t.Fatalf("didn't switch to B, whose login works and whose window has reset: %+v", st)
+	}
+}
+
+func TestGoodReadingDropsALimitMarkFarAhead(t *testing.T) {
+	e := newSwitchEnv(t)
+	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 100, "at-B": 5}}
+	api.serve(t, e)
+	e.autoSwitch(t)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyB: {HitUntil: time.Now().Add(24*time.Hour + staleAfter)}}) // hit while the clock was a day ahead
+	e.tickAt(t, 0)
+	if st := e.state(t); *st.ActiveCode != keyB {
+		t.Fatalf("didn't switch to B at 5%%: %+v, usage %+v", st, e.usage(t)[keyB])
+	}
+}
+
+// The limit hook can run while a tick is reading usage: its mark then ends more than staleAfter after the tick began.
+func TestLimitHitDuringATickIsKept(t *testing.T) {
+	e := newSwitchEnv(t)
+	began := time.Now()
+	e.skew = 20 * time.Second
+	hit := began.Add(e.skew + staleAfter)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {HitUntil: hit}})
+	if _, err := e.a.saveReadings([]pollResult{{key: keyA, usage: state.Usage{FiveHour: &state.Window{Pct: 93}, FetchedAt: began}}}, began); err != nil {
+		t.Fatal(err)
+	}
+	if u := e.usage(t)[keyA]; !u.HitUntil.Equal(hit) {
+		t.Fatalf("the reading erased the limit mark: %+v", u)
+	}
 }

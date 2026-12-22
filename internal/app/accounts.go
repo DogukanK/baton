@@ -21,21 +21,18 @@ import (
 
 var (
 	errExpired = errors.New("Your Claude Code login looks expired. Run any claude command once so it refreshes, then run baton add again.")
-	errSwapped = errors.New("A previous switch was interrupted and baton can't tell which account Claude Code is on. Log in again with `claude /login`, then run `baton add`. (Details: ~/.baton/swap-journal.json)")
+	// errLoginChanged: another login landed while Add asked whose the first one was.
+	errLoginChanged = errors.New("Claude Code's login changed while baton was saving it. Run baton add again.")
+	errSwapped      = errors.New("A previous switch was interrupted and baton can't tell which account Claude Code is on. Log in again with `claude /login`, then run `baton add`. (Details: ~/.baton/swap-journal.json)")
 )
 
 // Add captures the live Claude Code login (and Desktop's, when it is the same account). It never refreshes
 // the live token: that would rotate the refresh token Claude Code itself holds.
-// Desktop is copied as-is even if running; the next switch re-saves it after a clean quit.
+// Desktop may be running: its login is saved as it is now, and the next switch re-saves it after a clean quit.
 func (a *App) Add(ctx context.Context) (state.Account, error) {
-	// An interrupted swap can't tell which account Claude Code is on; the token's own profile below can.
-	interrupted := codeauth.Recover(a.KC)
+	live, interrupted, err := a.settleLogin()
 	if interrupted != nil && !errors.Is(interrupted, codeauth.ErrSwapInterrupted) {
 		return state.Account{}, interrupted
-	}
-	live, err := codeauth.ReadLive(a.KC)
-	if errors.Is(err, codeauth.ErrForeignLogin) { // ~/.claude.json left behind a saved login: put it right
-		live, err = a.fixClaudeJSON(err, false)
 	}
 	if errors.Is(err, keychain.ErrNotFound) {
 		return state.Account{}, errors.New("Claude Code isn't logged in. Run claude, then /login, and try again.")
@@ -67,16 +64,16 @@ func (a *App) Add(ctx context.Context) (state.Account, error) {
 	if email == "" {
 		email = live.Email
 	}
-	oa, err := codeauth.ReadOAuthAccount()
-	if err != nil {
-		return state.Account{}, err
-	}
 
 	unlock, err := a.Store.Lock()
 	if err != nil {
 		return state.Account{}, err
 	}
 	defer unlock()
+	// The profile request ran without the lock: only the login it vouched for may be saved.
+	if now, err := codeauth.ReadLive(a.KC); err != nil || now.Key != live.Key || now.Creds.RefreshToken != live.Creds.RefreshToken {
+		return state.Account{}, errLoginChanged
+	}
 	accts, err := a.Store.Accounts()
 	if err != nil {
 		return state.Account{}, err
@@ -118,8 +115,9 @@ func (a *App) Add(ctx context.Context) (state.Account, error) {
 		idx = len(accts) - 1
 	}
 	acct := &accts[idx]
-	acct.Email, acct.OrgName, acct.OAuthAccount = email, orgName, oa
+	acct.Email, acct.OrgName, acct.OAuthAccount = email, orgName, live.OAuthAccount
 	acct.HasCode = true
+	acct.Unhealthy, acct.RefreshFailures = false, 0 // the profile request just showed the login works
 	acct.HasDesktop = captured || desktop.HasSnapshot(uuid)
 	if err := a.Store.SaveAccounts(accts); err != nil {
 		return state.Account{}, err
@@ -127,7 +125,7 @@ func (a *App) Add(ctx context.Context) (state.Account, error) {
 	// Claude Code is on this account now, whatever baton thought: an inactive account's token gets refreshed,
 	// and refreshing this one would rotate the refresh token Claude Code holds.
 	k := live.Key
-	st.ActiveCode = &k
+	st.ActiveCode, st.Switching = &k, nil
 	if first {
 		st.AutoSwitch = true // on by default (README); a later toggle in the menu or `baton config` sticks
 	}
@@ -143,8 +141,26 @@ func (a *App) Add(ctx context.Context) (state.Account, error) {
 	return *acct, nil
 }
 
+// settleLogin reads Claude Code's login under the store lock, after finishing a switch that was cut off and putting a
+// ~/.claude.json left behind a saved login right. interrupted is Recover's error: an interrupted swap can't tell which
+// account Claude Code is on, but the token's own profile can.
+func (a *App) settleLogin() (live codeauth.Live, interrupted, err error) {
+	unlock, err := a.Store.Lock()
+	if err != nil {
+		return codeauth.Live{}, nil, err
+	}
+	defer unlock()
+	interrupted = codeauth.Recover(a.KC)
+	live, err = a.readLive()
+	if errors.Is(err, codeauth.ErrForeignLogin) {
+		live, err = a.fixClaudeJSON(err, false)
+	}
+	return live, interrupted, err
+}
+
 // captureDesktop saves Desktop's login for uuid when Desktop is signed in to that account. It skips the capture,
-// with a note, while a Desktop switch holds desktop.lock: those files are changing under it.
+// with a note, while a Desktop switch holds desktop.lock: those files are changing under it. A login that can't be
+// copied never fails the add: Claude Code's is saved by then.
 func (a *App) captureDesktop(uuid string) (bool, error) {
 	if cur, _ := desktop.CurrentAccountUUID(); cur != uuid {
 		return false, nil
@@ -158,13 +174,18 @@ func (a *App) captureDesktop(uuid string) (bool, error) {
 		return false, nil
 	}
 	defer unlock()
-	switch err := desktop.Save(uuid); {
+	switch err := desktop.SaveLive(uuid); {
 	case err == nil:
 		return true, nil
 	case errors.Is(err, desktop.ErrNotLoggedIn), errors.Is(err, desktop.ErrForeignLogin):
 		return false, nil
+	case errors.Is(err, desktop.ErrInUse) && desktop.HasSnapshot(uuid):
+		a.tell("Claude Desktop is busy, so baton kept the Desktop login it saved before. If you signed Desktop in again since, quit it and run baton add again.")
+		return true, nil // Desktop is on this account, and a switch away saves it again
 	default:
-		return false, err
+		a.logf("save Claude Desktop's login: %v", err)
+		a.tell("baton couldn't copy Claude Desktop's login, so it wasn't saved. Quit Claude Desktop and run baton add again.")
+		return false, nil
 	}
 }
 
@@ -190,6 +211,8 @@ type Row struct {
 	Usage      *state.Usage     `json:"usage,omitempty"`
 	Stale      string           `json:"stale,omitempty"` // like "usage not updated in 45m" when reads keep failing
 	Key        state.AccountKey `json:"-"`
+	Name       string           `json:"-"` // what the menu and the status line call it, see names
+	showOrg    bool             // another account has the same email: FormatRow adds the organization
 }
 
 // shown is usage as the rows show it at now: a window whose reset has passed is back at 0%, as the switching
@@ -221,11 +244,12 @@ func (a *App) List() ([]Row, error) {
 		return nil, err
 	}
 	now := a.clock()
-	rows := make([]Row, 0, len(accts))
+	rows, name := make([]Row, 0, len(accts)), names(accts)
 	for _, x := range accts {
 		r := Row{Slot: x.Slot, Email: x.Email, OrgName: x.OrgName, Alias: x.Alias, Disabled: x.Disabled,
-			HasCode: x.HasCode, HasDesktop: x.HasDesktop, Unhealthy: x.Unhealthy, Key: x.Key,
-			Active: st.ActiveCode != nil && *st.ActiveCode == x.Key}
+			HasCode: x.HasCode, HasDesktop: x.HasDesktop, Unhealthy: x.Unhealthy, Key: x.Key, Name: name[x.Key],
+			showOrg: slices.ContainsFunc(accts, func(o state.Account) bool { return o.Key != x.Key && strings.EqualFold(o.Email, x.Email) }),
+			Active:  st.ActiveCode != nil && *st.ActiveCode == x.Key}
 		if u, ok := us[x.Key]; ok {
 			u = shown(u, now)
 			r.Usage = &u
@@ -244,6 +268,7 @@ type Status struct {
 	ActiveDesktop string `json:"activeDesktop,omitempty"`
 	AutoSwitch    bool   `json:"autoSwitch"`
 	PendingReason string `json:"pendingReason,omitempty"`
+	DesktopPaused string `json:"desktopPaused,omitempty"` // why Desktop switching is paused; no switch is pending then
 	AutoUpdate    bool   `json:"autoUpdate"`
 	Update        string `json:"updateAvailable,omitempty"` // a newer release not installed yet, like "1.3.0"
 	Accounts      []Row  `json:"accounts"`
@@ -259,6 +284,9 @@ func (a *App) Status() (Status, error) {
 		return Status{}, err
 	}
 	s := Status{AutoSwitch: st.AutoSwitch, PendingReason: st.PendingReason, AutoUpdate: a.autoUpdateOn(), Update: a.UpdateAvailable(st), Accounts: rows}
+	if st.DesktopDisabled { // like the menu: the pending switch can't happen, so say why
+		s.PendingReason, s.DesktopPaused = "", DesktopPausedLabel(st, "")
+	}
 	for _, r := range rows {
 		if st.ActiveCode != nil && r.Key == *st.ActiveCode {
 			s.ActiveCode = r.Email
@@ -280,7 +308,11 @@ func FormatRow(r Row, now time.Time) string {
 	if r.Alias != "" {
 		parts = append(parts, r.Alias)
 	}
-	parts = append(parts, r.Email)
+	email := r.Email
+	if r.showOrg && r.OrgName != "" {
+		email += " (" + r.OrgName + ")"
+	}
+	parts = append(parts, email)
 	line := strings.Join(parts, "  ")
 	if ws := windowLabels(r.Usage, func(name string, w *state.Window) string {
 		if !w.ResetsAt.After(now) { // unknown or already passed: no countdown to show
@@ -446,7 +478,7 @@ func (a *App) SetAliasKey(k state.AccountKey, alias string) error {
 		}
 		for _, o := range all {
 			if alias != "" && o.Key != x.Key && (o.Alias == alias || strings.EqualFold(o.Email, alias)) {
-				return fmt.Errorf("alias %q is already in use", alias)
+				return peopleErr{fmt.Sprintf("alias %q is already in use", alias), "that alias is already in use"} // it may be an email
 			}
 		}
 		x.Alias = alias
