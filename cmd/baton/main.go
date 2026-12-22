@@ -469,6 +469,7 @@ func switchCmd(a *app.App, rest []string, jsonOut bool) error {
 			query = s
 		}
 	}
+	a.FollowCodeLogin() // a /login since the last switch, with no daemon to notice it
 	st, err := a.Store.State()
 	if err != nil {
 		return err
@@ -497,6 +498,10 @@ func switchCmd(a *app.App, rest []string, jsonOut bool) error {
 	if err := a.SwitchCode(ctx, to); err != nil {
 		return err
 	}
+	moved := true
+	if after, err := a.Store.State(); err == nil {
+		moved = !after.LastSwitch.Equal(st.LastSwitch)
+	}
 	switched, reason, err := a.TryDesktop(ctx, now)
 	if jsonOut {
 		after, serr := a.Store.State()
@@ -508,7 +513,7 @@ func switchCmd(a *app.App, rest []string, jsonOut bool) error {
 		}
 		return err
 	}
-	if st.ActiveCode != nil && *st.ActiveCode == to {
+	if !moved {
 		fmt.Printf("Claude Code is already on %s.\n", accountName(a, to))
 	} else {
 		fmt.Printf("Claude Code switched to %s.\n", accountName(a, to))

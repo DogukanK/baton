@@ -118,6 +118,11 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 	if auto != nil && (*st.ActiveCode != auto.code || !st.LastSwitch.Equal(auto.lastSwitch)) {
 		return errMovedMeanwhile
 	}
+	if auto == nil { // an automatic switch leaves this to followLive, a tick earlier
+		if err := a.adoptCodeLogin(&st, accts); err != nil {
+			return err
+		}
+	}
 	if *st.ActiveCode != to {
 		if err := a.runHook("pre-switch", *st.ActiveCode, to); err != nil {
 			return fmt.Errorf("%w, so Claude Code didn't switch", err)
@@ -130,11 +135,6 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 		if hasUnsaved(to) { // the menu bar app holds it: switching from here would install a dead login
 			return peopleErr{fmt.Sprintf("baton's menu bar app hasn't saved %s's latest login yet, so it won't switch to it. Try again in a minute; if it keeps happening, log in to that account in Claude Code and run baton add.", a.displayName(to)),
 				"account " + to.AccountUUID + "'s latest login isn't saved yet"}
-		}
-		// A ~/.claude.json left behind the Keychain login would make Swap refuse; put it right first when it can be.
-		// Not for an automatic switch: followLive repairs those once a mismatch outlasts a tick.
-		if _, err := codeauth.ReadLive(a.KC); auto == nil && errors.Is(err, codeauth.ErrForeignLogin) {
-			a.fixClaudeJSON(err, false) // a login baton can't vouch for stays as it is, and Swap refuses it below
 		}
 		// Swap re-sends a signal it held as it returns; keep holding until state.json names the new account.
 		release := codeauth.HoldSignals()
@@ -181,6 +181,35 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 	}
 	return a.Store.SaveState(st)
 }
+
+// adoptCodeLogin sets st.ActiveCode to the saved account Claude Code is really on, for a switch the user asks for
+// after a /login that no daemon tick has followed yet. A ~/.claude.json left behind the Keychain login is put right
+// first when it can be. A login that belongs to no saved account is an error: replacing it would lose it. When the
+// login can't be read, st stays as it is and Swap reports why. The caller holds the store lock and saves st.
+func (a *App) adoptCodeLogin(st *state.State, accts []state.Account) error {
+	if codeauth.Recover(a.KC) != nil {
+		return nil
+	}
+	live, err := codeauth.ReadLive(a.KC)
+	if errors.Is(err, codeauth.ErrForeignLogin) {
+		if live, err = a.fixClaudeJSON(err, false); err != nil {
+			return fmt.Errorf("%w. Run baton add after that, then switch again.", err)
+		}
+	}
+	switch {
+	case err != nil || live.Key == *st.ActiveCode:
+		return nil
+	case !slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key == live.Key && x.HasCode }):
+		return fmt.Errorf("%w that isn't saved in baton. Run baton add to save it, then switch again.", codeauth.ErrForeignLogin)
+	}
+	a.logf("Claude Code is on account %s: baton follows it", live.Key.AccountUUID)
+	st.ActiveCode = &live.Key
+	return nil
+}
+
+// FollowCodeLogin makes baton's state name the account Claude Code is on now, as each daemon tick does, for commands
+// that start from that account and may run without a daemon.
+func (a *App) FollowCodeLogin() { a.followLive() }
 
 // TryDesktop moves Claude Desktop to the pending account if the restart rule allows it now (force skips the rule,
 // the backoff, the notice, a postpone and the version gate). Desktop's files are only touched while it is quit,

@@ -677,6 +677,54 @@ func TestSwitchRefusesAnAccountTheDaemonHasNotSaved(t *testing.T) {
 	}
 }
 
+// The user ran /login as another account in Claude Code and no daemon tick has noticed yet.
+func TestSwitchStartsFromTheAccountClaudeCodeIsOn(t *testing.T) {
+	setup := func(t *testing.T) *switchEnv {
+		e := newSwitchEnv(t)
+		e.kc.Set("baton", acctA+":"+orgA+":code", []byte(credsJSON("at-A", hour())))
+		return e
+	}
+	blob := func(e *switchEnv) string { b, _ := e.kc.Get("Claude Code-credentials", "tester"); return string(b) }
+
+	t.Run("back to the account baton remembers", func(t *testing.T) {
+		e := setup(t)
+		e.login(t, acctB, orgB, hour())
+		if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+			t.Fatal(err)
+		}
+		if st := e.state(t); *st.ActiveCode != keyA || st.LastSwitch.IsZero() || e.configAcct() != acctA || !strings.Contains(blob(e), "at-A") {
+			t.Fatalf("Claude Code not moved to A: %+v", st)
+		}
+		if c, err := codeauth.Load(e.kc, keyB); err != nil || c.AccessToken != "at-"+acctB {
+			t.Fatalf("B's new login not saved: %v", err)
+		}
+	})
+	t.Run("already there", func(t *testing.T) {
+		e := setup(t)
+		e.login(t, acctB, orgB, hour())
+		if err := e.a.SwitchCode(context.Background(), keyB); err != nil {
+			t.Fatal(err)
+		}
+		if st := e.state(t); *st.ActiveCode != keyB || !st.LastSwitch.IsZero() || !strings.Contains(blob(e), "at-"+acctB) {
+			t.Fatalf("state = %+v", st)
+		}
+	})
+	t.Run("not saved in baton", func(t *testing.T) {
+		e := setup(t)
+		e.login(t, "cccccccc-0000-0000-0000-000000000003", "org-c", hour())
+		before := blob(e)
+		for _, to := range []state.AccountKey{keyA, keyB} {
+			err := e.a.SwitchCode(context.Background(), to)
+			if !errors.Is(err, codeauth.ErrForeignLogin) || !strings.Contains(err.Error(), "Run baton add") {
+				t.Fatalf("SwitchCode = %v", err)
+			}
+		}
+		if blob(e) != before || *e.state(t).ActiveCode != keyA {
+			t.Fatal("an unsaved login was replaced")
+		}
+	})
+}
+
 func TestHoldUntested(t *testing.T) {
 	ok := []doctor.Check{{Name: "Desktop folder", OK: true}, {Name: doctor.DesktopVersionCheck, Warn: true}, {Name: "Desktop cookie format", OK: true}}
 	if why := holdUntested("20.1.0", ok); why != "" {
