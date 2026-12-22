@@ -1314,3 +1314,22 @@ func TestQuitSavesAnUnsavedLogin(t *testing.T) {
 		t.Fatalf("a removed account's login came back: %v", err)
 	}
 }
+
+// A 429 comes after a working login, so it replaces an earlier login error: that must not keep blocking the account.
+func TestTick429ReplacesAnOldLoginError(t *testing.T) {
+	e := newSwitchEnv(t)
+	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 100}, limit: map[string]string{"at-B": ""}}
+	api.serve(t, e)
+	e.autoSwitch(t)
+	at := time.Now().Add(-10 * time.Minute)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{
+		keyB: {FiveHour: &state.Window{Pct: 40, ResetsAt: time.Now().Add(-time.Minute)}, FetchedAt: at, Err: "offline"},
+	})
+	e.tickAt(t, 0)
+	if u := e.usage(t)[keyB]; !u.ReadFailed || u.Err == "offline" || u.FiveHour == nil || !u.FetchedAt.Equal(at) {
+		t.Fatalf("usage B = %+v", u)
+	}
+	if st := e.state(t); *st.ActiveCode != keyB {
+		t.Fatalf("didn't switch to B, whose login works and whose window has reset: %+v", st)
+	}
+}
