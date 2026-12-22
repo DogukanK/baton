@@ -274,6 +274,10 @@ func (a *App) InstallUpdate(ctx context.Context) error {
 		a.logf("update: %v", err)
 		return errUpdateFailed
 	}
+	if ctx.Err() != nil { // the user quit meanwhile: the next start is the new version
+		a.logf("update installed")
+		return nil
+	}
 	a.logf("update installed, restarting")
 	if _, err := a.runCmd(launchctl, "kickstart", "-k", guiDomain()+"/"+agentLabel); err != nil { // ends this process
 		a.logf("update: restart: %v", err)
@@ -401,7 +405,9 @@ func (a *App) swapApp(src string) error {
 	if syscall.Access(filepath.Dir(dst), 2) != nil { // W_OK
 		return fmt.Errorf("%s isn't writable, so baton can't replace itself there", filepath.Dir(dst))
 	}
-	return fsx.ReplaceDir(dst, func(tmp string) error { return fsx.CopyTree(src, tmp) })
+	return a.Work(func() error { // quitting halfway could leave no app at all
+		return fsx.ReplaceDir(dst, func(tmp string) error { return fsx.CopyTree(src, tmp) })
+	})
 }
 
 // runAll is runCmd with stderr in the output, for codesign and spctl, which report there.

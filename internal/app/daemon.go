@@ -50,7 +50,8 @@ var (
 )
 
 // Frontend is the menu bar. Run owns the calling (main) goroutine until the user quits or ctx ends;
-// Refresh is called from the poll goroutine after each tick.
+// Refresh is called from the poll goroutine after each tick. On macOS it waits for the main thread, so nothing Run's
+// caller waits for may call it.
 type Frontend interface {
 	Run(ctx context.Context)
 	Refresh()
@@ -77,16 +78,29 @@ func (a *App) RunDaemon(ctx context.Context, fe Frontend) error {
 		a.logf("prune old Desktop login backups: %v", err)
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		a.loop(ctx, fe.Refresh)
-	}()
+	go a.loop(ctx, fe.Refresh)
 	fe.Run(ctx)
 	cancel()
-	<-done // a switch in progress finishes before the process exits
+	// A switch in progress finishes before the process exits. Not the loop itself: its refresh waits for the main
+	// thread, which is here and no longer answers.
+	a.busy.Lock()
+	a.quitting = true
+	a.busy.Unlock()
 	a.logf("daemon stopped")
 	return nil
+}
+
+var errQuitting = errors.New("baton is quitting")
+
+// Work runs f, which Quit must not cut off halfway: RunDaemon returns only once f has. f must not touch the menu,
+// wait for the user or call Work again. Once baton is quitting, f doesn't run and Work returns an error.
+func (a *App) Work(f func() error) error {
+	a.busy.RLock()
+	defer a.busy.RUnlock()
+	if a.quitting {
+		return errQuitting
+	}
+	return f()
 }
 
 // checkDesktop runs the doctor's Desktop checks at daemon start and before every Desktop switch: a failure
@@ -118,12 +132,14 @@ func (a *App) checkDesktop() error {
 func (a *App) loop(ctx context.Context, refresh func()) {
 	for {
 		a.ticking.Lock()
-		if err := a.Tick(ctx); err != nil && ctx.Err() == nil {
+		if err := a.Work(func() error { return a.Tick(ctx) }); err != nil && ctx.Err() == nil {
 			a.logf("tick: %v", err)
 		}
 		a.ticking.Unlock()
-		a.autoCheckUpdate(ctx)
-		a.autoInstallUpdate(ctx) // between ticks, so never mid-switch; a success restarts baton
+		if ctx.Err() == nil {
+			a.autoCheckUpdate(ctx)
+			a.autoInstallUpdate(ctx) // between ticks, so never mid-switch; a success restarts baton
+		}
 		refresh()
 		select {
 		case <-ctx.Done():

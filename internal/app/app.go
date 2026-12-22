@@ -25,8 +25,10 @@ type App struct {
 	Desktop desktop.Process
 
 	mu             sync.Mutex
-	ticking        sync.Mutex  // held by each daemon tick; ImportFromMenu holds it to pause the loop
-	updated        atomic.Bool // an update is in place but baton couldn't restart into it; auto-update stops
+	ticking        sync.Mutex   // held by each daemon tick; ImportFromMenu holds it to pause the loop. Taken before busy
+	busy           sync.RWMutex // read-held by Work; RunDaemon takes it to wait for all of it. Never nested
+	quitting       bool         // guarded by busy: the menu is gone, so Work starts nothing more
+	updated        atomic.Bool  // an update is in place but baton couldn't restart into it; auto-update stops
 	offer          *state.AccountKey
 	wantChats      bool                             // the next menu build fetches chats; set by WantChats and OfferHandoff
 	notified       map[string]time.Time             // last time each notification text was shown
