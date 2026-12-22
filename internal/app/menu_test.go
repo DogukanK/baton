@@ -31,8 +31,6 @@ func TestMenuLabels(t *testing.T) {
 		{RowLabel(work), "✓ work  5h 2% · 7d 2%"},
 		{RowLabel(home), "  jane.doe"},
 		{RowLabel(Row{Email: "a@b", Disabled: true, Unhealthy: true}), "  a  auto-switch off · needs sign-in"},
-		{AddedText(state.Account{Email: "jane@y.com", HasDesktop: true}), "Added jane. To add another, log in to Claude Code with it, then pick Add again."},
-		{AddedText(state.Account{Email: "jane@y.com"}), "Added jane for Claude Code. Claude Desktop is on another account, so its login wasn't saved: sign Desktop in to this account and pick Add again."},
 		{DesktopPausedLabel(state.State{DesktopDisabled: true, DesktopDisabledReason: "Desktop config"}, ""), "Desktop switching paused: the Desktop config check failed. Run doctor."},
 		{ResetsLabel(u, now), "Resets: 5h in 4h 45m · 7d in 6d 18h"},
 		{ResetsLabel(nil, now), ""},

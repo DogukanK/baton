@@ -205,6 +205,8 @@ type Row struct {
 	Usage      *state.Usage     `json:"usage,omitempty"`
 	Stale      string           `json:"stale,omitempty"` // like "usage not updated in 45m" when reads keep failing
 	Key        state.AccountKey `json:"-"`
+	Name       string           `json:"-"` // what the menu and the status line call it, see names
+	showOrg    bool             // another account has the same email: FormatRow adds the organization
 }
 
 // shown is usage as the rows show it at now: a window whose reset has passed is back at 0%, as the switching
@@ -236,11 +238,12 @@ func (a *App) List() ([]Row, error) {
 		return nil, err
 	}
 	now := a.clock()
-	rows := make([]Row, 0, len(accts))
+	rows, name := make([]Row, 0, len(accts)), names(accts)
 	for _, x := range accts {
 		r := Row{Slot: x.Slot, Email: x.Email, OrgName: x.OrgName, Alias: x.Alias, Disabled: x.Disabled,
-			HasCode: x.HasCode, HasDesktop: x.HasDesktop, Unhealthy: x.Unhealthy, Key: x.Key,
-			Active: st.ActiveCode != nil && *st.ActiveCode == x.Key}
+			HasCode: x.HasCode, HasDesktop: x.HasDesktop, Unhealthy: x.Unhealthy, Key: x.Key, Name: name[x.Key],
+			showOrg: slices.ContainsFunc(accts, func(o state.Account) bool { return o.Key != x.Key && strings.EqualFold(o.Email, x.Email) }),
+			Active:  st.ActiveCode != nil && *st.ActiveCode == x.Key}
 		if u, ok := us[x.Key]; ok {
 			u = shown(u, now)
 			r.Usage = &u
@@ -295,7 +298,11 @@ func FormatRow(r Row, now time.Time) string {
 	if r.Alias != "" {
 		parts = append(parts, r.Alias)
 	}
-	parts = append(parts, r.Email)
+	email := r.Email
+	if r.showOrg && r.OrgName != "" {
+		email += " (" + r.OrgName + ")"
+	}
+	parts = append(parts, email)
 	line := strings.Join(parts, "  ")
 	if ws := windowLabels(r.Usage, func(name string, w *state.Window) string {
 		if !w.ResetsAt.After(now) { // unknown or already passed: no countdown to show
