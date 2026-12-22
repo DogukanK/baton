@@ -26,7 +26,7 @@ var (
 
 // Add captures the live Claude Code login (and Desktop's, when it is the same account). It never refreshes
 // the live token: that would rotate the refresh token Claude Code itself holds.
-// Desktop is copied as-is even if running; the next switch re-saves it after a clean quit.
+// Desktop may be running: its login is saved as it is now, and the next switch re-saves it after a clean quit.
 func (a *App) Add(ctx context.Context) (state.Account, error) {
 	// An interrupted swap can't tell which account Claude Code is on; the token's own profile below can.
 	interrupted := codeauth.Recover(a.KC)
@@ -144,7 +144,8 @@ func (a *App) Add(ctx context.Context) (state.Account, error) {
 }
 
 // captureDesktop saves Desktop's login for uuid when Desktop is signed in to that account. It skips the capture,
-// with a note, while a Desktop switch holds desktop.lock: those files are changing under it.
+// with a note, while a Desktop switch holds desktop.lock: those files are changing under it. A login that can't be
+// copied never fails the add: Claude Code's is saved by then.
 func (a *App) captureDesktop(uuid string) (bool, error) {
 	if cur, _ := desktop.CurrentAccountUUID(); cur != uuid {
 		return false, nil
@@ -158,13 +159,18 @@ func (a *App) captureDesktop(uuid string) (bool, error) {
 		return false, nil
 	}
 	defer unlock()
-	switch err := desktop.Save(uuid); {
+	switch err := desktop.SaveLive(uuid); {
 	case err == nil:
 		return true, nil
 	case errors.Is(err, desktop.ErrNotLoggedIn), errors.Is(err, desktop.ErrForeignLogin):
 		return false, nil
+	case errors.Is(err, desktop.ErrInUse) && desktop.HasSnapshot(uuid):
+		a.tell("Claude Desktop is busy, so baton kept the Desktop login it saved before. If you signed Desktop in again since, quit it and run baton add again.")
+		return true, nil // Desktop is on this account, and a switch away saves it again
 	default:
-		return false, err
+		a.logf("save Claude Desktop's login: %v", err)
+		a.tell("baton couldn't copy Claude Desktop's login, so it wasn't saved. Quit Claude Desktop and run baton add again.")
+		return false, nil
 	}
 }
 
