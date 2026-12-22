@@ -116,6 +116,8 @@ func (a *App) checkDesktop() error {
 }
 
 func (a *App) loop(ctx context.Context, refresh func()) {
+	var updates sync.WaitGroup
+	defer updates.Wait() // ctx's end stops a download; an app being put in place is finished first
 	for {
 		a.ticking.Lock()
 		if err := a.Tick(ctx); err != nil && ctx.Err() == nil {
@@ -123,7 +125,7 @@ func (a *App) loop(ctx context.Context, refresh func()) {
 		}
 		a.ticking.Unlock()
 		a.autoCheckUpdate(ctx)
-		a.autoInstallUpdate(ctx) // between ticks, so never mid-switch; a success restarts baton
+		updates.Go(func() { a.autoInstallUpdate(ctx) }) // a slow download must not hold up polling; a success restarts baton
 		refresh()
 		select {
 		case <-ctx.Done():

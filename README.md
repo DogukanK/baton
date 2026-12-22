@@ -65,7 +65,7 @@ Needs macOS 13 or later. baton tells you about new versions and installs them fr
 baton checks GitHub for a new release once a day.
 
 - **A new version waits:** an arrow (↑) appears next to baton in the menu bar, and **Update baton to x.y.z** sits at the top of the menu. `baton status` shows it too.
-- **Automatic updates** are off by default. Turn them on with **Settings > Install updates automatically** or `baton config autoupdate on`. baton then installs between polls, never during a switch or while a Desktop switch is waiting.
+- **Automatic updates** are off by default. Turn them on with **Settings > Install updates automatically** or `baton config autoupdate on`. baton keeps polling and switching while it downloads, and restarts into the new version only when no switch is running. A Desktop switch that is waiting carries on after the restart.
 - **If an update fails,** baton stays on the version it has, tells you once, and tries again a day later. The menu item tries right away.
 - **After an update,** the first start of the new version tells you so, with a line on what's new.
 
