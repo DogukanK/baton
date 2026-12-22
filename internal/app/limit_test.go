@@ -165,3 +165,18 @@ func TestResumeLeavesSessionAlone(t *testing.T) {
 		t.Fatalf("woke after auto-continue went off: %q after %v", msg, time.Since(start))
 	}
 }
+
+func TestLimitHitWithLastSwitchAhead(t *testing.T) {
+	e := newSwitchEnv(t)
+	now := time.Now()
+	// the hook waited for the store lock while a switch finished: still the old account's limit
+	e.a.updateState(func(s *state.State) { s.LastSwitch = now.Add(5 * time.Second) })
+	if hit, err := e.a.LimitHit(now); hit || err != nil {
+		t.Fatalf("hit = %v %v", hit, err)
+	}
+	// saved while the clock was a day ahead
+	e.a.updateState(func(s *state.State) { s.LastSwitch = now.Add(24 * time.Hour) })
+	if hit, err := e.a.LimitHit(now); !hit || err != nil {
+		t.Fatalf("limit dropped: %v %v", hit, err)
+	}
+}

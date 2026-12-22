@@ -349,6 +349,9 @@ func (a *App) due(k state.AccountKey, u state.Usage, active bool, now time.Time)
 	if !ok {
 		f.at = u.FetchedAt
 	}
+	if now.Before(f.at) { // the clock moved back: these times say nothing any more
+		return true
+	}
 	every := usageEvery
 	if active && ((u.FiveHour != nil && u.FiveHour.Pct >= hotPct) || (u.SevenDay != nil && u.SevenDay.Pct >= hotPct)) {
 		every = hotEvery

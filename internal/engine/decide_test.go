@@ -339,3 +339,17 @@ func TestBestFallsBackToAFailedReadingWithRoom(t *testing.T) {
 		t.Fatalf("Best refuses what Decide switches to: %v %v", k, ok)
 	}
 }
+
+// A switch saved while the Mac's clock was wrong must not stop auto-switch until the clock gets there.
+func TestDecideIgnoresALastSwitchFarAhead(t *testing.T) {
+	u := map[state.AccountKey]state.Usage{kA: use(99, 0, now), kB: use(10, 0, now)}
+	st := active()
+	st.LastSwitch = now.Add(24 * time.Hour)
+	if d := Decide(now, st, set, accs, u); !d.Switch {
+		t.Fatal("no switch: the last one is dated tomorrow")
+	}
+	st.LastSwitch = now.Add(time.Second) // the clock was nudged back right after a switch
+	if d := Decide(now, st, set, accs, u); d.Switch {
+		t.Fatal("switched inside cooldown")
+	}
+}
