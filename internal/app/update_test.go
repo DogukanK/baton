@@ -665,6 +665,25 @@ func TestRestartNotAfterQuit(t *testing.T) {
 	}
 }
 
+// lateCtx never wins a select: it stands for a ctx that ended just as launchctl answered or the grace ran out.
+type lateCtx struct{ context.Context }
+
+func (lateCtx) Done() <-chan struct{} { return nil }
+
+// launchd ending this process is a restart that worked, also when something else is ready at the same moment.
+func TestRestartEndedMeanwhile(t *testing.T) {
+	for _, kickstart := range []error{nil, errors.New("killed")} {
+		e := newUpdateEnv(t)
+		e.a.run = func(string, ...string) ([]byte, error) {
+			e.quit()
+			return nil, kickstart
+		}
+		if err := e.a.restart(lateCtx{e.ctx}); err != nil {
+			t.Errorf("launchctl says %v: %v", kickstart, err)
+		}
+	}
+}
+
 func TestRunAllStopsWithContext(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
