@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/DogukanK/baton/internal/codeauth"
+	"github.com/DogukanK/baton/internal/keychain"
 	"github.com/DogukanK/baton/internal/state"
 )
 
@@ -219,4 +220,59 @@ func TestAddAndFollowLiveShareTheRepairSafely(t *testing.T) {
 		e.a.Add(context.Background())
 	}
 	wg.Wait()
+}
+
+// baton dies, or can't write state.json, right after Claude Code moved. The next tick, or the next switch by hand,
+// must remember the switch: its time (late limit reports, cooldown, a waiting --resume hook) and Desktop.
+func TestCutOffSwitchIsRemembered(t *testing.T) {
+	for name, next := range map[string]func(e *switchEnv) error{
+		"daemon": func(e *switchEnv) error { e.a.followLive(); return nil },
+		"switch": func(e *switchEnv) error { return e.a.SwitchCode(context.Background(), keyB) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newSwitchEnv(t)
+			before := time.Now()
+			e.a.swap = func(kc keychain.Keychain, from, to state.AccountKey, acct map[string]any) error {
+				if err := codeauth.Swap(kc, from, to, acct); err != nil {
+					t.Fatal(err)
+				}
+				return errors.New("killed") // nothing after the swap runs
+			}
+			if err := e.a.SwitchCode(context.Background(), keyB); err == nil {
+				t.Fatal("not cut off")
+			}
+			e.a.swap = nil
+			if err := next(e); err != nil {
+				t.Fatal(err)
+			}
+			st := e.state(t)
+			if *st.ActiveCode != keyB || st.LastSwitch.Before(before) || st.Switching != nil {
+				t.Fatalf("state = %+v", st)
+			}
+			if st.PendingDesktop == nil || *st.PendingDesktop != keyB || !st.PendingManual {
+				t.Fatalf("Desktop doesn't follow: %+v", st)
+			}
+		})
+	}
+}
+
+// A switch that failed is over once the daemon sees Claude Code still on the old account, and a /login by hand is
+// no switch: neither sets LastSwitch.
+func TestFailedSwitchLeavesNoTrace(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.a.swap = func(keychain.Keychain, state.AccountKey, state.AccountKey, map[string]any) error {
+		return errors.New("refused")
+	}
+	if err := e.a.SwitchCode(context.Background(), keyB); err == nil {
+		t.Fatal("no error")
+	}
+	e.a.followLive()
+	if st := e.state(t); st.Switching != nil || *st.ActiveCode != keyA {
+		t.Fatalf("state = %+v", st)
+	}
+	e.login(t, acctB, orgB, hour())
+	e.a.followLive()
+	if st := e.state(t); *st.ActiveCode != keyB || !st.LastSwitch.IsZero() || st.PendingDesktop != nil {
+		t.Fatalf("state = %+v", st)
+	}
 }

@@ -128,8 +128,8 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 		if errors.Is(err, codeauth.ErrForeignLogin) {
 			live, err = a.fixClaudeJSON(err, false)
 		}
-		if err == nil && slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key == live.Key && x.HasCode }) {
-			st.ActiveCode = &live.Key
+		if err == nil {
+			follow(&st, accts, live.Key)
 		}
 	}
 	if *st.ActiveCode != to {
@@ -143,6 +143,12 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 		}
 		if hasUnsaved(to) { // the menu bar app holds it: switching from here would install a dead login
 			return fmt.Errorf("baton's menu bar app hasn't saved %s's latest login yet, so it won't switch to it. Try again in a minute; if it keeps happening, log in to that account in Claude Code and run baton add.", a.displayName(to))
+		}
+		// Saved first, so a baton that dies after the swap still knows it switched. A failed switch leaves this to
+		// follow, which drops it once Claude Code turns out to be elsewhere.
+		st.Switching = &state.Switching{To: to, At: time.Now(), Auto: auto != nil}
+		if err := a.Store.SaveState(st); err != nil {
+			return err
 		}
 		// Swap re-sends a signal it held as it returns; keep holding until state.json names the new account.
 		release := codeauth.HoldSignals()
@@ -161,9 +167,33 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 		a.forgetUnsaved(*st.ActiveCode, to) // Swap saved from's live login and installed to's: anything pending is older
 		a.logf("switched Claude Code from %s to %s", st.ActiveCode.AccountUUID, to.AccountUUID)
 		*from = st.ActiveCode
-		st.ActiveCode, st.LastSwitch = &to, time.Now()
+		st.ActiveCode, st.LastSwitch, st.Switching = &to, time.Now(), nil
 		st.NotifiedAllExhausted = false
 	}
+	desktopFollows(&st, accts, target, auto != nil)
+	return a.Store.SaveState(st)
+}
+
+// follow makes st name k as the account Claude Code is on, and reports whether that changed st. When k is where a
+// cut-off switch was going, the switch is recorded like a finished one. An account baton has no login for changes
+// nothing. The caller holds the store lock and saves st.
+func follow(st *state.State, accts []state.Account, k state.AccountKey) bool {
+	i := slices.IndexFunc(accts, func(x state.Account) bool { return x.Key == k && x.HasCode })
+	sw := st.Switching
+	if i < 0 || (sw == nil && st.ActiveCode != nil && *st.ActiveCode == k) {
+		return false
+	}
+	st.ActiveCode, st.Switching = &k, nil
+	if sw != nil && sw.To == k {
+		st.LastSwitch, st.NotifiedAllExhausted = sw.At, false
+		desktopFollows(st, accts, accts[i], sw.Auto)
+	}
+	return true
+}
+
+// desktopFollows marks Desktop to follow Claude Code to target, unless it is there already or isn't used.
+func desktopFollows(st *state.State, accts []state.Account, target state.Account, auto bool) {
+	to := target.Key
 	if !st.DesktopDisabled {
 		cur, cerr := desktop.CurrentAccountUUID()
 		if st.ActiveDesktop == nil && cur != "" {
@@ -182,12 +212,11 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 				st.PendingSince, st.PendingManual, st.NoticeSince = time.Now(), false, time.Time{}
 			}
 			st.PendingDesktop, st.PendingReason = &to, ""
-			st.PendingManual = st.PendingManual || auto == nil
+			st.PendingManual = st.PendingManual || !auto
 		default:
 			st.ClearPending()
 		}
 	}
-	return a.Store.SaveState(st)
 }
 
 // TryDesktop moves Claude Desktop to the pending account if the restart rule allows it now (force skips the rule,

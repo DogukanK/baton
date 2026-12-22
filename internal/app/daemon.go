@@ -286,20 +286,24 @@ func (a *App) followLive() {
 		return // logged out or unreadable: poll reports it
 	}
 	st, err := a.Store.State()
-	if err != nil || (st.ActiveCode != nil && *st.ActiveCode == live.Key) {
+	if err != nil {
 		return
 	}
 	accts, err := a.Store.Accounts()
-	if err != nil || !slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key == live.Key && x.HasCode }) {
+	if err != nil {
 		return
 	}
-	k := live.Key
-	st.ActiveCode = &k
+	was, k := st.ActiveCode, live.Key
+	if !follow(&st, accts, k) {
+		return
+	}
 	if err := a.Store.SaveState(st); err != nil {
 		a.logf("check Claude Code's login: %v", err)
 		return
 	}
-	a.logf("Claude Code is on account %s: baton follows it", k.AccountUUID)
+	if was == nil || *was != k { // else only a failed switch was dropped
+		a.logf("Claude Code is on account %s: baton follows it", k.AccountUUID)
+	}
 }
 
 // loginPair is a mismatch between the account Claude Code's Keychain login names and the one ~/.claude.json names.
