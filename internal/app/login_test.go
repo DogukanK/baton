@@ -13,6 +13,7 @@ import (
 
 	"github.com/DogukanK/baton/internal/codeauth"
 	"github.com/DogukanK/baton/internal/keychain"
+	"github.com/DogukanK/baton/internal/oauth"
 	"github.com/DogukanK/baton/internal/state"
 )
 
@@ -140,7 +141,7 @@ func TestLearnLoginLimits(t *testing.T) {
 	for _, tok := range []string{"old", "X"} {
 		e.swapBlob(tok, keyA, false)
 		for range 3 {
-			e.a.learnLogin(context.Background())
+			e.a.learnLogin(context.Background(), false)
 		}
 		if api.profileCalls != 1 {
 			t.Errorf("%s: asked %d times", tok, api.profileCalls)
@@ -232,16 +233,17 @@ func TestCutOffSwitchIsRemembered(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			e := newSwitchEnv(t)
 			before := time.Now()
+			var cutOff state.State
 			e.a.swap = func(kc keychain.Keychain, from, to state.AccountKey, acct map[string]any) error {
-				if err := codeauth.Swap(kc, from, to, acct); err != nil {
-					t.Fatal(err)
-				}
-				return errors.New("killed") // nothing after the swap runs
+				cutOff = e.state(t)
+				return codeauth.Swap(kc, from, to, acct)
 			}
-			if err := e.a.SwitchCode(context.Background(), keyB); err == nil {
-				t.Fatal("not cut off")
+			if err := e.a.SwitchCode(context.Background(), keyB); err != nil {
+				t.Fatal(err)
 			}
-			e.a.swap = nil
+			if err := e.a.Store.SaveState(cutOff); err != nil { // as if nothing after the swap had run
+				t.Fatal(err)
+			}
 			if err := next(e); err != nil {
 				t.Fatal(err)
 			}
@@ -256,8 +258,7 @@ func TestCutOffSwitchIsRemembered(t *testing.T) {
 	}
 }
 
-// A switch that failed is over once the daemon sees Claude Code still on the old account, and a /login by hand is
-// no switch: neither sets LastSwitch.
+// A switch that failed is over at once, daemon or not, and a /login by hand is no switch: neither sets LastSwitch.
 func TestFailedSwitchLeavesNoTrace(t *testing.T) {
 	e := newSwitchEnv(t)
 	e.a.swap = func(keychain.Keychain, state.AccountKey, state.AccountKey, map[string]any) error {
@@ -275,4 +276,190 @@ func TestFailedSwitchLeavesNoTrace(t *testing.T) {
 	if st := e.state(t); *st.ActiveCode != keyB || !st.LastSwitch.IsZero() || st.PendingDesktop != nil {
 		t.Fatalf("state = %+v", st)
 	}
+}
+
+// The server says Claude Code's login is an account baton doesn't manage, while ~/.claude.json names A again: the
+// switch is refused, and no saved login is touched.
+func TestSwitchRefusesALoginTheServerSaysIsSomeoneElses(t *testing.T) {
+	for _, auto := range []bool{false, true} {
+		for _, ticks := range []int{0, 3} {
+			t.Run(fmt.Sprintf("auto=%v ticks=%d", auto, ticks), func(t *testing.T) {
+				e := newSwitchEnv(t)
+				x := state.AccountKey{AccountUUID: "acct-x", OrgUUID: "org-x"}
+				api := &fakeAPI{usage: map[string]int{"at-X": 10, "at-B": 10}, owner: map[string]state.AccountKey{"at-X": x}, refresh: 200}
+				api.serve(t, e)
+				savedA := e.savedLogin(t, "A", keyA)
+				e.swapBlob("X", x, false)
+				for range ticks {
+					e.a.Tick(context.Background())
+				}
+				var from *autoFrom
+				if auto {
+					from = &autoFrom{keyA, e.state(t).LastSwitch}
+				}
+				err := e.a.switchCode(context.Background(), keyB, from)
+				if !errors.Is(err, codeauth.ErrForeignLogin) || !strings.Contains(err.Error(), "/login") {
+					t.Errorf("err = %v", err)
+				}
+				if a, b := e.savedRT(t, keyA), e.savedRT(t, keyB); a != savedA || b != "rt-B" {
+					t.Errorf("saved A %s, B %s", a, b)
+				}
+				if c, _ := codeauth.UnknownLogin(e.kc); c.RefreshToken != "rt-X" || e.configAcct() != acctA {
+					t.Errorf("Claude Code's login changed: %s, ~/.claude.json %s", c.RefreshToken, e.configAcct())
+				}
+				if api.profileCalls != 1 || e.state(t).Switching != nil {
+					t.Errorf("asked %d times, state %+v", api.profileCalls, e.state(t))
+				}
+			})
+		}
+	}
+}
+
+// savedLogin saves a login without ids for k and returns its refresh token.
+func (e *switchEnv) savedLogin(t *testing.T, token string, k state.AccountKey) string {
+	t.Helper()
+	if err := e.kc.Set("baton", k.AccountUUID+":"+k.OrgUUID+":code", []byte(credsJSON(token, hour()))); err != nil {
+		t.Fatal(err)
+	}
+	return e.savedRT(t, k)
+}
+
+// lockedKeychain refuses the next n writes to baton's own items.
+type lockedKeychain struct {
+	keychain.Keychain
+	n int
+}
+
+func (k *lockedKeychain) Set(service, account string, b []byte) error {
+	if service == "baton" && k.n > 0 {
+		k.n--
+		return errors.New("keychain locked")
+	}
+	return k.Keychain.Set(service, account, b)
+}
+
+// One refused Keychain write must not make baton forget whose the login is. The answer is kept and the save retried.
+func TestLearnedLoginSurvivesAFailedSave(t *testing.T) {
+	for _, ticks := range []int{0, 1, 4} {
+		t.Run(fmt.Sprintf("ticks=%d", ticks), func(t *testing.T) {
+			e := newSwitchEnv(t)
+			api := &fakeAPI{usage: map[string]int{"at-A": 20, "at-B9": 30}, owner: map[string]state.AccountKey{"at-B9": keyB}, refresh: 200}
+			api.serve(t, e)
+			e.swapBlob("A", keyA, false)
+			if err := e.a.SwitchCode(context.Background(), keyB); err != nil {
+				t.Fatal(err)
+			}
+			e.swapBlob("B9", keyB, false)
+			e.configBackToA(t)
+			e.a.KC = &lockedKeychain{e.kc, 1}
+			api.profileCalls = 0
+			for range ticks {
+				e.a.Tick(context.Background())
+			}
+			for _, to := range []state.AccountKey{keyB, keyA} {
+				if err := e.a.SwitchCode(context.Background(), to); err != nil {
+					t.Fatal(err)
+				}
+				if a, b := e.savedRT(t, keyA), e.savedRT(t, keyB); a != "rt-A" || (to == keyA && b != "rt-B9") || e.configAcct() != to.AccountUUID {
+					t.Fatalf("saved A %s, B %s, ~/.claude.json %s", a, b, e.configAcct())
+				}
+			}
+			if api.profileCalls != 1 || api.refreshCalls != 0 {
+				t.Errorf("asked %d times, refreshed %d times", api.profileCalls, api.refreshCalls)
+			}
+		})
+	}
+}
+
+// Claude Code put back a B login older than the one baton saved, next to a ~/.claude.json that names A. Neither A's
+// login nor B's newer one may be replaced by it.
+func TestOldLoginPutBackNeverReplacesTheNewerSavedOne(t *testing.T) {
+	for _, pending := range []bool{false, true} { // the newer one is saved, or still waits for the Keychain
+		t.Run(fmt.Sprintf("pending=%v", pending), func(t *testing.T) {
+			e := newSwitchEnv(t)
+			(&fakeAPI{owner: map[string]state.AccountKey{"at-old": keyB}}).serve(t, e)
+			e.savedLogin(t, "A", keyA)
+			newer := []byte(credsJSON("new", hour().Add(time.Hour)))
+			if pending {
+				tmp := keychain.NewFake()
+				tmp.Set("baton", acctB+":"+orgB+":code", newer)
+				c, err := codeauth.Load(tmp, keyB)
+				if err != nil {
+					t.Fatal(err)
+				}
+				e.a.unsaved = map[state.AccountKey]oauth.Creds{keyB: c}
+				markUnsaved(keyB)
+			} else {
+				e.kc.Set("baton", acctB+":"+orgB+":code", newer)
+			}
+			e.swapBlob("old", keyB, false)
+			if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+				t.Fatal(err)
+			}
+			if a, b := e.savedRT(t, keyA), e.savedRT(t, keyB); a != "rt-A" || b != "rt-new" {
+				t.Fatalf("saved A %s, B %s", a, b)
+			}
+			if live, err := codeauth.ReadLive(e.kc); err != nil || live.Key != keyA || live.Creds.RefreshToken != "rt-A" {
+				t.Fatalf("live %v, err %v", live.Key, err)
+			}
+		})
+	}
+}
+
+// Without an answer the ticks back off, and keep to Retry-After. A switch asks anyway unless the server said when.
+func TestLearnLoginBacksOff(t *testing.T) {
+	ask := func(t *testing.T, retryAfter string) (e *switchEnv, calls *int, now *time.Time) {
+		e = newSwitchEnv(t)
+		calls = new(int)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			*calls++
+			if retryAfter == "" {
+				w.WriteHeader(500)
+				return
+			}
+			w.Header().Set("Retry-After", retryAfter)
+			w.WriteHeader(429)
+		}))
+		t.Cleanup(srv.Close)
+		e.a.Client.HTTP, e.a.Client.APIBase, e.a.Client.TokenURL = srv.Client(), srv.URL, srv.URL
+		n := time.Now()
+		now = &n
+		e.a.now = func() time.Time { return *now }
+		e.swapBlob("A7", keyA, false)
+		return e, calls, now
+	}
+	t.Run("failing", func(t *testing.T) {
+		e, calls, now := ask(t, "")
+		for range 11 { // minutes 0 to 10: asked at 0, 2 and 6
+			e.a.learnLogin(context.Background(), false)
+			*now = now.Add(time.Minute)
+		}
+		if *calls != 3 {
+			t.Errorf("asked %d times in 10 minutes", *calls)
+		}
+		e.a.learnLogin(context.Background(), true)
+		if *calls != 4 {
+			t.Error("a switch didn't ask")
+		}
+		e.swapBlob("A8", keyA, false)
+		e.a.learnLogin(context.Background(), false)
+		if *calls != 5 {
+			t.Error("a new token waited for the old one's backoff")
+		}
+	})
+	t.Run("rate limited", func(t *testing.T) {
+		e, calls, now := ask(t, "600")
+		for range 10 {
+			e.a.learnLogin(context.Background(), false)
+			e.a.learnLogin(context.Background(), true)
+			*now = now.Add(time.Minute)
+		}
+		if *calls != 1 {
+			t.Errorf("asked %d times before Retry-After", *calls)
+		}
+		e.a.learnLogin(context.Background(), false)
+		if *calls != 2 {
+			t.Error("not asked again after Retry-After")
+		}
+	})
 }

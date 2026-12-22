@@ -157,7 +157,7 @@ type pollResult struct {
 // Tick is one poll: fresh usage for every enabled account that is due, then the auto-switch decision and a
 // Desktop attempt.
 func (a *App) Tick(ctx context.Context) error {
-	a.learnLogin(ctx)
+	a.learnLogin(ctx, false)
 	a.followLive()
 	accts, err := a.Store.Accounts()
 	if err != nil {
@@ -208,24 +208,30 @@ func (a *App) Tick(ctx context.Context) error {
 // learnTimeout bounds learnLogin's request, so a switch never waits long for it.
 const learnTimeout = 10 * time.Second
 
+// learnedLogin is what the server said about a login that doesn't name its account, in memory only.
+type learnedLogin struct {
+	token   string           // the login's refresh token
+	owner   state.AccountKey // zero while there is no answer
+	until   time.Time        // no answer: a tick doesn't ask again before this
+	limited bool             // until is the server's own Retry-After, so a switch keeps to it too
+	backoff time.Duration    // last wait without Retry-After
+}
+
 // learnLogin keeps the saved copy of Claude Code's login up to date when the login doesn't name its account, as with
 // some Claude Code versions. baton then knows it only by the refresh token it saved, and Claude Code replaces that
 // token on every refresh: with a stale ~/.claude.json on top, the login would be filed under the wrong account and
-// overwrite that account's own. So the server is asked, once per token, whose it is. Without an answer
-// ~/.claude.json is believed.
-func (a *App) learnLogin(ctx context.Context) {
+// overwrite that account's own. So the server is asked whose it is, until it answers, and the answer is kept for
+// readLive. Without one ~/.claude.json is believed, so a switch (switching set) doesn't wait out a tick's backoff.
+func (a *App) learnLogin(ctx context.Context, switching bool) {
 	c, unknown := codeauth.UnknownLogin(a.KC)
-	a.mu.Lock()
-	asked := a.askedLogin == c.RefreshToken
-	a.mu.Unlock()
-	if !unknown || asked || c.ExpiresAt <= a.clock().UnixMilli() {
+	if !unknown {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, learnTimeout)
-	defer cancel()
-	_, acct, org, _, err := a.Client.Profile(ctx, c.AccessToken) // without the store lock: it can be slow
-	if err != nil || acct == "" || org == "" {
-		return
+	k := a.owner(c)
+	if k == (state.AccountKey{}) {
+		if k = a.askOwner(ctx, c, switching); k == (state.AccountKey{}) {
+			return
+		}
 	}
 	unlock, err := a.Store.Lock()
 	if err != nil {
@@ -236,22 +242,65 @@ func (a *App) learnLogin(ctx context.Context) {
 		return // switched or refreshed meanwhile
 	}
 	accts, err := a.Store.Accounts()
-	if err != nil {
-		return
-	}
-	a.mu.Lock()
-	a.askedLogin = c.RefreshToken
-	a.mu.Unlock()
-	k := state.AccountKey{AccountUUID: acct, OrgUUID: org}
-	if !slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key == k }) || hasUnsaved(k) {
+	if err != nil || !slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key == k }) || hasUnsaved(k) {
 		return
 	}
 	if saved, err := codeauth.Load(a.KC, k); err == nil && saved.ExpiresAt > c.ExpiresAt {
 		return // an old login put back: the saved one is newer
 	}
-	if err := codeauth.SaveTo(a.KC, k, c); err != nil {
+	if err := codeauth.SaveTo(a.KC, k, c); err != nil { // the next tick tries again
 		a.logf("account %s: save Claude Code's login: %v", k.AccountUUID, err)
 	}
+}
+
+// askOwner asks the server whose login c is and remembers the answer; zero without one. A failed request is repeated
+// after Retry-After, or else a backoff like the usage reads'.
+func (a *App) askOwner(ctx context.Context, c oauth.Creds, switching bool) state.AccountKey {
+	now := a.clock()
+	a.mu.Lock()
+	l := a.learned
+	a.mu.Unlock()
+	if l.token != c.RefreshToken {
+		l = learnedLogin{token: c.RefreshToken}
+	}
+	if c.ExpiresAt <= now.UnixMilli() || (now.Before(l.until) && (l.limited || !switching)) {
+		return state.AccountKey{}
+	}
+	ctx, cancel := context.WithTimeout(ctx, learnTimeout)
+	defer cancel()
+	_, acct, org, _, err := a.Client.Profile(ctx, c.AccessToken) // without the store lock: it can be slow
+	if err == nil && acct != "" && org != "" {
+		l = learnedLogin{token: c.RefreshToken, owner: state.AccountKey{AccountUUID: acct, OrgUUID: org}}
+	} else if rl, ok := errors.AsType[oauth.RateLimitedError](err); ok && rl.RetryAfter > 0 {
+		l.until, l.limited = now.Add(rl.RetryAfter), true
+	} else {
+		l.backoff = min(max(2*l.backoff, backoffFirst), backoffMax)
+		l.until, l.limited = now.Add(l.backoff), false
+	}
+	a.mu.Lock()
+	a.learned = l
+	a.mu.Unlock()
+	return l.owner
+}
+
+// owner is the account the server said login c belongs to; zero if it hasn't said.
+func (a *App) owner(c oauth.Creds) state.AccountKey {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if c.RefreshToken == "" || a.learned.token != c.RefreshToken {
+		return state.AccountKey{}
+	}
+	return a.learned.owner
+}
+
+// readLive is codeauth.ReadLive, except that a login the server said is another account's than ~/.claude.json names
+// is ErrForeignLogin too.
+func (a *App) readLive() (codeauth.Live, error) {
+	live, err := codeauth.ReadLive(a.KC)
+	if k := a.owner(live.Creds); err == nil && k != (state.AccountKey{}) && k != live.Key {
+		return codeauth.Live{Creds: live.Creds}, fmt.Errorf("%w: the server names another account than ~/.claude.json", codeauth.ErrForeignLogin)
+	}
+	return live, err
 }
 
 // followLive makes ActiveCode name the account Claude Code is really on. It finishes a switch that a crash cut
@@ -276,7 +325,7 @@ func (a *App) followLive() {
 		a.lastRecoverErr = fmt.Sprint(rerr)
 		return
 	}
-	live, err := codeauth.ReadLive(a.KC)
+	live, err := a.readLive()
 	if errors.Is(err, codeauth.ErrForeignLogin) {
 		live, err = a.fixClaudeJSON(err, true)
 	} else {
@@ -330,6 +379,11 @@ func (a *App) fixClaudeJSON(foreign error, daemon bool) (codeauth.Live, error) {
 	if err != nil {
 		return fail(err)
 	}
+	login, _ := codeauth.UnknownLogin(a.KC)
+	vouched := ""
+	if o := a.owner(login); o != (state.AccountKey{}) {
+		k, vouched = o, login.RefreshToken
+	}
 	c, _ := codeauth.ConfigKey() // unreadable or missing: zero, still a mismatch to repair
 	p := loginPair{k, c}
 	now := a.clock()
@@ -362,7 +416,7 @@ func (a *App) fixClaudeJSON(foreign error, daemon bool) (codeauth.Live, error) {
 	if k.AccountUUID == "" || len(match) != 1 { // none saved, or no organization to tell two apart
 		return fail(fmt.Errorf("%w; run claude, then /login", foreign))
 	}
-	wrote, err := codeauth.FixOAuthAccount(a.KC, accts[match[0]].OAuthAccount)
+	wrote, err := codeauth.FixOAuthAccount(a.KC, accts[match[0]].OAuthAccount, vouched)
 	if err != nil {
 		return fail(err)
 	}
@@ -377,7 +431,7 @@ func (a *App) fixClaudeJSON(foreign error, daemon bool) (codeauth.Live, error) {
 			a.loginFixes[p] = append(fixes, now)
 		}
 	}
-	live, err := codeauth.ReadLive(a.KC)
+	live, err := a.readLive()
 	if err != nil {
 		return fail(err)
 	}
@@ -443,7 +497,7 @@ func (a *App) poll(ctx context.Context, k state.AccountKey, active, unhealthy bo
 	r := pollResult{key: k}
 	var access string
 	if active {
-		live, err := codeauth.ReadLive(a.KC)
+		live, err := a.readLive()
 		if err != nil {
 			r.err = err
 			return r
@@ -528,9 +582,10 @@ func (a *App) refreshToken(ctx context.Context, k state.AccountKey, mayRefresh, 
 	// Logged out (no credential) is safe to refresh; any other read failure is not.
 	switch live, err := codeauth.ReadLive(a.KC); {
 	case errors.Is(err, keychain.ErrNotFound):
-	case live.Key == k, live.Creds.RefreshToken != "" && live.Creds.RefreshToken == cr.RefreshToken:
+	case live.Key == k, a.owner(live.Creds) == k, live.Creds.RefreshToken != "" && live.Creds.RefreshToken == cr.RefreshToken:
 		// The second test catches a switch cut off between the Keychain write and ~/.claude.json: the Keychain
-		// already holds k's token while ~/.claude.json still names the old account (ErrForeignLogin).
+		// already holds k's token while ~/.claude.json still names the old account (ErrForeignLogin). The one before
+		// it, k's login that learnLogin couldn't save yet.
 		if live.Creds.ExpiresAt > a.clock().UnixMilli() {
 			return live.Creds.AccessToken, nil
 		}

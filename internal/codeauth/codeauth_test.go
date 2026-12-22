@@ -625,7 +625,7 @@ func TestFixOAuthAccount(t *testing.T) {
 	t.Run("credential names want, claude.json is stale", func(t *testing.T) {
 		kc := setup(t, keyA)
 		kc.Set(codeServices[0], "tester", blobNaming(t, keyB))
-		wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com"))
+		wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com"), "")
 		if err != nil || !wrote {
 			t.Fatalf("wrote %v, err %v", wrote, err)
 		}
@@ -650,7 +650,7 @@ func TestFixOAuthAccount(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			kc := setup(t, keyA)
 			kc.Set(codeServices[0], "tester", blob(t))
-			if wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com")); err != nil || wrote {
+			if wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com"), ""); err != nil || wrote {
 				t.Fatalf("wrote %v, err %v", wrote, err)
 			}
 			if b, _ := os.ReadFile(os.Getenv("BATON_CLAUDE_JSON")); string(b) != claudeJSON(keyA) {
@@ -661,7 +661,7 @@ func TestFixOAuthAccount(t *testing.T) {
 	t.Run("credential names the account but no organization", func(t *testing.T) {
 		kc := setup(t, keyA)
 		kc.Set(codeServices[0], "tester", blobNaming(t, state.AccountKey{AccountUUID: keyB.AccountUUID}))
-		if wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com")); err != nil || !wrote {
+		if wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com"), ""); err != nil || !wrote {
 			t.Fatalf("wrote %v, err %v", wrote, err)
 		}
 	})
@@ -669,7 +669,7 @@ func TestFixOAuthAccount(t *testing.T) {
 		kc := setup(t, keyA)
 		kc.Set(codeServices[0], "tester", blobNaming(t, keyB))
 		os.WriteFile(filepath.Join(os.Getenv("BATON_CLAUDE_HOME"), ".credentials.json"), []byte(`{}`), 0o600)
-		if wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com")); !errors.Is(err, ErrPlaintextLogin) || wrote {
+		if wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com"), ""); !errors.Is(err, ErrPlaintextLogin) || wrote {
 			t.Fatalf("wrote %v, err %v", wrote, err)
 		}
 		if b, _ := os.ReadFile(os.Getenv("BATON_CLAUDE_JSON")); string(b) != claudeJSON(keyA) {
@@ -679,7 +679,7 @@ func TestFixOAuthAccount(t *testing.T) {
 	t.Run("already in step", func(t *testing.T) {
 		kc := setup(t, keyB)
 		kc.Set(codeServices[0], "tester", blobNaming(t, keyB))
-		if wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com")); err != nil || wrote {
+		if wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com"), ""); err != nil || wrote {
 			t.Fatalf("wrote %v, err %v", wrote, err)
 		}
 		if b, _ := os.ReadFile(os.Getenv("BATON_CLAUDE_JSON")); string(b) != claudeJSON(keyB) {
