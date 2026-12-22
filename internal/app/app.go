@@ -31,6 +31,7 @@ type App struct {
 	updated        atomic.Bool  // an update is in place but baton couldn't restart into it; auto-update stops
 	offer          *state.AccountKey
 	wantChats      bool                             // the next menu build fetches chats; set by WantChats and OfferHandoff
+	chatsLoading   bool                             // MenuChats' fetch is running
 	notified       map[string]time.Time             // last time each notification text was shown
 	logger         *log.Logger                      // set by LogToFile; nil means no log
 	unsaved        map[state.AccountKey]oauth.Creds // refreshed logins whose Keychain save failed; retried first

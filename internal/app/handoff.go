@@ -23,6 +23,7 @@ const (
 	handoffListSize = 15
 	handoffBudget   = 150_000
 	chatCacheTTL    = 2 * time.Minute
+	chatListTimeout = 10 * time.Second
 )
 
 const notifyDedup = 10 * time.Minute
@@ -126,6 +127,8 @@ func (a *App) fetchChats(ctx context.Context, from state.AccountKey) ([]chats.Co
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, chatListTimeout) // from here: a Keychain prompt may have taken a while
+	defer cancel()
 	return c.Recent(ctx, handoffListSize)
 }
 
