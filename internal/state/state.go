@@ -63,8 +63,16 @@ type Usage struct {
 	ReadFailed bool `json:"readFailed,omitempty"`
 }
 
+// Switching is the Claude Code switch being made: saved before it starts, dropped with the save after it.
+type Switching struct {
+	To   AccountKey `json:"to"`
+	At   time.Time  `json:"at"`
+	Auto bool       `json:"auto,omitempty"`
+}
+
 type State struct {
 	ActiveCode            *AccountKey `json:"activeCode,omitempty"`
+	Switching             *Switching  `json:"switching,omitempty"` // still there later: baton died mid-switch, or the switch failed
 	ActiveDesktop         *AccountKey `json:"activeDesktop,omitempty"`
 	PendingDesktop        *AccountKey `json:"pendingDesktop,omitempty"`
 	PendingReason         string      `json:"pendingReason,omitempty"`

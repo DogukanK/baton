@@ -24,7 +24,7 @@ baton is a single Go binary. `baton daemon` hosts the menu bar item and the poll
 Everything lives in `~/.baton/` (mode 0700). Secrets live in the Keychain, never in these files.
 
 - `accounts.json`: email, account and org ids, alias, disabled flag
-- `state.json`: active account for Code and for Desktop, a pending Desktop switch, backoffs, the last update check and what it found, a failed auto-update, the version that last ran
+- `state.json`: active account for Code and for Desktop, a Claude Code switch in progress, a pending Desktop switch, backoffs, the last update check and what it found, a failed auto-update, the version that last ran
 - `update/`: a release download while it is checked; deleted right after
 - `usage.json`: last usage reading per account
 - `settings.json`: threshold, poll interval, idle time, and chat handoff, auto-continue and auto-update on or off
