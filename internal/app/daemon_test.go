@@ -1333,3 +1333,30 @@ func TestTick429ReplacesAnOldLoginError(t *testing.T) {
 		t.Fatalf("didn't switch to B, whose login works and whose window has reset: %+v", st)
 	}
 }
+
+func TestGoodReadingDropsALimitMarkFarAhead(t *testing.T) {
+	e := newSwitchEnv(t)
+	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 100, "at-B": 5}}
+	api.serve(t, e)
+	e.autoSwitch(t)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyB: {HitUntil: time.Now().Add(24*time.Hour + staleAfter)}}) // hit while the clock was a day ahead
+	e.tickAt(t, 0)
+	if st := e.state(t); *st.ActiveCode != keyB {
+		t.Fatalf("didn't switch to B at 5%%: %+v, usage %+v", st, e.usage(t)[keyB])
+	}
+}
+
+// The limit hook can run while a tick is reading usage: its mark then ends more than staleAfter after the tick began.
+func TestLimitHitDuringATickIsKept(t *testing.T) {
+	e := newSwitchEnv(t)
+	began := time.Now()
+	e.skew = 20 * time.Second
+	hit := began.Add(e.skew + staleAfter)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {HitUntil: hit}})
+	if _, err := e.a.saveReadings([]pollResult{{key: keyA, usage: state.Usage{FiveHour: &state.Window{Pct: 93}, FetchedAt: began}}}, began); err != nil {
+		t.Fatal(err)
+	}
+	if u := e.usage(t)[keyA]; !u.HitUntil.Equal(hit) {
+		t.Fatalf("the reading erased the limit mark: %+v", u)
+	}
+}

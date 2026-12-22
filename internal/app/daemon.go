@@ -635,8 +635,11 @@ func (a *App) saveReadings(rs []pollResult, now time.Time) (sick []state.Account
 			us[r.key] = u
 		default:
 			nu := r.usage
-			if old := us[r.key]; now.Before(old.HitUntil) {
-				nu.HitUntil = old.HitUntil // a fresh reading under 100% doesn't undo a limit Claude Code just hit
+			// A fresh reading under 100% doesn't undo a limit Claude Code just hit. A mark further ahead than LimitHit
+			// ever sets one was made while the clock was wrong. The clock is read here, not when the tick began, since
+			// the limit may have been hit in between.
+			if left := us[r.key].HitUntil.Sub(a.clock()); left > 0 && left <= staleAfter {
+				nu.HitUntil = us[r.key].HitUntil
 			}
 			us[r.key] = nu
 		}
