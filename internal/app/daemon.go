@@ -176,7 +176,10 @@ func (a *App) Tick(ctx context.Context) error {
 	var wg sync.WaitGroup
 	for i, x := range accts {
 		active := st.ActiveCode != nil && *st.ActiveCode == x.Key
-		if (x.Disabled && !active) || !x.HasCode { // the active account is read even if disabled: it may need leaving
+		// The active account is read even if disabled: it may need leaving. So is the one Desktop is on while an
+		// automatic Desktop switch waits for it to run out.
+		leaving := st.PendingDesktop != nil && !st.PendingManual && st.ActiveDesktop != nil && *st.ActiveDesktop == x.Key
+		if (x.Disabled && !active && !leaving) || !x.HasCode {
 			continue
 		}
 		if !a.due(x.Key, us[x.Key], active, now) {

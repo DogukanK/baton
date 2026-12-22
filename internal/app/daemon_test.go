@@ -1201,3 +1201,29 @@ func TestWarningNamesTheAccountAutoSwitchWouldPick(t *testing.T) {
 		t.Fatalf("notes = %q", e.notes)
 	}
 }
+
+// While an automatic Desktop switch waits for Desktop's account to run out, that account is read even if disabled.
+func TestTickReadsDisabledAccountDesktopIsLeaving(t *testing.T) {
+	e := newSwitchEnv(t)
+	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 97, "at-B": 10}}
+	api.serve(t, e)
+	e.autoSwitch(t)
+	e.kc.Set("baton", acctA+":"+orgA+":code", []byte(credsJSON(acctA, hour())))
+	if err := e.a.SetDisabledKey(keyA, true); err != nil {
+		t.Fatal(err)
+	}
+	e.tickAt(t, 0)
+	if st := e.state(t); *st.ActiveCode != keyB || st.PendingDesktop == nil || st.PendingReason != "account still has room" {
+		t.Fatalf("state = %+v", st)
+	}
+	api.set(func() { api.usage["at-"+acctA] = 100 })
+	e.tickAt(t, usageEvery)
+	if st := e.state(t); st.PendingDesktop != nil || *st.ActiveDesktop != keyB {
+		t.Fatalf("Desktop didn't follow once its account ran out: %+v", st)
+	}
+	n := api.count("at-" + acctA)
+	e.tickAt(t, 2*usageEvery)
+	if api.count("at-"+acctA) != n {
+		t.Fatal("a disabled account nothing waits for was read")
+	}
+}
