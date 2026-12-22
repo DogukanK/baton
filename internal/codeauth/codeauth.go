@@ -58,6 +58,9 @@ func readBlob(kc keychain.Keychain) (service string, raw []byte, blob map[string
 			return "", nil, nil, err
 		}
 		if err = json.Unmarshal(raw, &blob); err != nil {
+			if s == "Claude Code" { // a Console API key is stored raw under this name: no subscription login
+				continue
+			}
 			return "", nil, nil, errors.New("Claude Code credential is not valid JSON")
 		}
 		return s, raw, blob, nil
@@ -136,6 +139,9 @@ func ReadLive(kc keychain.Keychain) (Live, error) {
 	_, _, blob, err := readBlob(kc)
 	if err != nil {
 		return Live{}, err
+	}
+	if b := blob["claudeAiOauth"]; len(b) == 0 || string(b) == "null" { // only MCP logins left: logged out
+		return Live{}, fmt.Errorf("Claude Code credential has no claudeAiOauth: %w", keychain.ErrNotFound)
 	}
 	c, err := credsFromRaw(blob["claudeAiOauth"])
 	if err != nil {

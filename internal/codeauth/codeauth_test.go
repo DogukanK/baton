@@ -687,3 +687,26 @@ func TestFixOAuthAccount(t *testing.T) {
 		}
 	})
 }
+
+// A Console API key is stored raw in the item "Claude Code"; it is no subscription login, like an item with only MCP
+// logins left. Both must read as logged out, not as a broken credential.
+func TestNoSubscriptionLoginIsNotFound(t *testing.T) {
+	for name, item := range map[string][2]string{
+		"Console API key": {"Claude Code", "sk-ant-api03-xyz"},
+		"only MCP logins": {codeServices[0], `{"mcpOAuth":{"x":1}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			kc := setup(t, keyA)
+			kc.Delete(codeServices[0], "tester")
+			kc.Set(item[0], "tester", []byte(item[1]))
+			if _, err := ReadLive(kc); !errors.Is(err, keychain.ErrNotFound) {
+				t.Fatalf("err = %v, want ErrNotFound", err)
+			}
+		})
+	}
+	kc := setup(t, keyA)
+	kc.Set(codeServices[0], "tester", []byte("broken"))
+	if _, err := ReadLive(kc); err == nil || errors.Is(err, keychain.ErrNotFound) {
+		t.Fatalf("broken credential: err = %v", err)
+	}
+}
