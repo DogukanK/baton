@@ -170,6 +170,9 @@ func run(args []string, jsonOut bool) error {
 		if s.PendingReason != "" {
 			fmt.Println("Pending:", s.PendingReason)
 		}
+		if s.DesktopPaused != "" {
+			fmt.Println(s.DesktopPaused)
+		}
 		if s.Update != "" {
 			fmt.Printf("Update:         baton %s is available (auto-update %s)\n", s.Update, onOff(s.AutoUpdate))
 		} else {

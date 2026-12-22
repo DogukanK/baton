@@ -339,6 +339,20 @@ func TestListAndFormat(t *testing.T) {
 	}
 }
 
+// While a failed check pauses Desktop switching, status says so instead of an old waiting reason, like the menu.
+func TestStatusSaysDesktopIsPaused(t *testing.T) {
+	e := newEnv(t)
+	e.a.Store.SaveState(state.State{PendingDesktop: &keyB, PendingReason: "you're active"})
+	if s, err := e.a.Status(); err != nil || s.PendingReason != "you're active" || s.DesktopPaused != "" {
+		t.Fatalf("Status = %+v %v", s, err)
+	}
+	e.a.updateState(func(s *state.State) { s.DesktopDisabled, s.DesktopDisabledReason = true, "Desktop config" })
+	s, err := e.a.Status()
+	if err != nil || s.PendingReason != "" || s.DesktopPaused != "Desktop switching paused: the Desktop config check failed. Run doctor." {
+		t.Fatalf("Status = %+v %v", s, err)
+	}
+}
+
 func TestAliasRules(t *testing.T) {
 	e := newEnv(t)
 	e.login(t, acctA, orgA, hour())
