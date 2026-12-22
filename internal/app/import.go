@@ -211,7 +211,7 @@ func (a *App) syncActiveCode() error {
 	if err != nil {
 		return err
 	}
-	st.ActiveCode = nil
+	st.ActiveCode, st.Switching = nil, nil
 	if slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key == live.Key }) {
 		st.ActiveCode = &live.Key
 	}

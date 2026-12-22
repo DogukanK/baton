@@ -81,6 +81,7 @@ var errMovedMeanwhile = errors.New("Claude Code was switched meanwhile")
 // switchCode is SwitchCode, or with auto set an automatic switch: that one goes ahead only if Claude Code is still
 // where auto saw it, and its Desktop switch waits for Desktop's account to run out.
 func (a *App) switchCode(ctx context.Context, to state.AccountKey, auto *autoFrom) error {
+	a.learnLogin(ctx, true)
 	unlock, err := a.Store.Lock()
 	if err != nil {
 		return err
@@ -118,7 +119,7 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 	if auto != nil && (*st.ActiveCode != auto.code || !st.LastSwitch.Equal(auto.lastSwitch)) {
 		return errMovedMeanwhile
 	}
-	if auto == nil { // an automatic switch leaves this to followLive, a tick earlier
+	if auto == nil { // an automatic switch leaves this to followLive, which repairs a mismatch once it outlasts a tick
 		if err := a.adoptCodeLogin(&st, accts); err != nil {
 			return err
 		}
@@ -136,6 +137,20 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 			return peopleErr{fmt.Sprintf("baton's menu bar app hasn't saved %s's latest login yet, so it won't switch to it. Try again in a minute; if it keeps happening, log in to that account in Claude Code and run baton add.", a.displayName(to)),
 				"account " + to.AccountUUID + "'s latest login isn't saved yet"}
 		}
+		// Pending for the account being left too: Swap keeps it if the live login is older.
+		if err := a.saveUnsavedLocked(*st.ActiveCode); err != nil {
+			return fmt.Errorf("baton couldn't save account %s's latest login to the Keychain, so it won't switch away from it yet. Try again in a minute. (%w)", st.ActiveCode.AccountUUID, err)
+		}
+		// Swap only knows what the Keychain and ~/.claude.json say. Going on would save this login over another account's.
+		if live, err := a.readLive(); errors.Is(err, codeauth.ErrForeignLogin) && a.owner(live.Creds) != (state.AccountKey{}) {
+			return fmt.Errorf("%w than ~/.claude.json says, so baton didn't switch. Run claude, then /login, then baton add.", codeauth.ErrForeignLogin)
+		}
+		// Saved first, so a baton that dies after the swap still knows it switched.
+		before := st.Switching
+		st.Switching = &state.Switching{To: to, At: time.Now(), Auto: auto != nil}
+		if err := a.Store.SaveState(st); err != nil {
+			return err
+		}
 		// Swap re-sends a signal it held as it returns; keep holding until state.json names the new account.
 		release := codeauth.HoldSignals()
 		defer release()
@@ -144,24 +159,57 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 			swap = codeauth.Swap
 		}
 		err := swap(a.KC, *st.ActiveCode, to, target.OAuthAccount)
-		if errors.Is(err, codeauth.ErrSwapInterrupted) {
-			return errors.Join(errSwapped, err)
-		}
 		if err != nil && !errors.Is(err, codeauth.ErrJournalCleanup) { // a leftover journal is cleared by the next Recover
+			// Nothing moved, unless this swap is unfinished or ~/.claude.json says it got there: then followLive
+			// finds out. Else a /login to that account later would pass for this switch.
+			unfinished, pending := codeauth.SwapTarget()
+			if on, _ := codeauth.ConfigKey(); on != to && (!pending || unfinished != to) {
+				if st.Switching = before; !pending {
+					st.Switching = nil
+				}
+				err = errors.Join(err, a.Store.SaveState(st))
+			}
+			if errors.Is(err, codeauth.ErrSwapInterrupted) {
+				return errors.Join(errSwapped, err)
+			}
 			return err
 		}
 		a.forgetUnsaved(*st.ActiveCode, to) // Swap saved from's live login and installed to's: anything pending is older
 		a.logf("switched Claude Code from %s to %s", st.ActiveCode.AccountUUID, to.AccountUUID)
 		*from = st.ActiveCode
-		st.ActiveCode, st.LastSwitch = &to, time.Now()
+		st.ActiveCode, st.LastSwitch, st.Switching = &to, time.Now(), nil
 		st.NotifiedAllExhausted = false
 	}
+	desktopFollows(&st, accts, target, auto != nil)
+	return a.Store.SaveState(st)
+}
+
+// follow makes st name k as the account Claude Code is on, and reports whether that changed st. When k is where a
+// cut-off switch was going, the switch is recorded like a finished one. An account baton has no login for changes
+// nothing. The caller holds the store lock and saves st.
+func follow(st *state.State, accts []state.Account, k state.AccountKey) bool {
+	i := slices.IndexFunc(accts, func(x state.Account) bool { return x.Key == k && x.HasCode })
+	sw := st.Switching
+	if i < 0 || (sw == nil && st.ActiveCode != nil && *st.ActiveCode == k) {
+		return false
+	}
+	st.ActiveCode, st.Switching = &k, nil
+	if sw != nil && sw.To == k {
+		st.LastSwitch, st.NotifiedAllExhausted = sw.At, false
+		desktopFollows(st, accts, accts[i], sw.Auto)
+	}
+	return true
+}
+
+// desktopFollows marks Desktop to follow Claude Code to target, unless it is there already or isn't used.
+func desktopFollows(st *state.State, accts []state.Account, target state.Account, auto bool) {
+	to := target.Key
 	if st.DesktopDisabled {
 		if st.PendingDesktop != nil && *st.PendingDesktop != to { // it must not go through once the pause ends
 			st.ClearPending()
 		}
 	} else {
-		adoptDesktop(&st, accts)
+		adoptDesktop(st, accts)
 		cur, cerr := desktop.CurrentAccountUUID()
 		half := st.DesktopHalfRestored                                      // also when the restore got done and baton died: TryDesktop finishes the switch
 		used := st.ActiveDesktop != nil || cur != "" || cerr != nil || half // unreadable config: let TryDesktop report it
@@ -175,12 +223,11 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 				st.PendingSince, st.PendingManual, st.NoticeSince = time.Now(), false, time.Time{}
 			}
 			st.PendingDesktop, st.PendingReason = &to, ""
-			st.PendingManual = st.PendingManual || auto == nil
+			st.PendingManual = st.PendingManual || !auto
 		default:
 			st.ClearPending()
 		}
 	}
-	return a.Store.SaveState(st)
 }
 
 // adoptDesktop sets st.ActiveDesktop to the saved account Desktop is really on, when the user signed it in by hand,
@@ -222,28 +269,32 @@ func (a *App) followDesktop() {
 	a.logf("Claude Desktop is on account %s: baton follows it", st.ActiveDesktop.AccountUUID)
 }
 
-// adoptCodeLogin sets st.ActiveCode to the saved account Claude Code is really on, for a switch the user asks for
-// after a /login that no daemon tick has followed yet. A ~/.claude.json left behind the Keychain login is put right
-// first when it can be. A login that belongs to no saved account is an error: replacing it would lose it. When the
+// adoptCodeLogin does followLive's part for a switch the user asks for, since the daemon may not be running: it
+// finishes a cut-off switch, puts a ~/.claude.json left behind the Keychain login right, and starts from the account
+// Claude Code is really on. A login that belongs to no saved account is an error: replacing it would lose it. When the
 // login can't be read, st stays as it is and Swap reports why. The caller holds the store lock and saves st.
 func (a *App) adoptCodeLogin(st *state.State, accts []state.Account) error {
 	if codeauth.Recover(a.KC) != nil {
 		return nil
 	}
-	live, err := codeauth.ReadLive(a.KC)
+	live, err := a.readLive()
 	if errors.Is(err, codeauth.ErrForeignLogin) {
 		if live, err = a.fixClaudeJSON(err, false); err != nil {
 			return fmt.Errorf("%w. Run baton add after that, then switch again.", err)
 		}
 	}
-	switch {
-	case err != nil || live.Key == *st.ActiveCode:
+	if err != nil {
 		return nil
-	case !slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key == live.Key && x.HasCode }):
+	}
+	if !slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key == live.Key && x.HasCode }) {
+		if live.Key == *st.ActiveCode {
+			return nil
+		}
 		return fmt.Errorf("%w that isn't saved in baton. Run baton add to save it, then switch again.", codeauth.ErrForeignLogin)
 	}
-	a.logf("Claude Code is on account %s: baton follows it", live.Key.AccountUUID)
-	st.ActiveCode = &live.Key
+	if was := *st.ActiveCode; follow(st, accts, live.Key) && was != live.Key {
+		a.logf("Claude Code is on account %s: baton follows it", live.Key.AccountUUID)
+	}
 	return nil
 }
 

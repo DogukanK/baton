@@ -79,7 +79,7 @@ Every update gets the same checks as a download: signed by baton's Developer ID 
 2. baton menu > **Add the account Claude Code is logged in to**, or `baton add`.
 3. Log in to both with your second account and add it the same way.
 
-Used claude-swap before? Pick **Import from claude-swap**, or run `baton import --disable-others`.
+Used claude-swap before? Pick **Import from claude-swap**, or quit baton from its menu and run `baton import --disable-others`.
 
 macOS asks for Keychain access twice, for **Claude Code-credentials** and **Claude Safe Storage**. Click **Always Allow** on both.
 
@@ -93,7 +93,7 @@ macOS asks for Keychain access twice, for **Claude Code-credentials** and **Clau
 | **Running work** | sessions pick up the new account within about 30 s | Code tab sessions are copied to every account |
 | **Chats** | `claude --resume` finds every session on any account | Chat history stays per account. Optional handoff copies a chat over |
 
-**When it switches.** Every minute baton reads each account's 5-hour and 7-day usage. When the active account reaches the switch point (95% by default), it moves to the account with the most room. If Claude Code hits a limit first, its `StopFailure` hook tells baton at once.
+**When it switches.** Every 3 minutes baton reads each account's 5-hour and 7-day usage, and every minute for the active account once it is at 80%. When the active account reaches the switch point (95% by default), it moves to the account with the most room. If Claude Code hits a limit first, its `StopFailure` hook tells baton at once.
 
 **Before it switches,** at 10 points under the switch point, baton tells you where it will go. **When everything is full,** it tells you once, with the earliest reset time, and again when an account has room. A Claude Code session that stopped at the limit goes on when you send it any message. Turn on [auto-continue](#auto-continue-optional) and it goes on by itself once baton has switched.
 
@@ -131,7 +131,7 @@ Desktop's Chat tab history lives on Anthropic's servers, per account. Turn on **
 |---|---|---|
 | Switch at | 95% | **Settings > Switch at**: 80, 90, 95, 98 or **Custom**, or `baton config threshold 85` |
 | Next account | most room | **Settings > Next account**: the one with the most room, or the next one in order. `baton config strategy order` |
-| Account names | email | account row > **Rename…**, or `baton alias 1 main` |
+| Account names | the part of the email before the @, or the whole email when two accounts would look the same | account row > **Rename…**, or `baton alias 1 main` |
 | Account order | order added | `baton order backup main` puts backup first |
 | Auto-switch | on | **Auto-switch** in the menu, or `baton config autoswitch off`. Manual switching always works |
 | Chat handoff | off | **Settings > Chat handoff (unofficial)**, or `baton config handoff on` |
@@ -153,7 +153,7 @@ Desktop's Chat tab history lives on Anthropic's servers, per account. Turn on **
 | `baton config [threshold <20-100> \| strategy best\|order \| autoswitch on\|off \| handoff on\|off \| autocontinue on\|off \| autoupdate on\|off]` | show or change settings |
 | `baton order <account>...` | renumber accounts, the ones named first |
 | `baton doctor` | check everything baton relies on |
-| `baton import [--disable-others]` | bring in accounts from claude-swap |
+| `baton import [--disable-others]` | bring in accounts from claude-swap (quit baton from its menu first) |
 | `baton statusline` / `baton hook [--resume]` | for Claude Code's status line and `StopFailure` hook, see below |
 | `baton install` / `uninstall [--purge]` | start at login, or stop |
 
@@ -195,7 +195,7 @@ and add a second hook next to `baton hook`:
 { "type": "command", "command": "baton hook --resume", "asyncRewake": true, "timeout": 300 }
 ```
 
-The `--resume` hook waits in the background, up to 4 minutes, for the switch. When baton has moved Claude Code to an account with room, it wakes the stopped session and tells it to continue the task. It wakes a session once per switch, so a second limit right after can't loop, and does nothing when no account has room. `baton config autocontinue off`, or **Settings > Continue after a switch**, turns it off again; the hook then does nothing.
+The `--resume` hook waits in the background, up to 4 minutes, for the switch. When baton has moved Claude Code to an account with room, it gives Claude Code about 35 seconds to pick up the new account, then wakes the stopped session and tells it to continue the task. It wakes a session once per switch, so a second limit right after can't loop, and does nothing when no account has room. `baton config autocontinue off`, or **Settings > Continue after a switch**, turns it off again; the hook then does nothing.
 
 <details>
 <summary><b>Run your own script on a switch</b></summary>
