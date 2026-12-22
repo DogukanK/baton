@@ -81,6 +81,9 @@ func (a *App) RunDaemon(ctx context.Context, fe Frontend) error {
 		a.logf("prune old chat transcripts: %v", err)
 	}
 	ctx, cancel := context.WithCancel(ctx)
+	a.busy.Lock()
+	a.quit = ctx
+	a.busy.Unlock()
 	go a.loop(ctx, fe.Refresh)
 	fe.Run(ctx)
 	cancel()
@@ -97,13 +100,18 @@ var errQuitting = errors.New("baton is quitting")
 
 // Work runs f, which Quit must not cut off halfway: RunDaemon returns only once f has. f must not touch the menu,
 // wait for the user or call Work again. Once baton is quitting, f doesn't run and Work returns an error.
+// An error from an f that baton quit under is logged here: the process may be gone before the caller could report it.
 func (a *App) Work(f func() error) error {
 	a.busy.RLock()
 	defer a.busy.RUnlock()
 	if a.quitting {
 		return errQuitting
 	}
-	return f()
+	err := f()
+	if err != nil && a.quit != nil && a.quit.Err() != nil {
+		a.logf("while quitting: %s", logText(err))
+	}
+	return err
 }
 
 // checkDesktop runs the doctor's Desktop checks at daemon start and before every Desktop switch: a failure
@@ -826,13 +834,17 @@ type peopleErr struct{ text, logText string }
 
 func (e peopleErr) Error() string { return e.text }
 
+// logText is err as baton.log may have it.
+func logText(err error) string {
+	if pe := (peopleErr{}); errors.As(err, &pe) {
+		return pe.logText
+	}
+	return err.Error()
+}
+
 // Report logs a failed menu action and tells the user; the error texts are written for people.
 func (a *App) Report(action string, err error) {
-	logged := err.Error()
-	if pe := (peopleErr{}); errors.As(err, &pe) {
-		logged = pe.logText
-	}
-	a.logf("%s: %s", action, logged)
+	a.logf("%s: %s", action, logText(err))
 	a.tell(err.Error())
 }
 

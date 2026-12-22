@@ -280,8 +280,9 @@ func (m *Menu) addQuit() {
 	}()
 }
 
-// on runs f in its own goroutine for each click, reports a failure, then rebuilds the menu. Quit doesn't wait for f,
-// so an f that must not be cut off (a switch) goes through App.Work; one that waits for the user must not.
+// on runs f in its own goroutine for each click, reports a failure (App.Work logs one that comes after Quit), then
+// rebuilds the menu. Quit doesn't wait for f, so an f that must not be cut off (a switch) goes through App.Work; one
+// that waits for the user must not.
 // The listener ends when the next rebuild removes the item (systray closes ClickedCh).
 func (m *Menu) on(item *systray.MenuItem, action string, f func() error) {
 	go func() {
