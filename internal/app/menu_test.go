@@ -2,6 +2,9 @@ package app
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -69,12 +72,24 @@ func TestHandoffSourcePrefersOfferThenNewestSnapshot(t *testing.T) {
 func TestMenuChatsFetchesOnlyWhenAsked(t *testing.T) {
 	e := newHandoffEnv(t)
 	ctx := context.Background()
-	if convs, ok, err := e.a.MenuChats(ctx, e.key); ok || convs != nil || err != nil || e.hits.Load() != 0 {
-		t.Fatalf("fetched without being asked: %v %v %v, %d hits", convs, ok, err, e.hits.Load())
+	done := make(chan struct{}, 1)
+	menuChats := func() ([]chats.Conversation, ChatsState, error) {
+		return e.a.MenuChats(e.key, func() { done <- struct{}{} })
+	}
+	loaded := func() ([]chats.Conversation, ChatsState, error) { // a build that starts a fetch, then the one after it
+		t.Helper()
+		if _, st, err := menuChats(); st != ChatsLoading || err != nil {
+			t.Fatalf("asked: %v %v", st, err)
+		}
+		<-done
+		return menuChats()
+	}
+	if convs, st, err := menuChats(); st != ChatsNone || convs != nil || err != nil || e.hits.Load() != 0 {
+		t.Fatalf("fetched without being asked: %v %v %v, %d hits", convs, st, err, e.hits.Load())
 	}
 	e.a.WantChats() // "Load recent chats"
-	if convs, ok, err := e.a.MenuChats(ctx, e.key); !ok || err != nil || len(convs) != 1 {
-		t.Fatalf("asked: %v %v %v", convs, ok, err)
+	if convs, st, err := loaded(); st != ChatsLoaded || err != nil || len(convs) != 1 {
+		t.Fatalf("asked: %v %v %v", convs, st, err)
 	}
 	hits := e.hits.Load()
 	age := func(d time.Duration) { // pretend the last fetch happened d ago
@@ -85,16 +100,16 @@ func TestMenuChatsFetchesOnlyWhenAsked(t *testing.T) {
 		e.a.mu.Unlock()
 	}
 	age(5 * time.Minute)
-	if convs, ok, _ := e.a.MenuChats(ctx, e.key); !ok || len(convs) != 1 || e.hits.Load() != hits {
+	if convs, st, _ := menuChats(); st != ChatsLoaded || len(convs) != 1 || e.hits.Load() != hits {
 		t.Fatal("the loaded list should show without a refetch")
 	}
 	age(11 * time.Minute)
-	if _, ok, _ := e.a.MenuChats(ctx, e.key); ok || e.hits.Load() != hits {
+	if _, st, _ := menuChats(); st != ChatsNone || e.hits.Load() != hits {
 		t.Fatal("an old list should go away, not be refetched")
 	}
 	e.a.OfferHandoff(e.key) // after a Desktop switch
-	if _, ok, err := e.a.MenuChats(ctx, e.key); !ok || err != nil {
-		t.Fatalf("offer: %v %v", ok, err)
+	if _, st, err := loaded(); st != ChatsLoaded || err != nil {
+		t.Fatalf("offer: %v %v", st, err)
 	}
 	hits = e.hits.Load()
 
@@ -108,4 +123,88 @@ func TestMenuChatsFetchesOnlyWhenAsked(t *testing.T) {
 	if _, err := e.a.RecentChats(ctx, e.key); err == nil || e.hits.Load() != hits {
 		t.Fatal("cached error not returned")
 	}
+}
+
+// promptKC is a Keychain whose Desktop cookie key sits behind a macOS prompt until answered.
+type promptKC struct {
+	keychain.Keychain
+	asked    atomic.Int32
+	answered chan struct{}
+}
+
+func (k *promptKC) Get(service, account string) ([]byte, error) {
+	if service == "Claude Safe Storage" {
+		k.asked.Add(1)
+		<-k.answered
+	}
+	return k.Keychain.Get(service, account)
+}
+
+func TestMenuChatsDoesNotWaitForAKeychainPrompt(t *testing.T) {
+	e := newHandoffEnv(t)
+	kc := &promptKC{Keychain: e.a.KC, answered: make(chan struct{})}
+	e.a.KC = kc
+	done := make(chan struct{}, 1)
+	build := func() ChatsState {
+		t.Helper()
+		got := make(chan ChatsState, 1)
+		go func() {
+			_, st, _ := e.a.MenuChats(e.key, func() { done <- struct{}{} })
+			got <- st
+		}()
+		select {
+		case st := <-got:
+			return st
+		case <-time.After(5 * time.Second):
+			t.Fatal("the menu waits for the prompt")
+			return 0
+		}
+	}
+	for range 3 { // later ticks, and a second click, while the prompt is open
+		e.a.WantChats()
+		if st := build(); st != ChatsLoading {
+			t.Fatalf("state %v while the prompt is open", st)
+		}
+	}
+	close(kc.answered)
+	<-done
+	if n := kc.asked.Load(); n != 1 {
+		t.Fatalf("%d prompts", n)
+	}
+	build() // the click made meanwhile is served from the cache
+	<-done
+	if st := build(); st != ChatsLoaded {
+		t.Fatalf("state %v after the answer", st)
+	}
+}
+
+func TestMenuChatsShowsATimeoutAndRetriesAtOnce(t *testing.T) {
+	e := newHandoffEnv(t)
+	slow := e.a.chatClient
+	e.a.chatClient = func(c map[string]string) *chats.Client {
+		cl := slow(c)
+		cl.HTTP = &http.Client{Transport: timeoutTransport{}}
+		return cl
+	}
+	done := make(chan struct{}, 1)
+	load := func() (ChatsState, error) {
+		e.a.WantChats()
+		e.a.MenuChats(e.key, func() { done <- struct{}{} })
+		<-done
+		_, st, err := e.a.MenuChats(e.key, nil)
+		return st, err
+	}
+	if st, err := load(); st != ChatsLoaded || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("after a timeout: %v %v", st, err)
+	}
+	e.a.chatClient = slow
+	if st, err := load(); st != ChatsLoaded || err != nil {
+		t.Fatalf("retry: %v %v", st, err)
+	}
+}
+
+type timeoutTransport struct{}
+
+func (timeoutTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, context.DeadlineExceeded
 }

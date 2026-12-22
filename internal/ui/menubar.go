@@ -28,8 +28,8 @@ var noIcon = []byte{0}
 type Menu struct {
 	a     *app.App
 	ctx   context.Context // Run's: ends when baton quits
-	mu    sync.Mutex // one rebuild at a time
-	built bool       // a full menu is showing; guarded by mu
+	mu    sync.Mutex      // one rebuild at a time
+	built bool            // a full menu is showing; guarded by mu
 	ready atomic.Bool
 }
 
@@ -69,15 +69,12 @@ func (m *Menu) Refresh() {
 		m.addQuit()
 		return
 	}
-	// fetched before the reset, so the menu is never empty while claude.ai answers
 	src, hasSrc := m.a.HandoffSource()
 	var convs []chats.Conversation
 	var chatErr error
-	chatsShown := false
+	var chatsState app.ChatsState
 	if hasSrc {
-		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		convs, chatsShown, chatErr = m.a.MenuChats(cctx, src)
-		cancel()
+		convs, chatsState, chatErr = m.a.MenuChats(src, m.Refresh)
 	}
 
 	systray.ResetMenu()
@@ -179,7 +176,9 @@ func (m *Menu) Refresh() {
 	if hasSrc {
 		ho := systray.AddMenuItem("Continue a chat from "+srcName, "")
 		switch {
-		case !chatsShown:
+		case chatsState == app.ChatsLoading:
+			ho.AddSubMenuItem("Loading chats…", "").Disable()
+		case chatsState == app.ChatsNone:
 			m.on(ho.AddSubMenuItem("Load recent chats", ""), "load chats", func() error {
 				m.a.WantChats()
 				return nil
