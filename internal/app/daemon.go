@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -85,6 +86,9 @@ func (a *App) RunDaemon(ctx context.Context, fe Frontend) error {
 	fe.Run(ctx)
 	cancel()
 	<-done // a switch in progress finishes before the process exits
+	if err := a.saveAllUnsaved(); err != nil {
+		a.logf("quit: %v", err)
+	}
 	a.logf("daemon stopped")
 	return nil
 }
@@ -157,6 +161,7 @@ type pollResult struct {
 // Tick is one poll: fresh usage for every enabled account that is due, then the auto-switch decision and a
 // Desktop attempt.
 func (a *App) Tick(ctx context.Context) error {
+	a.learnLogin(ctx, false)
 	a.followLive()
 	a.followDesktop()
 	accts, err := a.Store.Accounts()
@@ -171,13 +176,16 @@ func (a *App) Tick(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	now := a.clock()
+	now := a.clock().Round(0) // wall clock only: the monotonic one stands still while the Mac sleeps, and waits must not
 	results := make([]pollResult, len(accts))
 	sem := make(chan struct{}, pollConcurrency)
 	var wg sync.WaitGroup
 	for i, x := range accts {
 		active := st.ActiveCode != nil && *st.ActiveCode == x.Key
-		if (x.Disabled && !active) || !x.HasCode { // the active account is read even if disabled: it may need leaving
+		// The active account is read even if disabled: it may need leaving. So is the one Desktop is on while an
+		// automatic Desktop switch waits for it to run out.
+		leaving := st.PendingDesktop != nil && !st.PendingManual && st.ActiveDesktop != nil && *st.ActiveDesktop == x.Key
+		if (x.Disabled && !active && !leaving) || !x.HasCode {
 			continue
 		}
 		if !a.due(x.Key, us[x.Key], active, now) {
@@ -205,6 +213,104 @@ func (a *App) Tick(ctx context.Context) error {
 	return a.autoSwitch(ctx)
 }
 
+// learnTimeout bounds learnLogin's request, so a switch never waits long for it.
+const learnTimeout = 10 * time.Second
+
+// learnedLogin is what the server said about a login that doesn't name its account, in memory only.
+type learnedLogin struct {
+	token   string           // the login's refresh token
+	owner   state.AccountKey // zero while there is no answer
+	until   time.Time        // no answer: a tick doesn't ask again before this
+	limited bool             // until is the server's own Retry-After, so a switch keeps to it too
+	backoff time.Duration    // last wait without Retry-After
+}
+
+// learnLogin keeps the saved copy of Claude Code's login up to date when the login doesn't name its account, as with
+// some Claude Code versions. baton then knows it only by the refresh token it saved, and Claude Code replaces that
+// token on every refresh: with a stale ~/.claude.json on top, the login would be filed under the wrong account and
+// overwrite that account's own. So the server is asked whose it is, until it answers, and the answer is kept for
+// readLive. Without one ~/.claude.json is believed, so a switch (switching set) doesn't wait out a tick's backoff.
+func (a *App) learnLogin(ctx context.Context, switching bool) {
+	c, unknown := codeauth.UnknownLogin(a.KC)
+	if !unknown {
+		return
+	}
+	k := a.owner(c)
+	if k == (state.AccountKey{}) {
+		if k = a.askOwner(ctx, c, switching); k == (state.AccountKey{}) {
+			return
+		}
+	}
+	unlock, err := a.Store.Lock()
+	if err != nil {
+		return
+	}
+	defer unlock()
+	if now, unknown := codeauth.UnknownLogin(a.KC); !unknown || now.RefreshToken != c.RefreshToken {
+		return // switched or refreshed meanwhile
+	}
+	accts, err := a.Store.Accounts()
+	if err != nil || !slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key == k }) || hasUnsaved(k) {
+		return
+	}
+	if saved, err := codeauth.Load(a.KC, k); err == nil && saved.ExpiresAt > c.ExpiresAt {
+		return // an old login put back: the saved one is newer
+	}
+	if err := codeauth.SaveTo(a.KC, k, c); err != nil { // the next tick tries again
+		a.logf("account %s: save Claude Code's login: %v", k.AccountUUID, err)
+	}
+}
+
+// askOwner asks the server whose login c is and remembers the answer; zero without one. A failed request is repeated
+// after Retry-After, or else a backoff like the usage reads'.
+func (a *App) askOwner(ctx context.Context, c oauth.Creds, switching bool) state.AccountKey {
+	now := a.clock()
+	a.mu.Lock()
+	l := a.learned
+	a.mu.Unlock()
+	if l.token != c.RefreshToken {
+		l = learnedLogin{token: c.RefreshToken}
+	}
+	if c.ExpiresAt <= now.UnixMilli() || (now.Before(l.until) && (l.limited || !switching)) {
+		return state.AccountKey{}
+	}
+	ctx, cancel := context.WithTimeout(ctx, learnTimeout)
+	defer cancel()
+	_, acct, org, _, err := a.Client.Profile(ctx, c.AccessToken) // without the store lock: it can be slow
+	if err == nil && acct != "" && org != "" {
+		l = learnedLogin{token: c.RefreshToken, owner: state.AccountKey{AccountUUID: acct, OrgUUID: org}}
+	} else if rl, ok := errors.AsType[oauth.RateLimitedError](err); ok && rl.RetryAfter > 0 {
+		l.until, l.limited = now.Add(rl.RetryAfter), true
+	} else {
+		l.backoff = min(max(2*l.backoff, backoffFirst), backoffMax)
+		l.until, l.limited = now.Add(l.backoff), false
+	}
+	a.mu.Lock()
+	a.learned = l
+	a.mu.Unlock()
+	return l.owner
+}
+
+// owner is the account the server said login c belongs to; zero if it hasn't said.
+func (a *App) owner(c oauth.Creds) state.AccountKey {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if c.RefreshToken == "" || a.learned.token != c.RefreshToken {
+		return state.AccountKey{}
+	}
+	return a.learned.owner
+}
+
+// readLive is codeauth.ReadLive, except that a login the server said is another account's than ~/.claude.json names
+// is ErrForeignLogin too.
+func (a *App) readLive() (codeauth.Live, error) {
+	live, err := codeauth.ReadLive(a.KC)
+	if k := a.owner(live.Creds); err == nil && k != (state.AccountKey{}) && k != live.Key {
+		return codeauth.Live{Creds: live.Creds}, fmt.Errorf("%w: the server names another account than ~/.claude.json", codeauth.ErrForeignLogin)
+	}
+	return live, err
+}
+
 // followLive makes ActiveCode name the account Claude Code is really on. It finishes a switch that a crash cut
 // off, and follows a /login the user ran inside Claude Code. Without it baton would refresh (rotate) the token
 // Claude Code holds, mark the wrong account full and fail every switch. An account baton doesn't know changes
@@ -227,7 +333,7 @@ func (a *App) followLive() {
 		a.lastRecoverErr = fmt.Sprint(rerr)
 		return
 	}
-	live, err := codeauth.ReadLive(a.KC)
+	live, err := a.readLive()
 	if errors.Is(err, codeauth.ErrForeignLogin) {
 		live, err = a.fixClaudeJSON(err, true)
 	} else {
@@ -237,20 +343,24 @@ func (a *App) followLive() {
 		return // logged out or unreadable: poll reports it
 	}
 	st, err := a.Store.State()
-	if err != nil || (st.ActiveCode != nil && *st.ActiveCode == live.Key) {
+	if err != nil {
 		return
 	}
 	accts, err := a.Store.Accounts()
-	if err != nil || !slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key == live.Key && x.HasCode }) {
+	if err != nil {
 		return
 	}
-	k := live.Key
-	st.ActiveCode = &k
+	was, k := st.ActiveCode, live.Key
+	if !follow(&st, accts, k) {
+		return
+	}
 	if err := a.Store.SaveState(st); err != nil {
 		a.logf("check Claude Code's login: %v", err)
 		return
 	}
-	a.logf("Claude Code is on account %s: baton follows it", k.AccountUUID)
+	if was == nil || *was != k { // else only a failed switch was dropped
+		a.logf("Claude Code is on account %s: baton follows it", k.AccountUUID)
+	}
 }
 
 // loginPair is a mismatch between the account Claude Code's Keychain login names and the one ~/.claude.json names.
@@ -276,6 +386,11 @@ func (a *App) fixClaudeJSON(foreign error, daemon bool) (codeauth.Live, error) {
 	k, err := codeauth.LoginKey(a.KC)
 	if err != nil {
 		return fail(err)
+	}
+	login, _ := codeauth.UnknownLogin(a.KC)
+	vouched := ""
+	if o := a.owner(login); o != (state.AccountKey{}) {
+		k, vouched = o, login.RefreshToken
 	}
 	c, _ := codeauth.ConfigKey() // unreadable or missing: zero, still a mismatch to repair
 	p := loginPair{k, c}
@@ -309,7 +424,7 @@ func (a *App) fixClaudeJSON(foreign error, daemon bool) (codeauth.Live, error) {
 	if k.AccountUUID == "" || len(match) != 1 { // none saved, or no organization to tell two apart
 		return fail(fmt.Errorf("%w; run claude, then /login", foreign))
 	}
-	wrote, err := codeauth.FixOAuthAccount(a.KC, accts[match[0]].OAuthAccount)
+	wrote, err := codeauth.FixOAuthAccount(a.KC, accts[match[0]].OAuthAccount, vouched)
 	if err != nil {
 		return fail(err)
 	}
@@ -324,7 +439,7 @@ func (a *App) fixClaudeJSON(foreign error, daemon bool) (codeauth.Live, error) {
 			a.loginFixes[p] = append(fixes, now)
 		}
 	}
-	live, err := codeauth.ReadLive(a.KC)
+	live, err := a.readLive()
 	if err != nil {
 		return fail(err)
 	}
@@ -346,6 +461,9 @@ func (a *App) due(k state.AccountKey, u state.Usage, active bool, now time.Time)
 	a.mu.Unlock()
 	if !ok {
 		f.at = u.FetchedAt
+	}
+	if now.Before(f.at) { // the clock moved back: these times say nothing any more
+		return true
 	}
 	every := usageEvery
 	if active && ((u.FiveHour != nil && u.FiveHour.Pct >= hotPct) || (u.SevenDay != nil && u.SevenDay.Pct >= hotPct)) {
@@ -390,7 +508,7 @@ func (a *App) poll(ctx context.Context, k state.AccountKey, active, unhealthy bo
 	r := pollResult{key: k}
 	var access string
 	if active {
-		live, err := codeauth.ReadLive(a.KC)
+		live, err := a.readLive()
 		if err != nil {
 			r.err = err
 			return r
@@ -475,15 +593,16 @@ func (a *App) refreshToken(ctx context.Context, k state.AccountKey, mayRefresh, 
 	// Logged out (no credential) is safe to refresh; any other read failure is not.
 	switch live, err := codeauth.ReadLive(a.KC); {
 	case errors.Is(err, keychain.ErrNotFound):
-	case err != nil:
-		return "", err
-	case live.Key == k, live.Creds.RefreshToken != "" && live.Creds.RefreshToken == cr.RefreshToken:
+	case live.Key == k, a.owner(live.Creds) == k, live.Creds.RefreshToken != "" && live.Creds.RefreshToken == cr.RefreshToken:
 		// The second test catches a switch cut off between the Keychain write and ~/.claude.json: the Keychain
-		// already holds k's token while ~/.claude.json still names the old account.
+		// already holds k's token while ~/.claude.json still names the old account (ErrForeignLogin). The one before
+		// it, k's login that learnLogin couldn't save yet.
 		if live.Creds.ExpiresAt > a.clock().UnixMilli() {
 			return live.Creds.AccessToken, nil
 		}
 		return "", nil
+	case err != nil:
+		return "", err
 	}
 	// Quitting must not drop a rotated token between the refresh and the save; the HTTP timeout still bounds this.
 	nc, err := a.Client.Refresh(context.WithoutCancel(ctx), cr)
@@ -540,6 +659,35 @@ func (a *App) saveUnsavedLocked(k state.AccountKey) error {
 	return nil
 }
 
+// saveAllUnsaved retries every pending save before this process ends and the logins it holds in memory are gone. An
+// account removed meanwhile is dropped, so its login doesn't come back.
+func (a *App) saveAllUnsaved() error {
+	a.mu.Lock()
+	keys := slices.Collect(maps.Keys(a.unsaved))
+	a.mu.Unlock()
+	if len(keys) == 0 {
+		return nil
+	}
+	unlock, err := a.Store.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	accts, err := a.Store.Accounts()
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, k := range keys {
+		if !slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key == k }) {
+			a.forgetUnsaved(k)
+		} else if err := a.saveUnsavedLocked(k); err != nil {
+			errs = append(errs, fmt.Errorf("account %s: %w", k.AccountUUID, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func (a *App) forgetUnsaved(keys ...state.AccountKey) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -564,7 +712,8 @@ func hasUnsaved(k state.AccountKey) bool { _, err := os.Stat(unsavedMarker(k)); 
 
 // saveReadings merges poll results into usage and accounts under the store lock, re-reading both first so a
 // concurrent CLI change survives. A failed reading keeps the last numbers and FetchedAt (the last good
-// reading); a 429 does not even record the error while that reading is younger than staleAfter.
+// reading); a 429 does not even record the error while that reading is younger than staleAfter, unless it replaces
+// a login error: the login works again by then.
 // It returns the accounts that just became unhealthy.
 func (a *App) saveReadings(rs []pollResult, now time.Time) (sick []state.AccountKey, err error) {
 	unlock, err := a.Store.Lock()
@@ -589,15 +738,18 @@ func (a *App) saveReadings(rs []pollResult, now time.Time) (sick []state.Account
 		case r.keep:
 		case r.err != nil:
 			u := us[r.key]
-			if _, limited := errors.AsType[oauth.RateLimitedError](r.err); limited && now.Sub(u.FetchedAt) < staleAfter {
+			if _, limited := errors.AsType[oauth.RateLimitedError](r.err); limited && (u.Err == "" || u.ReadFailed) && now.Sub(u.FetchedAt) < staleAfter {
 				break
 			}
 			u.Err, u.ReadFailed = r.err.Error(), r.readErr
 			us[r.key] = u
 		default:
 			nu := r.usage
-			if old := us[r.key]; now.Before(old.HitUntil) {
-				nu.HitUntil = old.HitUntil // a fresh reading under 100% doesn't undo a limit Claude Code just hit
+			// A fresh reading under 100% doesn't undo a limit Claude Code just hit. A mark further ahead than LimitHit
+			// ever sets one was made while the clock was wrong. The clock is read here, not when the tick began, since
+			// the limit may have been hit in between.
+			if left := us[r.key].HitUntil.Sub(a.clock()); left > 0 && left <= staleAfter {
+				nu.HitUntil = us[r.key].HitUntil
 			}
 			us[r.key] = nu
 		}

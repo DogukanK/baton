@@ -76,9 +76,9 @@ func TestLimitHitSurvivesALowerReading(t *testing.T) {
 const stopRateLimit = `{"hook_event_name":"StopFailure","error":"rate_limit","session_id":"s1","cwd":"/tmp"}`
 
 func shortResume(t *testing.T) {
-	oldWait, oldPoll := resumeWait, resumePoll
-	resumeWait, resumePoll = 300*time.Millisecond, 10*time.Millisecond
-	t.Cleanup(func() { resumeWait, resumePoll = oldWait, oldPoll })
+	oldWait, oldPoll, oldSettle := resumeWait, resumePoll, resumeSettle
+	resumeWait, resumePoll, resumeSettle = 300*time.Millisecond, 10*time.Millisecond, 0
+	t.Cleanup(func() { resumeWait, resumePoll, resumeSettle = oldWait, oldPoll, oldSettle })
 }
 
 func TestResumeWakesOncePerSwitch(t *testing.T) {
@@ -163,5 +163,49 @@ func TestResumeLeavesSessionAlone(t *testing.T) {
 	start = time.Now()
 	if msg, _ := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); msg != "" || time.Since(start) > time.Second {
 		t.Fatalf("woke after auto-continue went off: %q after %v", msg, time.Since(start))
+	}
+}
+
+func TestLimitHitWithLastSwitchAhead(t *testing.T) {
+	e := newSwitchEnv(t)
+	now := time.Now()
+	// the hook waited for the store lock while a switch finished: still the old account's limit
+	e.a.updateState(func(s *state.State) { s.LastSwitch = now.Add(5 * time.Second) })
+	if hit, err := e.a.LimitHit(now); hit || err != nil {
+		t.Fatalf("hit = %v %v", hit, err)
+	}
+	// saved while the clock was a day ahead
+	e.a.updateState(func(s *state.State) { s.LastSwitch = now.Add(24 * time.Hour) })
+	if hit, err := e.a.LimitHit(now); !hit || err != nil {
+		t.Fatalf("limit dropped: %v %v", hit, err)
+	}
+}
+
+// A session woken while Claude Code still uses the old account's cached login would stop again, for good.
+func TestResumeWaitsForClaudeCodeToPickUpTheSwitch(t *testing.T) {
+	e := newSwitchEnv(t)
+	shortResume(t)
+	e.a.SetAutoContinue(true)
+	resumeWait, resumeSettle = 100*time.Millisecond, 400*time.Millisecond // a switch seen in time still gets its full delay
+	at := time.Now()
+	e.a.updateState(func(s *state.State) { s.ActiveCode, s.LastSwitch = &keyB, at })
+	msg, err := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit))
+	if msg == "" || err != nil {
+		t.Fatalf("not woken: %q, %v", msg, err)
+	}
+	if d := time.Since(at); d < resumeSettle {
+		t.Fatalf("woken %v after the switch, want at least %v", d, resumeSettle)
+	}
+	// a switch dated far ahead (the clock was wrong) is not one to wake for, and must not keep the hook waiting
+	e.a.updateState(func(s *state.State) { s.LastSwitch = time.Now().Add(24 * time.Hour) })
+	start := time.Now()
+	if msg, err := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); msg != "" || err != nil || time.Since(start) > 2*time.Second {
+		t.Fatalf("msg = %q, %v after %v", msg, err, time.Since(start))
+	}
+}
+
+func TestResumeFitsTheHookTimeout(t *testing.T) {
+	if total := resumeWait + resumeSettle + resumePoll; total >= 300*time.Second {
+		t.Fatalf("the hook may run %v, past the README's 300 s timeout", total)
 	}
 }
