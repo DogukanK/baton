@@ -662,24 +662,67 @@ func TestDesktopAdoptsManagedHandLogin(t *testing.T) {
 		t.Fatalf("SwitchCode did not adopt: %+v", st)
 	}
 
-	// TryDesktop: ActiveDesktop A, but Desktop was signed in to B by hand -> saved under B, not A.
+	// TryDesktop: ActiveDesktop A, but Desktop was signed in to B by hand -> it is there already: no restart, and
+	// nothing is filed under A.
 	e = newSwitchEnv(t)
 	e.pendingB(t)
 	e.desktopLogin(t, acctB)
 	os.WriteFile(filepath.Join(paths.DesktopDir(), "Cookies"), []byte("cookies-hand"), 0o600)
 	switched, _, err := e.a.TryDesktop(context.Background(), false)
-	if err != nil || !switched {
-		t.Fatalf("TryDesktop = %v %v", switched, err)
+	if err != nil || switched || e.dt.quits != 0 {
+		t.Fatalf("TryDesktop = %v %v, quits %d", switched, err, e.dt.quits)
 	}
 	if desktop.HasSnapshot(acctA) {
 		t.Fatal("B's login was filed under A")
 	}
-	if got := readFile(t, filepath.Join(paths.Home(), "desktop", acctB, "Cookies")); got != "cookies-hand" {
-		t.Fatalf("B snapshot = %q", got)
+	if got := readFile(t, filepath.Join(paths.DesktopDir(), "Cookies")); got != "cookies-hand" {
+		t.Fatalf("live Cookies = %q", got)
 	}
 	if st := e.state(t); *st.ActiveDesktop != keyB || st.PendingDesktop != nil {
 		t.Fatalf("state = %+v", st)
 	}
+}
+
+// The user signs both apps in to B by hand: baton follows both, and a switch to A moves both and keeps B's new login.
+func TestSwitchAfterSigningInToBothByHand(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.kc.Set("baton", acctA+":"+orgA+":code", []byte(credsJSON("at-A", hour())))
+	if err := desktop.Save(acctA); err != nil {
+		t.Fatal(err)
+	}
+	e.login(t, acctB, orgB, hour())
+	e.desktopLogin(t, acctB)
+	os.WriteFile(filepath.Join(paths.DesktopDir(), "Cookies"), []byte("cookies-hand"), 0o600)
+	e.a.followDesktop()
+	if st := e.state(t); *st.ActiveDesktop != keyB {
+		t.Fatalf("ActiveDesktop = %v", st.ActiveDesktop)
+	}
+	e.a.updateState(func(s *state.State) { s.ActiveDesktop = &keyA }) // no tick ran: the switch must see it itself
+	if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+		t.Fatal(err)
+	}
+	if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
+	}
+	e.wantDesktopOn(t, keyA, 1)
+	if got := readFile(t, filepath.Join(paths.Home(), "desktop", acctB, "Cookies")); got != "cookies-hand" {
+		t.Fatalf("B's snapshot = %q", got)
+	}
+}
+
+// A signed-out Desktop that still names its last account is on no account: the switch goes ahead.
+func TestSignedOutDesktopIsNotFollowed(t *testing.T) {
+	e := newSwitchEnv(t)
+	os.WriteFile(filepath.Join(paths.DesktopDir(), "config.json"), []byte(`{"lastKnownAccountUuid":"`+acctB+`"}`), 0o600)
+	e.a.followDesktop()
+	if st := e.state(t); *st.ActiveDesktop != keyA {
+		t.Fatalf("ActiveDesktop = %v", st.ActiveDesktop)
+	}
+	e.pendingB(t)
+	if switched, _, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("TryDesktop = %v %v", switched, err)
+	}
+	e.wantDesktopOn(t, keyB, 1)
 }
 
 // autoPendingB is pendingB done by auto-switch rather than the user.
