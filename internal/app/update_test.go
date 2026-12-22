@@ -2,6 +2,7 @@ package app
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -110,8 +111,10 @@ func newUpdateEnv(t *testing.T) *updateEnv {
 		case launchctl:
 			e.launch = append(e.launch, args)
 			return nil, nil
+		case "/usr/bin/plutil":
+			return plutil(args...)
 		}
-		return exec.Command(name, args...).CombinedOutput() // ditto
+		return nil, errors.New("unexpected command " + name)
 	}
 	return e
 }
@@ -129,10 +132,41 @@ func (e *updateEnv) pack(t *testing.T, version string) {
 	})
 	os.Chmod(filepath.Join(src, "Contents", "marker"), 0o755)
 	zip := filepath.Join(t.TempDir(), "baton.zip")
+	if _, err := os.Stat("/usr/bin/ditto"); err != nil { // not macOS
+		e.zip = zipDir(t, filepath.Dir(src))
+		return
+	}
 	if out, err := exec.Command("/usr/bin/ditto", "-c", "-k", "--keepParent", src, zip).CombinedOutput(); err != nil {
 		t.Fatalf("ditto: %v %s", err, out)
 	}
 	e.zip, _ = os.ReadFile(zip)
+}
+
+func zipDir(t *testing.T, dir string) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	w := zip.NewWriter(&b)
+	if err := errors.Join(w.AddFS(os.DirFS(dir)), w.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+// plutil is /usr/bin/plutil -extract <key> raw -o - <file>, also where there is no plutil.
+func plutil(args ...string) ([]byte, error) {
+	if _, err := os.Stat("/usr/bin/plutil"); err == nil {
+		return exec.Command("/usr/bin/plutil", args...).CombinedOutput()
+	}
+	b, err := os.ReadFile(args[len(args)-1])
+	if err != nil {
+		return nil, err
+	}
+	_, v, ok := strings.Cut(string(b), "<key>"+args[1]+"</key><string>")
+	if !ok {
+		return []byte("No value at that key path"), errors.New("exit status 1")
+	}
+	v, _, _ = strings.Cut(v, "</string>")
+	return []byte(v + "\n"), nil
 }
 
 func (e *updateEnv) installed(t *testing.T) string {
@@ -215,6 +249,29 @@ func (e *updateEnv) state(t *testing.T) state.State {
 		t.Fatal(err)
 	}
 	return st
+}
+
+// A release that was found and then withdrawn is no longer offered; the notes of the running version stay.
+func TestCheckUpdateForgetsAWithdrawnRelease(t *testing.T) {
+	ctx := context.Background()
+	e := newUpdateEnv(t)
+	e.body = "* fix: something"
+	if err := e.a.CheckUpdate(ctx, false); err != nil || e.a.UpdateAvailable(e.state(t)) != "1.3.0" {
+		t.Fatalf("not found: %v", err)
+	}
+	e.tag = "v1.2.0"
+	if err := e.a.CheckUpdate(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if st := e.state(t); st.UpdateVersion != "" || st.UpdateNotes != "" {
+		t.Fatalf("still offers %q (%q)", st.UpdateVersion, st.UpdateNotes)
+	}
+
+	e.a.updateState(func(s *state.State) { s.UpdateVersion, s.UpdateNotes = "1.2.0", "This version" })
+	e.a.CheckUpdate(ctx, false)
+	if e.state(t).UpdateNotes != "This version" {
+		t.Fatal("dropped the running version's notes")
+	}
 }
 
 func TestAutoCheckUpdateOncePerDay(t *testing.T) {

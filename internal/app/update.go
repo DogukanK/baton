@@ -165,7 +165,12 @@ func (a *App) CheckUpdate(ctx context.Context, manual bool) error {
 		return nil
 	}
 	rel, err := a.latest(ctx)
-	serr := a.updateState(func(s *state.State) { s.UpdateCheckedAt = a.clock() }) // a failed check counts too
+	serr := a.updateState(func(s *state.State) {
+		s.UpdateCheckedAt = a.clock() // a failed check counts too
+		if err == nil && !newer(rel.Tag, a.version) && newer(s.UpdateVersion, a.version) {
+			s.UpdateVersion, s.UpdateNotes = "", "" // the release an earlier check found was withdrawn
+		}
+	})
 	if err != nil || serr != nil {
 		return errors.Join(err, serr)
 	}
