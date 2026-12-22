@@ -2,6 +2,7 @@
 package app
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"sync"
@@ -53,6 +54,8 @@ type App struct {
 	binDirs        []string                                                                              // test seam; nil means cliDirs' defaults
 	notice         time.Duration                                                                         // Desktop switch notice; New sets engine.DesktopNotice, tests leave 0
 	version        string                                                                                // the running build, like "v1.2.3"; "dev" never updates
+
+	quit context.Context // guarded by busy: done once baton is quitting; nil outside the daemon
 
 	updateTransport http.RoundTripper // test seam; nil means http.DefaultTransport
 	appPath         string            // test seam; "" means the bundle this process runs from

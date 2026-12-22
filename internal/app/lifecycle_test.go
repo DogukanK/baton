@@ -2,8 +2,10 @@ package app
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -115,5 +117,54 @@ func TestQuitWaitsForWorkFromTheMenu(t *testing.T) {
 	}
 	if err := e.a.Work(func() error { t.Error("work started after quit"); return nil }); err != errQuitting {
 		t.Fatalf("Work after quit = %v", err)
+	}
+}
+
+// The menu shows nothing once baton is quitting, so a failure from then must reach baton.log before the process ends.
+func TestQuitLogsAFailureOfTheWorkItWaitsFor(t *testing.T) {
+	e := newEnv(t)
+	fakeCswapEnv(t, e, cswapList3)
+	started, release := make(chan struct{}), make(chan struct{})
+	e.a.run = func(_ string, args ...string) ([]byte, error) {
+		switch strings.Join(args, " ") {
+		case "list --json":
+			return []byte(cswapList3), nil
+		case "switch 1":
+			close(started)
+			<-release
+			return nil, nil
+		}
+		return nil, errors.New("exit status 1")
+	}
+	fe := newMainThreadFrontend()
+	ret := runDaemon(e.a, fe)
+	fe.Refresh() // the menu is up
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go e.a.ImportFromMenu(ctx)
+	<-started
+	inSwitch := make(chan struct{})
+	go e.a.Work(func() error {
+		close(inSwitch)
+		<-release
+		return peopleErr{"Zed needs to sign in again", "account " + acctB + " needs to sign in again"}
+	})
+	<-inSwitch
+	cancel()
+	close(fe.quit)
+	for e.a.busy.TryRLock() { // until the daemon waits for the work
+		e.a.busy.RUnlock()
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+	if err := <-ret; err != nil {
+		t.Fatal(err)
+	}
+	log := readFile(t, LogPath())
+	if !strings.Contains(log, "Run cswap switch 2.") || !strings.Contains(log, acctB+" needs to sign in again") {
+		t.Fatalf("a failure while quitting is not in the log:\n%s", log)
+	}
+	if strings.Contains(log, "Zed") {
+		t.Fatalf("log names the account:\n%s", log)
 	}
 }
