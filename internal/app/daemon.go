@@ -74,12 +74,7 @@ func (a *App) RunDaemon(ctx context.Context, fe Frontend) error {
 	if err := a.checkDesktop(); err != nil {
 		a.logf("desktop checks: %v", err)
 	}
-	if err := pruneUnsavedBackups(a.clock()); err != nil {
-		a.logf("prune old Desktop login backups: %v", err)
-	}
-	if err := pruneHandoffs(a.clock()); err != nil {
-		a.logf("prune old chat transcripts: %v", err)
-	}
+	a.pruneOld()
 	ctx, cancel := context.WithCancel(ctx)
 	a.busy.Lock()
 	a.quit = ctx
@@ -112,6 +107,22 @@ func (a *App) Work(f func() error) error {
 		a.logf("while quitting: %s", logText(err))
 	}
 	return err
+}
+
+// pruneOld deletes the login backups and chat transcripts that are over their 30 days, at most once a day: the daemon
+// can run for weeks.
+func (a *App) pruneOld() {
+	now := a.clock().Round(0) // wall time: the monotonic clock stands still while the Mac sleeps
+	if now.Sub(a.prunedAt) < 24*time.Hour {
+		return
+	}
+	a.prunedAt = now
+	if err := pruneUnsavedBackups(now); err != nil {
+		a.logf("prune old Desktop login backups: %v", err)
+	}
+	if err := pruneHandoffs(now); err != nil {
+		a.logf("prune old chat transcripts: %v", err)
+	}
 }
 
 // checkDesktop runs the doctor's Desktop checks at daemon start and before every Desktop switch: a failure
@@ -148,6 +159,7 @@ func (a *App) loop(ctx context.Context, refresh func()) {
 		}
 		a.ticking.Unlock()
 		if ctx.Err() == nil {
+			a.pruneOld()
 			a.autoCheckUpdate(ctx)
 			a.autoInstallUpdate(ctx) // between ticks, so never mid-switch; a success restarts baton
 		}

@@ -279,3 +279,36 @@ func TestDaemonStartPrunesOldHandoffs(t *testing.T) {
 		t.Fatal("a recent transcript was removed")
 	}
 }
+
+// A daemon that stays up for weeks prunes from its poll loop, once a day.
+func TestLoopPrunesOldHandoffsDaily(t *testing.T) {
+	e := newEnv(t)
+	start := time.Now()
+	now := start
+	e.a.now = func() time.Time { return now }
+	p := filepath.Join(paths.Home(), "handoff", "old.md")
+	writeAll(t, map[string]string{p: "x"})
+	written := start.Add(-30*24*time.Hour + time.Hour) // passes 30 days in an hour
+	if err := os.Chtimes(p, written, written); err != nil {
+		t.Fatal(err)
+	}
+	e.a.pruneOld() // daemon start
+	oneRound := func() {
+		// no update check: it would go to the network
+		if err := e.a.updateState(func(s *state.State) { s.UpdateCheckedAt = now }); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		e.a.loop(ctx, cancel)
+	}
+	now = start.Add(23 * time.Hour)
+	oneRound()
+	if _, err := os.Stat(p); err != nil {
+		t.Fatal("pruned twice within a day")
+	}
+	now = start.Add(25 * time.Hour)
+	oneRound()
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Fatal("a running daemon kept a transcript older than 30 days")
+	}
+}
