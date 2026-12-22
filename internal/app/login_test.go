@@ -2,8 +2,13 @@ package app
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/DogukanK/baton/internal/codeauth"
+	"github.com/DogukanK/baton/internal/state"
 )
 
 // Claude Code on a Console API key holds no subscription login, so inactive accounts keep being refreshed.
@@ -16,5 +21,128 @@ func TestRefreshWorksWhileClaudeCodeUsesAnAPIKey(t *testing.T) {
 	e.kc.Set("Claude Code", "tester", []byte("sk-ant-api03-xyz"))
 	if tok, err := e.a.freshToken(context.Background(), keyB, true); err != nil || tok != "at-B2" {
 		t.Fatalf("token %q, err %v", tok, err)
+	}
+}
+
+func (e *switchEnv) savedRT(t *testing.T, k state.AccountKey) string {
+	t.Helper()
+	c, err := codeauth.Load(e.kc, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c.RefreshToken
+}
+
+// swapBlob replaces Claude Code's Keychain credential; ids are left out unless withIDs.
+func (e *switchEnv) swapBlob(token string, k state.AccountKey, withIDs bool) {
+	creds := credsJSON(token, hour())
+	if withIDs {
+		creds = strings.TrimSuffix(creds, "}") + `,"accountUuid":"` + k.AccountUUID + `","organizationUuid":"` + k.OrgUUID + `"}`
+	}
+	e.kc.Set("Claude Code-credentials", "tester", []byte(`{"claudeAiOauth":`+creds+`}`))
+}
+
+// After a switch A->B an older Claude Code process can write its old state back: ~/.claude.json (A again, while the
+// Keychain holds B) or the whole Keychain item from its cache (A's login again, while ~/.claude.json says B). No
+// saved login may end up holding another account's token, and baton must get going again by itself, with the daemon
+// or with nothing but the next `baton switch`.
+func TestStaleWriteBackNeverCostsALogin(t *testing.T) {
+	for _, withIDs := range []bool{false, true} {
+		for _, daemon := range []bool{false, true} {
+			for name, c := range map[string]struct {
+				writeBack func(e *switchEnv)
+				on        state.AccountKey // where Claude Code really is afterwards
+			}{
+				"claude.json": {func(e *switchEnv) { e.swapBlob("B", keyB, withIDs); e.configBackToA(t) }, keyB},
+				"keychain":    {func(e *switchEnv) { e.swapBlob("A", keyA, withIDs) }, keyA},
+			} {
+				t.Run(fmt.Sprintf("%s ids=%v daemon=%v", name, withIDs, daemon), func(t *testing.T) {
+					e := newSwitchEnv(t)
+					api := &fakeAPI{usage: map[string]int{"at-A": 20, "at-B": 30}, refresh: 200}
+					api.serve(t, e)
+					e.swapBlob("A", keyA, withIDs)
+					if err := e.a.SwitchCode(context.Background(), keyB); err != nil {
+						t.Fatal(err)
+					}
+					c.writeBack(e)
+					if daemon {
+						for range 2 {
+							if err := e.a.Tick(context.Background()); err != nil {
+								t.Fatal(err)
+							}
+						}
+						if live, err := codeauth.ReadLive(e.kc); err != nil || live.Key != c.on || *e.state(t).ActiveCode != c.on {
+							t.Fatalf("live %v, err %v, ActiveCode %v; want %v", live.Key, err, e.state(t).ActiveCode, c.on)
+						}
+					}
+					for _, to := range []state.AccountKey{keyA, keyB, keyA, keyB} {
+						if err := e.a.SwitchCode(context.Background(), to); err != nil {
+							t.Fatal(err)
+						}
+						if live, err := codeauth.ReadLive(e.kc); err != nil || live.Key != to || *e.state(t).ActiveCode != to {
+							t.Fatalf("switch to %v: live %v, err %v", to, live.Key, err)
+						}
+						if a, b := e.savedRT(t, keyA), e.savedRT(t, keyB); a != "rt-A" || b != "rt-B" {
+							t.Fatalf("saved A %s, B %s", a, b)
+						}
+					}
+					if api.refreshCalls != 0 {
+						t.Errorf("refreshed %d times", api.refreshCalls)
+					}
+				})
+			}
+		}
+	}
+}
+
+// Claude Code refreshed B's token, so it is none baton saved, and an old process put A back in ~/.claude.json. The
+// server says whose the token is, so it is saved as B's and A's login stays.
+func TestRefreshedLoginWithoutIDsIsNotFiledUnderAStaleAccount(t *testing.T) {
+	for _, daemon := range []bool{false, true} {
+		t.Run(fmt.Sprintf("daemon=%v", daemon), func(t *testing.T) {
+			e := newSwitchEnv(t)
+			(&fakeAPI{usage: map[string]int{"at-A": 20, "at-B9": 30}, owner: map[string]state.AccountKey{"at-B9": keyB}, refresh: 200}).serve(t, e)
+			e.swapBlob("A", keyA, false)
+			if err := e.a.SwitchCode(context.Background(), keyB); err != nil {
+				t.Fatal(err)
+			}
+			e.swapBlob("B9", keyB, false)
+			e.configBackToA(t)
+			if daemon {
+				e.a.Tick(context.Background())
+				e.a.Tick(context.Background())
+				if e.configAcct() != acctB || *e.state(t).ActiveCode != keyB {
+					t.Fatalf("~/.claude.json %s, ActiveCode %v", e.configAcct(), e.state(t).ActiveCode)
+				}
+			}
+			if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+				t.Fatal(err)
+			}
+			if a, b := e.savedRT(t, keyA), e.savedRT(t, keyB); a != "rt-A" || b != "rt-B9" || e.configAcct() != acctA {
+				t.Fatalf("saved A %s, B %s, ~/.claude.json %s", a, b, e.configAcct())
+			}
+		})
+	}
+}
+
+// learnLogin asks once per token, never replaces a newer saved login, and saves nothing for an unknown account.
+func TestLearnLoginLimits(t *testing.T) {
+	e := newSwitchEnv(t)
+	api := &fakeAPI{owner: map[string]state.AccountKey{"at-old": keyB, "at-X": {AccountUUID: "acct-x", OrgUUID: "org-x"}}}
+	api.serve(t, e)
+	e.kc.Set("baton", acctB+":"+orgB+":code", []byte(credsJSON("B", hour().Add(time.Hour))))
+	n := len(e.kc.Keys())
+	for _, tok := range []string{"old", "X"} {
+		e.swapBlob(tok, keyA, false)
+		for range 3 {
+			e.a.learnLogin(context.Background())
+		}
+		if api.profileCalls != 1 {
+			t.Errorf("%s: asked %d times", tok, api.profileCalls)
+		}
+		api.profileCalls = 0
+	}
+	if e.savedRT(t, keyB) != "rt-B" || len(e.kc.Keys()) != n {
+		t.Fatalf("saved B %s, items %v", e.savedRT(t, keyB), e.kc.Keys())
 	}
 }

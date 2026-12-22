@@ -132,9 +132,65 @@ func ids(m map[string]any) (state.AccountKey, string) {
 	return state.AccountKey{AccountUUID: a, OrgUUID: o}, e
 }
 
+// savedKeys lists the accounts in baton's accounts.json. It only reads: doctor calls this without a baton home.
+func savedKeys() ([]state.AccountKey, error) {
+	b, err := os.ReadFile(filepath.Join(paths.Home(), "accounts.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var accts []state.Account
+	if err := json.Unmarshal(b, &accts); err != nil {
+		return nil, fmt.Errorf("accounts.json: %w", err)
+	}
+	keys := make([]state.AccountKey, len(accts))
+	for i, x := range accts {
+		keys[i] = x.Key
+	}
+	return keys, nil
+}
+
+// credKey returns the account c itself shows it belongs to: the one it names, else the one baton saved the same
+// refresh token for (some Claude Code versions write no ids). config, the account ~/.claude.json names, wins when
+// several accounts hold the token. What stays unknown is left empty, e.g. after Claude Code refreshed the token.
+func credKey(kc keychain.Keychain, c oauth.Creds, config state.AccountKey) (state.AccountKey, error) {
+	named, _ := ids(c.Raw)
+	if named.AccountUUID != "" && named.OrgUUID != "" {
+		return named, nil
+	}
+	keys, err := savedKeys()
+	if err != nil {
+		return state.AccountKey{}, err
+	}
+	var match []state.AccountKey
+	for _, k := range keys {
+		if (named.AccountUUID != "" && named.AccountUUID != k.AccountUUID) || (named.OrgUUID != "" && named.OrgUUID != k.OrgUUID) {
+			continue
+		}
+		b, err := kc.Get(batonService, batonAccount(k))
+		if err != nil && !errors.Is(err, keychain.ErrNotFound) {
+			return state.AccountKey{}, err // can't tell, and a guess could overwrite a saved login
+		}
+		if saved, perr := credsFromRaw(b); err != nil || perr != nil || saved.RefreshToken != c.RefreshToken {
+			continue
+		}
+		if k == config {
+			return k, nil
+		}
+		match = append(match, k)
+	}
+	if len(match) == 1 {
+		return match[0], nil
+	}
+	return named, nil
+}
+
 // ReadLive returns the account Claude Code is logged in to and its credential.
-// Identity comes from ~/.claude.json; if the blob also names an account and it differs, that is ErrForeignLogin,
-// because filing those creds under either key could overwrite another account's saved login.
+// Identity comes from ~/.claude.json; if the credential belongs to another account (credKey), that is
+// ErrForeignLogin, because filing those creds under either key could overwrite another account's saved login. The
+// returned Live then holds only the creds.
 func ReadLive(kc keychain.Keychain) (Live, error) {
 	_, _, blob, err := readBlob(kc)
 	if err != nil {
@@ -157,11 +213,15 @@ func ReadLive(kc keychain.Keychain) (Live, error) {
 	if key.AccountUUID == "" || key.OrgUUID == "" {
 		return Live{}, errors.New("~/.claude.json has no oauthAccount; log in to Claude Code first")
 	}
-	if a, _ := c.Raw["accountUuid"].(string); a != "" && a != key.AccountUUID {
-		return Live{}, fmt.Errorf("%w: Keychain credential and ~/.claude.json disagree on the account", ErrForeignLogin)
+	owner, err := credKey(kc, c, key)
+	if err != nil {
+		return Live{}, err
 	}
-	if o, _ := c.Raw["organizationUuid"].(string); o != "" && o != key.OrgUUID {
-		return Live{}, fmt.Errorf("%w: Keychain credential and ~/.claude.json disagree on the organization", ErrForeignLogin)
+	if owner.AccountUUID != "" && owner.AccountUUID != key.AccountUUID {
+		return Live{Creds: c}, fmt.Errorf("%w: Keychain credential and ~/.claude.json disagree on the account", ErrForeignLogin)
+	}
+	if owner.OrgUUID != "" && owner.OrgUUID != key.OrgUUID {
+		return Live{Creds: c}, fmt.Errorf("%w: Keychain credential and ~/.claude.json disagree on the organization", ErrForeignLogin)
 	}
 	return Live{Key: key, Email: email, Creds: c}, nil
 }
@@ -432,17 +492,34 @@ func writeOAuthAccount(acct json.RawMessage) error {
 	return fsx.WriteFileAtomic(paths.ClaudeJSON(), append(b, '\n'), perm)
 }
 
-// LoginKey returns the account Claude Code's Keychain credential names itself; zero if it names none, and an
-// empty OrgUUID if it names no organization.
+// LoginKey returns the account Claude Code's Keychain credential belongs to (credKey); zero if that is unknown, and
+// an empty OrgUUID if only the organization is.
 func LoginKey(kc keychain.Keychain) (state.AccountKey, error) {
 	_, _, blob, err := readBlob(kc)
 	if err != nil {
 		return state.AccountKey{}, err
 	}
-	var c map[string]any
-	json.Unmarshal(blob["claudeAiOauth"], &c)
-	k, _ := ids(c)
-	return k, nil
+	c, err := credsFromRaw(blob["claudeAiOauth"])
+	if err != nil {
+		return state.AccountKey{}, err
+	}
+	config, _ := ConfigKey()
+	return credKey(kc, c, config)
+}
+
+// UnknownLogin returns Claude Code's live credential when nothing on this Mac but ~/.claude.json tells whose it is:
+// it doesn't name its account and organization, and its refresh token is not one baton saved.
+func UnknownLogin(kc keychain.Keychain) (c oauth.Creds, unknown bool) {
+	_, _, blob, err := readBlob(kc)
+	if err != nil {
+		return oauth.Creds{}, false
+	}
+	if c, err = credsFromRaw(blob["claudeAiOauth"]); err != nil {
+		return oauth.Creds{}, false
+	}
+	config, _ := ConfigKey()
+	k, err := credKey(kc, c, config)
+	return c, err == nil && (k.AccountUUID == "" || k.OrgUUID == "")
 }
 
 // ConfigKey returns the account ~/.claude.json's oauthAccount names.
@@ -459,8 +536,8 @@ func ConfigKey() (state.AccountKey, error) {
 // can't be written), so the Keychain may not be the login it uses.
 var ErrPlaintextLogin = errors.New("Claude Code also has a login in ~/.claude/.credentials.json, so baton can't tell which account it uses")
 
-// FixOAuthAccount sets ~/.claude.json's oauthAccount to want when Claude Code's Keychain credential names want's
-// account and ~/.claude.json names another. Claude Code sends requests with the credential, so that is the login;
+// FixOAuthAccount sets ~/.claude.json's oauthAccount to want when Claude Code's Keychain credential is want's
+// (LoginKey) and ~/.claude.json names another. Claude Code sends requests with the credential, so that is the login;
 // ~/.claude.json can fall behind it, e.g. a Claude Code process that started before a switch saves its old
 // oauthAccount back over the new one. A credential that names no organization matches on the account alone.
 // It reports whether it wrote.

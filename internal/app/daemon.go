@@ -157,6 +157,7 @@ type pollResult struct {
 // Tick is one poll: fresh usage for every enabled account that is due, then the auto-switch decision and a
 // Desktop attempt.
 func (a *App) Tick(ctx context.Context) error {
+	a.learnLogin(ctx)
 	a.followLive()
 	accts, err := a.Store.Accounts()
 	if err != nil {
@@ -202,6 +203,55 @@ func (a *App) Tick(ctx context.Context) error {
 		a.notify(a.displayName(k) + " needs to sign in again. Run baton add after logging in.")
 	}
 	return a.autoSwitch(ctx)
+}
+
+// learnTimeout bounds learnLogin's request, so a switch never waits long for it.
+const learnTimeout = 10 * time.Second
+
+// learnLogin keeps the saved copy of Claude Code's login up to date when the login doesn't name its account, as with
+// some Claude Code versions. baton then knows it only by the refresh token it saved, and Claude Code replaces that
+// token on every refresh: with a stale ~/.claude.json on top, the login would be filed under the wrong account and
+// overwrite that account's own. So the server is asked, once per token, whose it is. Without an answer
+// ~/.claude.json is believed.
+func (a *App) learnLogin(ctx context.Context) {
+	c, unknown := codeauth.UnknownLogin(a.KC)
+	a.mu.Lock()
+	asked := a.askedLogin == c.RefreshToken
+	a.mu.Unlock()
+	if !unknown || asked || c.ExpiresAt <= a.clock().UnixMilli() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, learnTimeout)
+	defer cancel()
+	_, acct, org, _, err := a.Client.Profile(ctx, c.AccessToken) // without the store lock: it can be slow
+	if err != nil || acct == "" || org == "" {
+		return
+	}
+	unlock, err := a.Store.Lock()
+	if err != nil {
+		return
+	}
+	defer unlock()
+	if now, unknown := codeauth.UnknownLogin(a.KC); !unknown || now.RefreshToken != c.RefreshToken {
+		return // switched or refreshed meanwhile
+	}
+	accts, err := a.Store.Accounts()
+	if err != nil {
+		return
+	}
+	a.mu.Lock()
+	a.askedLogin = c.RefreshToken
+	a.mu.Unlock()
+	k := state.AccountKey{AccountUUID: acct, OrgUUID: org}
+	if !slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key == k }) || hasUnsaved(k) {
+		return
+	}
+	if saved, err := codeauth.Load(a.KC, k); err == nil && saved.ExpiresAt > c.ExpiresAt {
+		return // an old login put back: the saved one is newer
+	}
+	if err := codeauth.SaveTo(a.KC, k, c); err != nil {
+		a.logf("account %s: save Claude Code's login: %v", k.AccountUUID, err)
+	}
 }
 
 // followLive makes ActiveCode name the account Claude Code is really on. It finishes a switch that a crash cut
@@ -474,15 +524,15 @@ func (a *App) refreshToken(ctx context.Context, k state.AccountKey, mayRefresh, 
 	// Logged out (no credential) is safe to refresh; any other read failure is not.
 	switch live, err := codeauth.ReadLive(a.KC); {
 	case errors.Is(err, keychain.ErrNotFound):
-	case err != nil:
-		return "", err
 	case live.Key == k, live.Creds.RefreshToken != "" && live.Creds.RefreshToken == cr.RefreshToken:
 		// The second test catches a switch cut off between the Keychain write and ~/.claude.json: the Keychain
-		// already holds k's token while ~/.claude.json still names the old account.
+		// already holds k's token while ~/.claude.json still names the old account (ErrForeignLogin).
 		if live.Creds.ExpiresAt > a.clock().UnixMilli() {
 			return live.Creds.AccessToken, nil
 		}
 		return "", nil
+	case err != nil:
+		return "", err
 	}
 	// Quitting must not drop a rotated token between the refresh and the save; the HTTP timeout still bounds this.
 	nc, err := a.Client.Refresh(context.WithoutCancel(ctx), cr)

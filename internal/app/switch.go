@@ -81,6 +81,7 @@ var errMovedMeanwhile = errors.New("Claude Code was switched meanwhile")
 // switchCode is SwitchCode, or with auto set an automatic switch: that one goes ahead only if Claude Code is still
 // where auto saw it, and its Desktop switch waits for Desktop's account to run out.
 func (a *App) switchCode(ctx context.Context, to state.AccountKey, auto *autoFrom) error {
+	a.learnLogin(ctx)
 	unlock, err := a.Store.Lock()
 	if err != nil {
 		return err
@@ -118,6 +119,19 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 	if auto != nil && (*st.ActiveCode != auto.code || !st.LastSwitch.Equal(auto.lastSwitch)) {
 		return errMovedMeanwhile
 	}
+	// The daemon may not be running, so a switch you ask for does followLive's part first: finish a cut-off switch,
+	// put a ~/.claude.json left behind the Keychain login right, and start from the account Claude Code is really on.
+	// Not for an automatic switch: followLive repairs those once a mismatch outlasts a tick. What can't be settled
+	// here stays as it is, and Swap refuses it below.
+	if auto == nil && codeauth.Recover(a.KC) == nil {
+		live, err := codeauth.ReadLive(a.KC)
+		if errors.Is(err, codeauth.ErrForeignLogin) {
+			live, err = a.fixClaudeJSON(err, false)
+		}
+		if err == nil && slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key == live.Key && x.HasCode }) {
+			st.ActiveCode = &live.Key
+		}
+	}
 	if *st.ActiveCode != to {
 		if err := a.runHook("pre-switch", *st.ActiveCode, to); err != nil {
 			return fmt.Errorf("%w, so Claude Code didn't switch", err)
@@ -129,11 +143,6 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 		}
 		if hasUnsaved(to) { // the menu bar app holds it: switching from here would install a dead login
 			return fmt.Errorf("baton's menu bar app hasn't saved %s's latest login yet, so it won't switch to it. Try again in a minute; if it keeps happening, log in to that account in Claude Code and run baton add.", a.displayName(to))
-		}
-		// A ~/.claude.json left behind the Keychain login would make Swap refuse; put it right first when it can be.
-		// Not for an automatic switch: followLive repairs those once a mismatch outlasts a tick.
-		if _, err := codeauth.ReadLive(a.KC); auto == nil && errors.Is(err, codeauth.ErrForeignLogin) {
-			a.fixClaudeJSON(err, false) // a login baton can't vouch for stays as it is, and Swap refuses it below
 		}
 		// Swap re-sends a signal it held as it returns; keep holding until state.json names the new account.
 		release := codeauth.HoldSignals()
