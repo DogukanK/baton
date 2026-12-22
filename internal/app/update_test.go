@@ -415,14 +415,21 @@ func TestExtractUpdateZip(t *testing.T) {
 }
 
 func TestInstallUpdateRefusesUnwritableFolder(t *testing.T) {
-	e := newUpdateEnv(t)
+	e := autoUpdateEnv(t)
 	os.Chmod(filepath.Dir(e.app), 0o555) // e.g. /Applications for a standard user
 	t.Cleanup(func() { os.Chmod(filepath.Dir(e.app), 0o755) })
-	if err := e.a.InstallUpdate(context.Background()); err != errUpdateFailed {
+	asked := len(e.hosts)
+	if err := e.a.InstallUpdate(e.ctx); err != errUpdateFolder {
 		t.Fatalf("err = %v", err)
 	}
-	if got := e.installed(t); got != "old" || len(e.launch) != 0 {
-		t.Fatalf("installed %q, launches %q", got, e.launch)
+	e.a.autoInstallUpdate(e.ctx)
+	e.a.now = func() time.Time { return time.Now().Add(25 * time.Hour) }
+	e.a.autoInstallUpdate(e.ctx) // told once
+	if got := e.installed(t); got != "old" || len(e.launch) != 0 || len(e.hosts) != asked {
+		t.Fatalf("installed %q, launches %q, hosts %d -> %d", got, e.launch, asked, len(e.hosts))
+	}
+	if len(e.notes) != 1 || e.notes[0] != errUpdateFolder.Error() {
+		t.Fatalf("notes = %q", e.notes)
 	}
 }
 
