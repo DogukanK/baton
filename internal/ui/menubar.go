@@ -24,13 +24,14 @@ import (
 // noIcon is not an image, so the status item drops its icon (systray has no call to clear it).
 var noIcon = []byte{0}
 
-// Menu is the menu bar. It is rebuilt from scratch after every tick and every click.
+// Menu is the menu bar. It is rebuilt from scratch after every tick and every click, but not while it is open.
 type Menu struct {
 	a     *app.App
 	ctx   context.Context // Run's: ends when baton quits
 	mu    sync.Mutex      // one rebuild at a time
 	built bool            // a full menu is showing; guarded by mu
 	ready atomic.Bool
+	later atomic.Bool // a rebuild waits for the menu to close
 }
 
 func NewMenu(a *app.App) *Menu { return &Menu{a: a} }
@@ -39,6 +40,7 @@ func NewMenu(a *app.App) *Menu { return &Menu{a: a} }
 func (m *Menu) Run(ctx context.Context) {
 	m.ctx = ctx
 	systray.Run(func() {
+		watchMenu()
 		systray.SetTooltip("baton")
 		m.ready.Store(true)
 		go func() {
@@ -51,6 +53,10 @@ func (m *Menu) Run(ctx context.Context) {
 
 func (m *Menu) Refresh() {
 	if !m.ready.Load() {
+		return
+	}
+	if menuOpen() {
+		m.refreshOnceClosed()
 		return
 	}
 	m.mu.Lock()
@@ -248,6 +254,21 @@ func (m *Menu) Refresh() {
 	systray.AddSeparator()
 	m.addQuit()
 	m.built = true
+}
+
+// refreshOnceClosed rebuilds the menu when the user has closed it: a rebuild removes every item, so it would close the
+// submenu they are in and move the rows under the pointer. It returns at once, so the poll loop goes on.
+func (m *Menu) refreshOnceClosed() {
+	if !m.later.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		for menuOpen() {
+			time.Sleep(100 * time.Millisecond)
+		}
+		m.later.Store(false)
+		m.Refresh()
+	}()
 }
 
 func (m *Menu) addQuit() {
