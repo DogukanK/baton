@@ -5,11 +5,13 @@ import (
 	"errors"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/DogukanK/baton/internal/chats"
 	"github.com/DogukanK/baton/internal/desktop"
+	"github.com/DogukanK/baton/internal/paths"
 	"github.com/DogukanK/baton/internal/state"
 )
 
@@ -81,17 +83,56 @@ func shortName(alias, email string) string {
 	return name
 }
 
-func RowName(r Row) string { return shortName(r.Alias, r.Email) }
+// names is what baton calls each account: shortName, or the full email when another account is called the same, with
+// the account's number added when that is shared too (one login in two organizations). An alias stays as it is.
+func names(accts []state.Account) map[state.AccountKey]string {
+	short, emails := map[string]int{}, map[string]int{}
+	for _, x := range accts {
+		short[strings.ToLower(shortName(x.Alias, x.Email))]++
+		emails[strings.ToLower(x.Email)]++
+	}
+	out := make(map[state.AccountKey]string, len(accts))
+	for _, x := range accts {
+		name := shortName(x.Alias, x.Email)
+		if x.Alias == "" && short[strings.ToLower(name)] > 1 {
+			name = x.Email
+			if emails[strings.ToLower(x.Email)] > 1 {
+				name += " #" + strconv.Itoa(x.Slot)
+			}
+		}
+		out[x.Key] = name
+	}
+	return out
+}
+
+// RowName is the row's name in the menu; rows from List carry one that no other account has.
+func RowName(r Row) string {
+	if r.Name != "" {
+		return r.Name
+	}
+	return shortName(r.Alias, r.Email)
+}
 
 // AccountName is RowName for a saved account.
-func AccountName(x state.Account) string { return shortName(x.Alias, x.Email) }
+func (a *App) AccountName(k state.AccountKey) string { return a.displayName(k) }
+
+// DesktopElsewhere reports whether Claude Desktop is signed in to another account than x.
+func DesktopElsewhere(x state.Account) bool {
+	uuid, signedIn, err := desktop.LoginState(paths.DesktopDir())
+	return err == nil && signedIn && uuid != "" && uuid != x.Key.AccountUUID
+}
 
 // AddedText is the notification after the menu adds an account.
-func AddedText(x state.Account) string {
-	if !x.HasDesktop {
-		return "Added " + AccountName(x) + " for Claude Code. Claude Desktop is on another account, so its login wasn't saved: sign Desktop in to this account and pick Add again."
+func (a *App) AddedText(x state.Account) string {
+	name := a.displayName(x.Key)
+	switch {
+	case x.HasDesktop:
+	case DesktopElsewhere(x):
+		return "Added " + name + " for Claude Code. Claude Desktop is on another account, so its login wasn't saved: sign Desktop in to this account and pick Add again."
+	default:
+		return "Added " + name + " for Claude Code. To add another, log in to Claude Code with it, then pick Add again."
 	}
-	return "Added " + AccountName(x) + ". To add another, log in to Claude Code with it, then pick Add again."
+	return "Added " + name + ". To add another, log in to Claude Code with it, then pick Add again."
 }
 
 // MenuTitle is the menu bar text: the active account and its 5h usage, "baton" when none is active,
