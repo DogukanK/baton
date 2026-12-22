@@ -60,6 +60,11 @@ jobs:
           "$RUNNER_TEMP/dmgbuild/bin/pip" install --require-hashes --only-binary :all: -r packaging/dmg/requirements.txt
           echo "DMGBUILD=$RUNNER_TEMP/dmgbuild/bin/dmgbuild" >> "$GITHUB_ENV"
 
+      # CI runs on main and pull requests, not on tags, and automatic updates install what this job publishes
+      - name: Vet and test
+        if: steps.secrets.outputs.ok == 'true'
+        run: go vet ./... && go test ./...
+
       - name: Import signing identity and notary key
         if: steps.secrets.outputs.ok == 'true'
         env:

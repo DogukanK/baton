@@ -43,7 +43,7 @@ Don't open an issue. See [SECURITY.md](SECURITY.md).
 
 ## Releases
 
-The maintainer cuts releases by pushing a `vX.Y.Z` tag; `.github/workflows/release.yml` builds, signs, notarizes and publishes them. The first entry of the release notes becomes the "what's new" line in baton's update notice, so merge the most notable pull request first or put a summary line at the top of the notes.
+The maintainer cuts releases by pushing a `vX.Y.Z` tag; `.github/workflows/release.yml` runs the tests, then builds, signs, notarizes and publishes them. A failing test stops the release. The first entry of the release notes becomes the "what's new" line in baton's update notice, so merge the most notable pull request first or put a summary line at the top of the notes.
 
 After a release:
 
