@@ -712,6 +712,36 @@ func TestReportLogsUUIDNotName(t *testing.T) {
 	}
 }
 
+// Errors that name an account, or repeat an email the user typed, reach baton.log without the name.
+func TestLogNeverNamesAnAccount(t *testing.T) {
+	e := newSwitchEnv(t)
+	accts, _ := e.a.Store.Accounts()
+	accts[1].Alias = "" // named by its email's local part
+	accts[1].Email = "secretname@x.com"
+	e.a.Store.SaveAccounts(accts)
+	buf := e.captureLog()
+
+	err := e.a.SetAliasKey(keyA, "secretname@x.com")
+	if err == nil || !strings.Contains(err.Error(), "already in use") {
+		t.Fatalf("SetAliasKey = %v", err)
+	}
+	e.a.Report("rename", err)
+	markUnsaved(keyB)
+	if err = e.a.SwitchCode(context.Background(), keyB); err == nil || !strings.Contains(err.Error(), "secretname") {
+		t.Fatalf("SwitchCode = %v", err)
+	}
+	e.a.Report("switch", err)
+	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 100, "at-B": 10}}
+	api.serve(t, e)
+	e.autoSwitch(t)
+	if err = e.a.Tick(context.Background()); err == nil || strings.Contains(err.Error(), "secretname") || !strings.Contains(err.Error(), acctB) {
+		t.Fatalf("Tick = %v", err) // the daemon logs it
+	}
+	if got := buf.String(); strings.Contains(got, "secretname") || !strings.Contains(got, "rename: ") {
+		t.Fatalf("log = %q", got)
+	}
+}
+
 // tickAt moves the schedule clock to d after the start, then ticks.
 func (e *switchEnv) tickAt(t *testing.T, d time.Duration) {
 	t.Helper()

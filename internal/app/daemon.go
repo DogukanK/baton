@@ -652,7 +652,7 @@ func (a *App) autoSwitch(ctx context.Context) error {
 		if err != nil {
 			a.autoFailAt = a.clock()
 			a.notify("Couldn't switch Claude Code. See baton.log.")
-			errs = append(errs, fmt.Errorf("auto-switch: %w", err))
+			errs = append(errs, errors.New("auto-switch: "+logText(err))) // the tick's error goes to baton.log
 			break
 		}
 		goesOn := "goes on when you send it a message"
@@ -807,13 +807,17 @@ type peopleErr struct{ text, logText string }
 
 func (e peopleErr) Error() string { return e.text }
 
+// logText is err as baton.log may show it.
+func logText(err error) string {
+	if pe := (peopleErr{}); errors.As(err, &pe) {
+		return pe.logText
+	}
+	return err.Error()
+}
+
 // Report logs a failed menu action and tells the user; the error texts are written for people.
 func (a *App) Report(action string, err error) {
-	logged := err.Error()
-	if pe := (peopleErr{}); errors.As(err, &pe) {
-		logged = pe.logText
-	}
-	a.logf("%s: %s", action, logged)
+	a.logf("%s: %s", action, logText(err))
 	a.tell(err.Error())
 }
 

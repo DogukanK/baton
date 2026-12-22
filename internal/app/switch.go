@@ -128,7 +128,8 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 			return fmt.Errorf("baton couldn't save account %s's latest login to the Keychain, so it won't switch to it yet. Try again in a minute. (%w)", to.AccountUUID, err)
 		}
 		if hasUnsaved(to) { // the menu bar app holds it: switching from here would install a dead login
-			return fmt.Errorf("baton's menu bar app hasn't saved %s's latest login yet, so it won't switch to it. Try again in a minute; if it keeps happening, log in to that account in Claude Code and run baton add.", a.displayName(to))
+			return peopleErr{fmt.Sprintf("baton's menu bar app hasn't saved %s's latest login yet, so it won't switch to it. Try again in a minute; if it keeps happening, log in to that account in Claude Code and run baton add.", a.displayName(to)),
+				"account " + to.AccountUUID + "'s latest login isn't saved yet"}
 		}
 		// A ~/.claude.json left behind the Keychain login would make Swap refuse; put it right first when it can be.
 		// Not for an automatic switch: followLive repairs those once a mismatch outlasts a tick.

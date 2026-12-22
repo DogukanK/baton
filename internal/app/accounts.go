@@ -452,7 +452,7 @@ func (a *App) SetAliasKey(k state.AccountKey, alias string) error {
 		}
 		for _, o := range all {
 			if alias != "" && o.Key != x.Key && (o.Alias == alias || strings.EqualFold(o.Email, alias)) {
-				return fmt.Errorf("alias %q is already in use", alias)
+				return peopleErr{fmt.Sprintf("alias %q is already in use", alias), "that alias is already in use"} // it may be an email
 			}
 		}
 		x.Alias = alias
