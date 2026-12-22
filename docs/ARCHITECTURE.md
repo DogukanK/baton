@@ -45,7 +45,7 @@ Every write goes to a temp file and is renamed into place. The first time baton 
 
 ## Chat handoff
 
-Off by default. When it's on, baton decrypts the previous account's saved Desktop cookies in memory, lists its recent chats from claude.ai, and renders the one you pick to Markdown with a short instruction to continue it. The text goes to the clipboard and `~/.baton/handoff/`. It never sends anything, and the HTTP client refuses every method but GET.
+Off by default. When it's on, baton decrypts the previous account's saved Desktop cookies in memory, lists its recent chats from claude.ai, and renders the one you pick to Markdown with a short instruction to continue it. The text goes to the clipboard and `~/.baton/handoff/`, where the daemon deletes it after 30 days. It never sends anything, and the HTTP client refuses every method but GET.
 
 ## Fragile parts
 
