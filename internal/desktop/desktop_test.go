@@ -560,6 +560,22 @@ func TestPartialRestoreBlocksSave(t *testing.T) {
 	}
 }
 
+// An interrupted save leaves copies of the login next to the snapshot; removing the account removes them too.
+func TestRemoveSnapshotRemovesInterruptedCopies(t *testing.T) {
+	d := env(t)
+	login(t, d, uuidB, "B")
+	snap := filepath.Join(paths.Home(), "desktop", uuidB)
+	for _, p := range []string{snap, snap + ".old", snap + ".tmp"} {
+		write(t, filepath.Join(p, "Cookies"), "cookies-B")
+	}
+	if err := RemoveSnapshot(uuidB); err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := filepath.Glob(snap + "*"); len(left) != 0 {
+		t.Fatalf("left: %v", left)
+	}
+}
+
 func TestNullConfig(t *testing.T) {
 	d := env(t)
 	write(t, filepath.Join(d, "config.json"), "null")
