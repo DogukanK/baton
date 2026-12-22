@@ -576,6 +576,37 @@ func TestRemoveSnapshotRemovesInterruptedCopies(t *testing.T) {
 	}
 }
 
+// A token cache key baton has never seen still belongs to the login: it is saved with it and never left behind
+// next to another account's.
+func TestUnknownTokenCacheKeyMovesWithTheLogin(t *testing.T) {
+	d := env(t)
+	login(t, d, uuidB, "B")
+	if err := Save(uuidB); err != nil {
+		t.Fatal(err)
+	}
+	login(t, d, uuidA, "A")
+	setConfigKey(t, d, "oauth:tokenCacheV3", "tc3-A")
+	if err := Save(uuidA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Restore(uuidB); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := config(t, d)["oauth:tokenCacheV3"]; ok {
+		t.Fatalf("A's %v left next to B's login", v)
+	}
+	if _, err := Restore(uuidA); err != nil {
+		t.Fatal(err)
+	}
+	if v := config(t, d)["oauth:tokenCacheV3"]; v != "tc3-A" {
+		t.Fatalf("tokenCacheV3 = %v", v)
+	}
+	write(t, filepath.Join(d, "config.json"), `{"lastKnownAccountUuid":"`+uuidA+`","oauth:tokenCacheV3":"x"}`)
+	if _, signedIn, err := LoginState(d); !signedIn || err != nil {
+		t.Fatalf("signedIn = %v, %v", signedIn, err)
+	}
+}
+
 func TestNullConfig(t *testing.T) {
 	d := env(t)
 	write(t, filepath.Join(d, "config.json"), "null")
