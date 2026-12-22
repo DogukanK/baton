@@ -43,6 +43,10 @@ An account is the pair of account id and org id, because limits are per subscrip
 
 Every write goes to a temp file and is renamed into place. The first time baton changes a login it backs up what was there.
 
+### Whose login is it
+
+A saved login must never be overwritten with another account's, so baton checks who Claude Code's Keychain login belongs to before it saves it anywhere. The ids in the login decide. Some Claude Code versions write none; baton then looks for the saved account with the same refresh token, and asks the profile endpoint once when Claude Code has replaced that token. If `~/.claude.json` names a different account, an older Claude Code process wrote its old state back. baton then goes by the Keychain login, puts `~/.claude.json` in step with it, and follows Claude Code to that account. The daemon does this once the mismatch has lasted a tick, `baton switch` right away.
+
 ## Chat handoff
 
 Off by default. When it's on, baton decrypts the previous account's saved Desktop cookies in memory, lists its recent chats from claude.ai, and renders the one you pick to Markdown with a short instruction to continue it. The text goes to the clipboard and `~/.baton/handoff/`. It never sends anything, and the HTTP client refuses every method but GET.

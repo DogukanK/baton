@@ -248,6 +248,7 @@ func TestRemoveKeepsSnapshotSharedWithAnotherOrg(t *testing.T) {
 	e.desktopLogin(t, acctB)
 	e.a.Add(context.Background())
 	e.login(t, acctB, "org-b2", hour())
+	e.kc.Set("Claude Code-credentials", "tester", []byte(`{"claudeAiOauth":`+credsJSON("b2", hour())+`}`)) // each organization has its own token
 	e.a.Add(context.Background())
 	if err := e.a.Remove("2"); err != nil {
 		t.Fatal(err)
