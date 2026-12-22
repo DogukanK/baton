@@ -602,7 +602,8 @@ func hasUnsaved(k state.AccountKey) bool { _, err := os.Stat(unsavedMarker(k)); 
 
 // saveReadings merges poll results into usage and accounts under the store lock, re-reading both first so a
 // concurrent CLI change survives. A failed reading keeps the last numbers and FetchedAt (the last good
-// reading); a 429 does not even record the error while that reading is younger than staleAfter.
+// reading); a 429 does not even record the error while that reading is younger than staleAfter, unless it replaces
+// a login error: the login works again by then.
 // It returns the accounts that just became unhealthy.
 func (a *App) saveReadings(rs []pollResult, now time.Time) (sick []state.AccountKey, err error) {
 	unlock, err := a.Store.Lock()
@@ -627,7 +628,7 @@ func (a *App) saveReadings(rs []pollResult, now time.Time) (sick []state.Account
 		case r.keep:
 		case r.err != nil:
 			u := us[r.key]
-			if _, limited := errors.AsType[oauth.RateLimitedError](r.err); limited && now.Sub(u.FetchedAt) < staleAfter {
+			if _, limited := errors.AsType[oauth.RateLimitedError](r.err); limited && (u.Err == "" || u.ReadFailed) && now.Sub(u.FetchedAt) < staleAfter {
 				break
 			}
 			u.Err, u.ReadFailed = r.err.Error(), r.readErr
