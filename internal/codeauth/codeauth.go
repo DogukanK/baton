@@ -197,7 +197,7 @@ func Load(kc keychain.Keychain, key state.AccountKey) (oauth.Creds, error) {
 	return credsFromRaw(b)
 }
 
-// ErrSwapInterrupted: a journal names a swap that died mid-way and the live credential matches neither side.
+// ErrSwapInterrupted: a journal names a swap that died mid-way and the live credential matches and names neither side.
 var ErrSwapInterrupted = errors.New("codeauth: interrupted swap needs attention")
 
 // ErrJournalCleanup: the swap finished but its journal could not be removed. Treat the swap as done;
@@ -300,7 +300,11 @@ func recoverLocked(kc keychain.Keychain) error {
 	if err != nil {
 		return err
 	}
+	named, _ := ids(live.Raw) // set by Claude Code versions that write the account into the credential
 	is := func(k state.AccountKey) bool {
+		if named == k { // still true after Claude Code refreshed the token, which then matches no saved one
+			return true
+		}
 		c, err := Load(kc, k)
 		return err == nil && c.RefreshToken == live.RefreshToken && c.AccessToken == live.AccessToken
 	}

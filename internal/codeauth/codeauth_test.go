@@ -737,3 +737,34 @@ func TestLockCredentialsFollowsASymlinkedHome(t *testing.T) {
 		t.Fatalf("err = %v, want ErrLockTimeout", err)
 	}
 }
+
+// Claude Code refreshed the token after the cut, so it matches neither saved side, but the credential names its
+// account itself: To finishes the switch, From clears it, anything less than a full match changes nothing.
+func TestRecoverTrustsTheCredentialsOwnIDs(t *testing.T) {
+	creds := func(k state.AccountKey) string {
+		return `{"accessToken":"at-x","refreshToken":"rt-x","expiresAt":1,"accountUuid":"` + k.AccountUUID + `","organizationUuid":"` + k.OrgUUID + `"}`
+	}
+	for name, c := range map[string]struct {
+		names, config state.AccountKey
+		stuck         bool
+	}{
+		"target":                  {names: keyB, config: keyB},
+		"old account":             {names: keyA, config: keyA},
+		"another account":         {names: keyC, config: keyA, stuck: true},
+		"target, no organization": {names: state.AccountKey{AccountUUID: keyB.AccountUUID}, config: keyA, stuck: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			kc := setup(t, keyA)
+			halfSwap(t, kc, creds(c.names))
+			if err := Recover(kc); errors.Is(err, ErrSwapInterrupted) != c.stuck {
+				t.Fatalf("err = %v", err)
+			}
+			if k := liveOAuthAccount(t); k != c.config {
+				t.Errorf("~/.claude.json names %v", k)
+			}
+			if _, err := os.Stat(journalPath()); errors.Is(err, os.ErrNotExist) == c.stuck {
+				t.Errorf("journal: %v", err)
+			}
+		})
+	}
+}
