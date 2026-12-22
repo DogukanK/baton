@@ -350,6 +350,30 @@ func TestSwitchCodeNoDesktopPendingWhenDisabled(t *testing.T) {
 	}
 }
 
+// A switch elsewhere while Desktop switching is paused drops the older pending one: it would otherwise move Desktop to
+// an account the user has left, days later.
+func TestSwitchWhilePausedDropsAnOlderPendingSwitch(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	e.a.updateState(func(s *state.State) { s.DesktopDisabled, s.DesktopDisabledReason = true, "Desktop config" })
+	if err := e.a.SwitchCode(context.Background(), keyB); err != nil { // the same target stays pending
+		t.Fatal(err)
+	}
+	if st := e.state(t); st.PendingDesktop == nil {
+		t.Fatal("pending switch to the same account dropped")
+	}
+	if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+		t.Fatal(err)
+	}
+	before := desktopFiles(t)
+	if switched, _, err := e.a.TryDesktop(context.Background(), false); switched || err != nil || e.dt.quits != 0 || desktopFiles(t) != before { // the checks pass again
+		t.Fatalf("Desktop moved: %v %v quits=%d", switched, err, e.dt.quits)
+	}
+	if st := e.state(t); st.PendingDesktop != nil || *st.ActiveCode != keyA || *st.ActiveDesktop != keyA {
+		t.Fatalf("state = %+v", st)
+	}
+}
+
 func TestBestTargetSkipsActive(t *testing.T) {
 	e := newSwitchEnv(t)
 	k, err := e.a.BestTarget()

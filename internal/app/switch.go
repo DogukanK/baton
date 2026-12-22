@@ -156,7 +156,11 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 		st.ActiveCode, st.LastSwitch = &to, time.Now()
 		st.NotifiedAllExhausted = false
 	}
-	if !st.DesktopDisabled {
+	if st.DesktopDisabled {
+		if st.PendingDesktop != nil && *st.PendingDesktop != to { // it must not go through once the pause ends
+			st.ClearPending()
+		}
+	} else {
 		cur, cerr := desktop.CurrentAccountUUID()
 		if st.ActiveDesktop == nil && cur != "" {
 			if k, ok := byUUID(accts, cur, nil); ok {
