@@ -182,7 +182,7 @@ func Decide(now time.Time, st state.State, set state.Settings, accts []state.Acc
 	if !Exhausted(cur, set, now) {
 		return Decision{}
 	}
-	if !st.LastSwitch.IsZero() && now.Sub(st.LastSwitch) < set.Cooldown {
+	if !st.LastSwitch.IsZero() && now.Sub(st.LastSwitch).Abs() < set.Cooldown { // Abs: a switch dated far ahead (the clock was wrong) is no reason to wait
 		return Decision{}
 	}
 	limit := TargetLimit(cur, set, now)

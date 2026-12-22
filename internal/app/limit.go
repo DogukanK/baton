@@ -38,7 +38,9 @@ func (a *App) LimitHit(now time.Time) (bool, error) {
 	}
 	defer unlock()
 	st, err := a.Store.State()
-	if err != nil || st.ActiveCode == nil || now.Sub(st.LastSwitch) < limitHitGrace {
+	// Abs: a switch that finished while this waited for the lock is a little ahead of now and still counts; one dated
+	// far ahead (the clock was wrong) doesn't
+	if err != nil || st.ActiveCode == nil || now.Sub(st.LastSwitch).Abs() < limitHitGrace {
 		return false, err
 	}
 	us, err := a.Store.Usage()

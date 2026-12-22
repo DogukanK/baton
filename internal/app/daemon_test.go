@@ -1240,3 +1240,22 @@ func TestScheduleCountsTimeAsleep(t *testing.T) {
 		}
 	}
 }
+
+func TestTickReadsUsageAfterTheClockMovedBack(t *testing.T) {
+	e := newSwitchEnv(t)
+	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 50}, limit: map[string]string{"at-B": "600"}}
+	api.serve(t, e)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 50}, FetchedAt: time.Now().Add(24 * time.Hour)}})
+	e.tickAt(t, 0) // daemon start: A's reading is dated tomorrow
+	if n := api.count("at-" + acctA); n != 1 {
+		t.Fatalf("A read %d times, want 1", n)
+	}
+	e.tickAt(t, -10*time.Minute) // the clock moves back while baton runs, with B waiting out a 429
+	if a, b := api.count("at-"+acctA), api.count("at-B"); a != 2 || b != 2 {
+		t.Fatalf("A read %d times, B %d, want 2 each", a, b)
+	}
+	e.tickAt(t, -9*time.Minute) // and the schedule holds again from there
+	if a, b := api.count("at-"+acctA), api.count("at-B"); a != 2 || b != 2 {
+		t.Fatalf("A read %d times, B %d, want 2 each", a, b)
+	}
+}
