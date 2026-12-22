@@ -43,7 +43,11 @@ const othersWarning = "claude-swap is also switching accounts; run baton import,
 
 // Run is every check, Desktop's first.
 func Run(env Env) []Check {
-	return append(Desktop(env), cookieKey(env), codeLogin(env), sessionsDir(env), ClaudeHooks(env), usage(env), loginItem(env), others(env))
+	out := Desktop(env)
+	if _, err := os.Stat(env.DesktopDir); !errors.Is(err, os.ErrNotExist) { // no Desktop, no cookie key: nothing to check
+		out = append(out, cookieKey(env))
+	}
+	return append(out, codeLogin(env), sessionsDir(env), ClaudeHooks(env), usage(env), loginItem(env), others(env))
 }
 
 // Desktop is the checks Desktop switching depends on: the daemon pauses Desktop switching while one fails.
@@ -121,9 +125,10 @@ func desktopConfig(env Env) Check {
 	return c
 }
 
+// cookieKey only warns: nothing but chat handoff reads Desktop's cookies.
 func cookieKey(env Env) Check {
 	if _, err := env.KC.Get("Claude Safe Storage", "Claude"); err != nil {
-		return Check{Name: "Desktop cookie key", Detail: "can't read Claude Safe Storage from the Keychain"}
+		return Check{Name: "Desktop cookie key", Warn: true, Detail: "can't read Claude Safe Storage from the Keychain, so chat handoff won't work"}
 	}
 	return Check{Name: "Desktop cookie key", OK: true}
 }
