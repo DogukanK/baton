@@ -197,6 +197,37 @@ func TestDesktopQuitRefusedLeavesFilesAndBacksOff(t *testing.T) {
 	}
 }
 
+// Desktop quits only after baton's timeout (its dialog was answered late): the retry still reopens it. One that never
+// quit and that the user closed later, after a retry saw it running, stays closed.
+func TestDesktopThatQuitsLateIsReopened(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	e.dt.quitErr = desktop.ErrQuitRefused
+	e.a.TryDesktop(context.Background(), false)
+	e.dt.running, e.dt.quitErr = false, nil // it quits now
+	e.a.updateState(func(s *state.State) { s.DesktopBackoffUntil = time.Time{} })
+	if switched, _, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("TryDesktop = %v %v", switched, err)
+	}
+	if e.dt.launches != 1 || e.state(t).RelaunchDesktop {
+		t.Fatalf("launches = %d, state = %+v", e.dt.launches, e.state(t))
+	}
+
+	e = newSwitchEnv(t)
+	e.pendingB(t)
+	e.dt.quitErr = desktop.ErrQuitRefused
+	e.a.TryDesktop(context.Background(), false)
+	e.a.updateState(func(s *state.State) { s.DesktopBackoffUntil = time.Time{} })
+	e.a.idle = func() (time.Duration, error) { return 0, nil } // still running, and in use
+	if switched, reason, _ := e.a.TryDesktop(context.Background(), false); switched || reason != "you're active" {
+		t.Fatalf("TryDesktop = %v %q", switched, reason)
+	}
+	e.dt.running = false // the user closes it
+	if switched, _, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil || e.dt.launches != 0 {
+		t.Fatalf("TryDesktop = %v %v, launches %d", switched, err, e.dt.launches)
+	}
+}
+
 func TestDesktopNotRunningSwapsWithoutLaunch(t *testing.T) {
 	e := newSwitchEnv(t)
 	e.dt.running = false
