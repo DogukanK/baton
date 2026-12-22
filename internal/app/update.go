@@ -319,7 +319,8 @@ func (a *App) InstallUpdate(ctx context.Context) error {
 
 // replaceApp puts app in place of the installed one ("" when that is done already; if anything fails the old app
 // stays) and returns with the store lock and desktop.lock held, so neither the replacement nor the restart can cut
-// off a switch from the menu or the CLI. Until unlock, a.Store.Lock (so updateState too) would wait for itself.
+// off a switch that is already running. One that starts meanwhile waits for unlock, and quitting does not wait for it.
+// Until unlock, a.Store.Lock (so updateState too) would wait for itself.
 // It fails with errUpdateBusy while a Desktop switch runs, which can take a minute.
 //
 // The lock order is ticking (the caller holds it), the store lock, desktop.lock: a tick takes the store lock inside
@@ -380,6 +381,9 @@ func (a *App) restart(ctx context.Context) error {
 		case <-time.After(a.restartGrace):
 			err = errors.New("launchd didn't end this process")
 		}
+	}
+	if ctx.Err() != nil {
+		return nil // it ended just then: select picks any ready case
 	}
 	a.logf("update: restart: %v", err)
 	return errUpdateRestart
