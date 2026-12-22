@@ -52,8 +52,17 @@ func TestHandoffSourcePrefersOfferThenNewestSnapshot(t *testing.T) {
 		t.Fatalf("source = %v %v", k, ok)
 	}
 	e.a.OfferHandoff(keyA)
+	if k, ok := e.a.HandoffSource(); !ok || k != keyB {
+		t.Fatalf("source with Desktop back on the offered account = %v %v", k, ok)
+	}
+	e.a.updateState(func(s *state.State) { s.ActiveDesktop = &keyB })
 	if k, ok := e.a.HandoffSource(); !ok || k != keyA {
 		t.Fatalf("offered source = %v %v", k, ok)
+	}
+	accts, _ := e.a.Store.Accounts()
+	e.a.Store.SaveAccounts(accts[1:])
+	if k, ok := e.a.HandoffSource(); ok {
+		t.Fatalf("removed account offered: %v", k)
 	}
 }
 

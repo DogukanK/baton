@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -173,13 +174,11 @@ func ChatLabel(c chats.Conversation) string {
 }
 
 // HandoffSource is the account whose chats the menu offers: the one offered after the last Desktop switch,
-// else the other account whose Desktop snapshot was saved most recently.
+// unless Desktop is back on it or it was removed since, else the other account whose Desktop snapshot was saved
+// most recently.
 func (a *App) HandoffSource() (state.AccountKey, bool) {
 	if !a.chatHandoffOn() {
 		return state.AccountKey{}, false
-	}
-	if k, ok := a.HandoffOffer(); ok {
-		return k, true
 	}
 	accts, err := a.Store.Accounts()
 	if err != nil {
@@ -188,6 +187,10 @@ func (a *App) HandoffSource() (state.AccountKey, bool) {
 	st, err := a.Store.State()
 	if err != nil {
 		return state.AccountKey{}, false
+	}
+	if k, ok := a.HandoffOffer(); ok && (st.ActiveDesktop == nil || k.AccountUUID != st.ActiveDesktop.AccountUUID) &&
+		slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key == k }) {
+		return k, true
 	}
 	var best state.AccountKey
 	var newest time.Time
