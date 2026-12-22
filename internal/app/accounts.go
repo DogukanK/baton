@@ -151,7 +151,7 @@ func (a *App) settleLogin() (live codeauth.Live, interrupted, err error) {
 	}
 	defer unlock()
 	interrupted = codeauth.Recover(a.KC)
-	live, err = codeauth.ReadLive(a.KC)
+	live, err = a.readLive()
 	if errors.Is(err, codeauth.ErrForeignLogin) {
 		live, err = a.fixClaudeJSON(err, false)
 	}

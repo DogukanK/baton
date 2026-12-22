@@ -440,8 +440,11 @@ func Swap(kc keychain.Keychain, from, to state.AccountKey, toAccount map[string]
 	if live.Key != from {
 		return ErrForeignLogin
 	}
-	if err := SaveTo(kc, from, live.Creds); err != nil {
-		return fmt.Errorf("swap: save current login: %w", err)
+	// Not over a newer saved login: Claude Code can have put an old one back from its cache.
+	if saved, err := Load(kc, from); err != nil || saved.ExpiresAt <= live.Creds.ExpiresAt {
+		if err := SaveTo(kc, from, live.Creds); err != nil {
+			return fmt.Errorf("swap: save current login: %w", err)
+		}
 	}
 
 	service, origBlob, blob, err := readBlob(kc)
@@ -541,9 +544,10 @@ var ErrPlaintextLogin = errors.New("Claude Code also has a login in ~/.claude/.c
 // FixOAuthAccount sets ~/.claude.json's oauthAccount to want when Claude Code's Keychain credential is want's
 // (LoginKey) and ~/.claude.json names another. Claude Code sends requests with the credential, so that is the login;
 // ~/.claude.json can fall behind it, e.g. a Claude Code process that started before a switch saves its old
-// oauthAccount back over the new one. A credential that names no organization matches on the account alone.
+// oauthAccount back over the new one. A credential that names no organization matches on the account alone, and one
+// whose refresh token is vouched ("" for none) is want's: the server said so.
 // It reports whether it wrote.
-func FixOAuthAccount(kc keychain.Keychain, want map[string]any) (bool, error) {
+func FixOAuthAccount(kc keychain.Keychain, want map[string]any, vouched string) (bool, error) {
 	key, _ := ids(want)
 	if key.AccountUUID == "" || key.OrgUUID == "" {
 		return false, errors.New("fix ~/.claude.json: saved oauthAccount has no account or organization")
@@ -561,6 +565,9 @@ func FixOAuthAccount(kc keychain.Keychain, want map[string]any) (bool, error) {
 		return false, ErrPlaintextLogin
 	}
 	k, err := LoginKey(kc)
+	if c, _ := UnknownLogin(kc); err == nil && vouched != "" && c.RefreshToken == vouched {
+		k = key
+	}
 	if err != nil || k.AccountUUID != key.AccountUUID || (k.OrgUUID != "" && k.OrgUUID != key.OrgUUID) {
 		return false, err
 	}
