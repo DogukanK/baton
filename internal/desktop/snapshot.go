@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -25,8 +26,16 @@ var (
 
 var (
 	loginPaths = []string{"Cookies", "Cookies-journal", "Local Storage", "Session Storage", "IndexedDB", "WebStorage"}
-	loginKeys  = []string{"oauth:tokenCache", "oauth:tokenCacheV2", "lastKnownAccountUuid", "bootSideSessions", "bootSidebarPlaceholder"}
+	loginKeys  = []string{"lastKnownAccountUuid", "bootSideSessions", "bootSidebarPlaceholder"}
 )
+
+// tokenCacheKey starts every key Desktop keeps tokens under: oauth:tokenCache, oauth:tokenCacheV2 and any later one.
+const tokenCacheKey = "oauth:tokenCache"
+
+// isLoginKey reports whether config.json's key k belongs to the login rather than to the user's settings.
+func isLoginKey(k string) bool {
+	return slices.Contains(loginKeys, k) || strings.HasPrefix(k, tokenCacheKey)
+}
 
 // LoginPaths lists the files and dirs that make up Desktop's login.
 func LoginPaths() []string { return slices.Clone(loginPaths) }
@@ -82,7 +91,12 @@ func LoginState(dir string) (uuid string, signedIn bool, err error) {
 }
 
 func loggedIn(cfg map[string]json.RawMessage) bool {
-	return present(cfg, "oauth:tokenCache") || present(cfg, "oauth:tokenCacheV2")
+	for k, v := range cfg {
+		if strings.HasPrefix(k, tokenCacheKey) && string(bytes.TrimSpace(v)) != "null" {
+			return true
+		}
+	}
+	return false
 }
 
 // snapshotDir rejects anything that is not a single plain path element, since the result is removed and replaced.
@@ -124,8 +138,8 @@ func Save(uuid string) error {
 		return ErrNotLoggedIn
 	}
 	keys := map[string]json.RawMessage{}
-	for _, k := range loginKeys {
-		if v, ok := cfg[k]; ok {
+	for k, v := range cfg {
+		if isLoginKey(k) {
 			keys[k] = v
 		}
 	}
@@ -189,9 +203,7 @@ func Restore(uuid string) (fresh bool, err error) {
 	if fi, err := os.Stat(cfgPath); err == nil {
 		perm = fi.Mode().Perm()
 	}
-	for _, k := range loginKeys {
-		delete(cfg, k)
-	}
+	maps.DeleteFunc(cfg, func(k string, _ json.RawMessage) bool { return isLoginKey(k) })
 	// strip the login keys first: if a file swap fails below, Desktop is left with no account uuid,
 	// so a later Save refuses instead of filing a mixed login under the old account
 	if err := writeConfig(cfgPath, cfg, perm); err != nil {
@@ -218,8 +230,8 @@ func Restore(uuid string) (fresh bool, err error) {
 		}
 	}
 
-	for _, k := range loginKeys {
-		if v, ok := saved[k]; ok {
+	for k, v := range saved {
+		if isLoginKey(k) {
 			cfg[k] = v
 		}
 	}
@@ -235,11 +247,6 @@ func writeConfig(path string, cfg map[string]json.RawMessage, perm os.FileMode) 
 		return err
 	}
 	return fsx.WriteFileAtomic(path, buf.Bytes(), perm)
-}
-
-func present(cfg map[string]json.RawMessage, k string) bool {
-	v, ok := cfg[k]
-	return ok && string(bytes.TrimSpace(v)) != "null"
 }
 
 // BackupLogin copies Desktop's login set plus config.json into dst (a new directory), for the one-time safety backup.
