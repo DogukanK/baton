@@ -163,7 +163,7 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 	} else {
 		adoptDesktop(&st, accts)
 		cur, cerr := desktop.CurrentAccountUUID()
-		half := st.DesktopHalfRestored && cur == ""
+		half := st.DesktopHalfRestored                                      // also when the restore got done and baton died: TryDesktop finishes the switch
 		used := st.ActiveDesktop != nil || cur != "" || cerr != nil || half // unreadable config: let TryDesktop report it
 		switch {
 		// Desktop's login is per account, not per org, so Desktop on to's account is already there. Not when a
@@ -284,19 +284,6 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		return a.nothingToSwitch(st, force)
 	}
 	target := *st.PendingDesktop
-	if cur, signedIn, err := desktop.LoginState(paths.DesktopDir()); err == nil && signedIn && cur == target.AccountUUID {
-		// already there, signed in by hand: no restart
-		err := a.updateState(func(s *state.State) {
-			s.ActiveDesktop, s.DesktopBackoffUntil = &target, time.Time{}
-			if s.PendingDesktop != nil && *s.PendingDesktop == target {
-				s.ClearPending()
-			}
-		})
-		if err != nil {
-			return false, "", err
-		}
-		return a.nothingToSwitch(st, force)
-	}
 	wait := func(reason string, err error) (bool, string, error) {
 		serr := a.updateState(func(s *state.State) {
 			if s.PendingDesktop != nil && *s.PendingDesktop == target {
@@ -310,6 +297,33 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 			a.notify(foreignDesktopMsg)
 		}
 		return wait(foreignDesktopMsg, err)
+	}
+
+	if cur, signedIn, err := desktop.LoginState(paths.DesktopDir()); err == nil && signedIn && cur == target.AccountUUID {
+		// Already there: signed in by hand, or baton died once the restore was done. No restart.
+		running, err := a.Desktop.Running()
+		if err != nil {
+			return wait("can't tell if Claude Desktop is running", err)
+		}
+		var shareErr error
+		if !running { // sessions can only be shared while Desktop is quit
+			accts, err := a.Store.Accounts()
+			if err != nil {
+				return false, "", err
+			}
+			shareErr = shareSessions(accts)
+		}
+		err = a.updateState(func(s *state.State) {
+			s.ActiveDesktop, s.DesktopBackoffUntil = &target, time.Time{}
+			if s.PendingDesktop != nil && *s.PendingDesktop == target {
+				s.ClearPending()
+			}
+		})
+		if err != nil {
+			return false, "", errors.Join(shareErr, err)
+		}
+		_, reason, err := a.nothingToSwitch(st, force)
+		return false, reason, errors.Join(shareErr, err)
 	}
 
 	if !force {
@@ -349,7 +363,8 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		noNotice := in
 		noNotice.Notice = 0
 		ok, _ := engine.CanRestartDesktop(noNotice, set)
-		if ok && !st.PendingManual { // the user's own switch goes ahead: they asked for that account
+		// the user's own switch goes ahead: they asked for that account; and any account beats a half-restored login
+		if ok && !st.PendingManual && !st.DesktopHalfRestored {
 			if us, err := a.Store.Usage(); err == nil && engine.Limited(us[target], in.Now) {
 				return wait("the other account is out of room too", nil) // a restart would gain nothing
 			}
@@ -457,17 +472,23 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		}
 	}
 
-	keys := make([]state.AccountKey, len(accts))
-	for i, x := range accts {
-		keys[i] = x.Key
-	}
-	_, shareErr := sessions.Share(paths.DesktopDir(), paths.Home(), keys)
+	shareErr := shareSessions(accts)
 	half = false
 	err = errors.Join(shareErr, a.commitDesktop(target, cur, saved), relaunch())
 	if prev != nil && *prev != target && desktop.HasSnapshot(prev.AccountUUID) {
 		a.OfferHandoff(*prev)
 	}
 	return true, "", err
+}
+
+// shareSessions merges the Code tab sessions of every saved account. Desktop must be quit.
+func shareSessions(accts []state.Account) error {
+	keys := make([]state.AccountKey, len(accts))
+	for i, x := range accts {
+		keys[i] = x.Key
+	}
+	_, err := sessions.Share(paths.DesktopDir(), paths.Home(), keys)
+	return err
 }
 
 // nothingToSwitch answers TryDesktop when nothing is pending or Desktop switching is paused. A Desktop baton quit
@@ -669,7 +690,8 @@ func (a *App) restartInputs(st state.State) engine.RestartInputs {
 		PostponedUntil: st.PostponedUntil,
 		Notice:         a.notice,
 	}
-	if st.ActiveDesktop != nil && !st.PendingManual { // the user asked for it: no need to wait for a limit
+	// The user asked for it, or Desktop's login is half-restored and so on no account: no need to wait for a limit.
+	if st.ActiveDesktop != nil && !st.PendingManual && !st.DesktopHalfRestored {
 		// only a real limit, not the 95% threshold: Desktop restarts are disruptive
 		us, err := a.Store.Usage()
 		u := us[*st.ActiveDesktop]

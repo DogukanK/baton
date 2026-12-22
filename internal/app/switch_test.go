@@ -460,6 +460,63 @@ func TestCrashDuringRestoreIsFinished(t *testing.T) {
 	e.wantDesktopOn(t, keyB, 0)
 }
 
+// baton died after a restore finished but before it was recorded: the next try, or the user switching again, still
+// shares the Code tab sessions before Desktop opens.
+func TestCrashAfterRestoreStillSharesSessions(t *testing.T) {
+	for _, tc := range []struct{ relaunch, again bool }{{true, false}, {false, false}, {false, true}} {
+		e := newSwitchEnv(t)
+		e.dt.running = false
+		e.pendingB(t)
+		dir := filepath.Join(paths.DesktopDir(), "claude-code-sessions")
+		os.MkdirAll(filepath.Join(dir, acctA, orgA), 0o700)
+		os.WriteFile(filepath.Join(dir, acctA, orgA, "local_1.json"), []byte(`{"lastActivityAt":1}`), 0o600)
+		e.a.updateState(func(s *state.State) { s.RelaunchDesktop, s.DesktopHalfRestored = tc.relaunch, true })
+		if _, err := desktop.Restore(acctB); err != nil {
+			t.Fatal(err)
+		}
+		if tc.again {
+			e.pendingB(t)
+		}
+		if _, reason, err := e.a.TryDesktop(context.Background(), false); reason != "" || err != nil {
+			t.Fatalf("%+v: TryDesktop = %q %v", tc, reason, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, acctB, orgB, "local_1.json")); err != nil {
+			t.Fatalf("%+v: A's session is missing on B: %v", tc, err)
+		}
+		launches := 0
+		if tc.relaunch {
+			launches = 1
+		}
+		e.wantDesktopOn(t, keyB, launches)
+	}
+}
+
+// The user opened Desktop on a half-restored login: it is on no account, so the repair doesn't wait for one to fill
+// up or for the other to have room, but still for the user to be idle.
+func TestHalfRestoredRepairSkipsTheLimits(t *testing.T) {
+	full := state.Usage{FiveHour: &state.Window{Pct: 100, ResetsAt: time.Now().Add(time.Hour)}, Limited: true}
+	for _, us := range []map[state.AccountKey]state.Usage{
+		{keyA: {FiveHour: &state.Window{Pct: 5}}},
+		{keyA: full, keyB: full},
+	} {
+		e := newSwitchEnv(t)
+		e.autoPendingB(t)
+		e.halfRestored(t)()
+		e.a.updateState(func(s *state.State) { s.PendingManual, s.DesktopBackoffUntil = false, time.Time{} }) // as auto-switch left it
+		e.a.Store.SaveUsage(us)
+		e.dt.running = true
+		e.a.idle = func() (time.Duration, error) { return 0, nil }
+		if switched, reason, _ := e.a.TryDesktop(context.Background(), false); switched || reason != "you're active" {
+			t.Fatalf("active: TryDesktop = %v %q", switched, reason)
+		}
+		e.a.idle = func() (time.Duration, error) { return time.Hour, nil }
+		if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+			t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
+		}
+		e.wantDesktopOn(t, keyB, 1)
+	}
+}
+
 // Retries of a failing restore don't pile up copies of the half-restored login, and one that can't even make a copy
 // (a full disk) never starts Desktop on it.
 func TestFailingRestoreRetries(t *testing.T) {
