@@ -49,6 +49,8 @@ const (
 	errUpdateRestart = updateErr("baton was updated. Quit it and open it again to finish.")
 	errUpdateRunning = updateErr("baton is already installing an update.")
 	errUpdateBusy    = updateErr("Claude Desktop is switching accounts right now. Update baton again in a minute.")
+	errUpdateBundle  = updateErr("baton isn't running from baton.app, so it can't update itself.")
+	errUpdateFolder  = updateErr("baton can't update itself, because you can't change the folder baton.app is in. Move baton.app to the Applications folder in your home folder and open it there, or ask an admin to install the new version.")
 )
 
 // updateGuard sees every request the updater makes, redirects included: GET over https to updateHosts only.
@@ -288,17 +290,19 @@ func (a *App) InstallUpdate(ctx context.Context) error {
 	}
 	defer a.updating.Unlock()
 	dir := filepath.Join(paths.Home(), "update")
-	app := ""
+	app, dst := "", ""
 	var err error
 	if !a.updated.Load() {
-		a.logf("update: downloading")
-		app, err = a.fetchUpdate(ctx, dir)
+		if dst, err = a.updateTarget(); err == nil { // first: without a place to put it there is nothing to download
+			a.logf("update: downloading")
+			app, err = a.fetchUpdate(ctx, dir)
+		}
 	}
 	if err == nil {
 		a.ticking.Lock() // no tick until this process ends, or lives on without a restart
 		defer a.ticking.Unlock()
 		var unlock func()
-		if unlock, err = a.replaceApp(ctx, app); err == nil {
+		if unlock, err = a.replaceApp(ctx, app, dst); err == nil {
 			defer unlock()
 		}
 	}
@@ -321,7 +325,7 @@ func (a *App) InstallUpdate(ctx context.Context) error {
 // The lock order is ticking (the caller holds it), the store lock, desktop.lock: a tick takes the store lock inside
 // ticking, and nothing that holds the store lock waits for ticking. A Desktop switch takes the last two the other
 // way round, which can't deadlock because desktop.lock is only ever tried, never waited for.
-func (a *App) replaceApp(ctx context.Context, app string) (unlock func(), err error) {
+func (a *App) replaceApp(ctx context.Context, app, dst string) (unlock func(), err error) {
 	unlockStore, err := a.Store.Lock()
 	if err != nil {
 		return nil, err
@@ -339,7 +343,7 @@ func (a *App) replaceApp(ctx context.Context, app string) (unlock func(), err er
 		unlockStore()
 	}
 	if err = ctx.Err(); err == nil && app != "" {
-		err = a.swapApp(app)
+		err = fsx.ReplaceDir(dst, func(tmp string) error { return fsx.CopyTree(app, tmp) })
 	}
 	if err != nil {
 		unlock()
@@ -486,21 +490,18 @@ func (a *App) installedBundle() (string, error) {
 	}
 	bundle := filepath.Dir(filepath.Dir(filepath.Dir(exe))) // baton.app/Contents/MacOS/baton
 	if filepath.Ext(bundle) != ".app" {
-		return "", errors.New("baton isn't running from baton.app, so it can't update itself")
+		return "", errUpdateBundle
 	}
 	return bundle, nil
 }
 
-// swapApp puts src in place of the installed app; if anything fails the old app stays.
-func (a *App) swapApp(src string) error {
+// updateTarget is the installed app, once it is clear that baton can replace it there.
+func (a *App) updateTarget() (string, error) {
 	dst, err := a.installedBundle()
-	if err != nil {
-		return err
+	if err == nil && syscall.Access(filepath.Dir(dst), 2) != nil { // W_OK
+		err = errUpdateFolder
 	}
-	if syscall.Access(filepath.Dir(dst), 2) != nil { // W_OK
-		return fmt.Errorf("%s isn't writable, so baton can't replace itself there", filepath.Dir(dst))
-	}
-	return fsx.ReplaceDir(dst, func(tmp string) error { return fsx.CopyTree(src, tmp) })
+	return dst, err
 }
 
 // runAll is runCmd with stderr in the output, for codesign and spctl, which report there. It gives up when ctx ends
