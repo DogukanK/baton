@@ -704,3 +704,16 @@ func TestUntestedDesktopWaitsOnAWarning(t *testing.T) {
 		t.Fatalf("Switch Desktop now = %v %v", switched, err)
 	}
 }
+
+// baton switch must not say no account has room when auto-switch would move to one.
+func TestBestTargetAgreesWithAutoSwitch(t *testing.T) {
+	e := newSwitchEnv(t)
+	reset := time.Now().Add(3 * time.Hour)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{
+		keyA: {FiveHour: &state.Window{Pct: 100, ResetsAt: reset}, FetchedAt: time.Now()},
+		keyB: {FiveHour: &state.Window{Pct: 3, ResetsAt: reset}, FetchedAt: time.Now().Add(-40 * time.Minute), Err: "HTTP 429", ReadFailed: true},
+	})
+	if k, err := e.a.BestTarget(); err != nil || k != keyB {
+		t.Fatalf("BestTarget = %v %v", k, err)
+	}
+}

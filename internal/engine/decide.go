@@ -65,7 +65,7 @@ func Limited(u state.Usage, now time.Time) bool {
 }
 
 // staleMargin is how far below the target limit a failed reading's last numbers must be for the fallback in
-// Decide to trust it: usage may have grown since, but rarely by this much.
+// Best to trust it: usage may have grown since, but rarely by this much.
 const staleMargin = 30
 
 // staleMaxAge is how old a failed reading's last good numbers may be for that fallback.
@@ -88,10 +88,15 @@ func target(a state.Account, u state.Usage, exclude state.AccountKey, limitPct f
 	return p, true
 }
 
-// Best picks the account target allows (strictly) whose max(5h, 7d) at now is lowest; ties go to the earlier 5h
-// reset. InOrder picks by slot instead.
+// Best picks the account target allows whose max(5h, 7d) at now is lowest; ties go to the earlier 5h reset. InOrder
+// picks by slot instead. Usage reads fail often (429s), so with no good reading to go by, an account whose last
+// numbers leave plenty of room is picked too.
 func Best(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limitPct float64, now time.Time) (state.AccountKey, bool) {
-	return best(accts, usage, exclude, limitPct, now, true)
+	k, ok := best(accts, usage, exclude, limitPct, now, true)
+	if !ok {
+		k, ok = best(accts, usage, exclude, limitPct, now, false)
+	}
+	return k, ok
 }
 
 func best(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limitPct float64, now time.Time, strict bool) (state.AccountKey, bool) {
@@ -119,9 +124,14 @@ func best(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude
 }
 
 // InOrder picks the first account by slot, the order shown in baton list, that is enabled, healthy, not exclude
-// and below limitPct. It is the "order" strategy: use up accounts one after another, in the order you set.
+// and below limitPct, falling back like Best. It is the "order" strategy: use up accounts one after another, in the
+// order you set.
 func InOrder(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limitPct float64, now time.Time) (state.AccountKey, bool) {
-	return inOrder(accts, usage, exclude, limitPct, now, true)
+	k, ok := inOrder(accts, usage, exclude, limitPct, now, true)
+	if !ok {
+		k, ok = inOrder(accts, usage, exclude, limitPct, now, false)
+	}
+	return k, ok
 }
 
 func inOrder(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limitPct float64, now time.Time, strict bool) (state.AccountKey, bool) {
@@ -142,14 +152,10 @@ func inOrder(accts []state.Account, usage map[state.AccountKey]state.Usage, excl
 
 // Next picks the auto-switch target with the strategy in set: "order" uses InOrder, anything else Best.
 func Next(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limitPct float64, now time.Time, set state.Settings) (state.AccountKey, bool) {
-	return next(accts, usage, exclude, limitPct, now, set, true)
-}
-
-func next(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limitPct float64, now time.Time, set state.Settings, strict bool) (state.AccountKey, bool) {
 	if set.Strategy == StrategyOrder {
-		return inOrder(accts, usage, exclude, limitPct, now, strict)
+		return InOrder(accts, usage, exclude, limitPct, now)
 	}
-	return best(accts, usage, exclude, limitPct, now, strict)
+	return Best(accts, usage, exclude, limitPct, now)
 }
 
 // Strategies for picking the next account.
@@ -181,10 +187,6 @@ func Decide(now time.Time, st state.State, set state.Settings, accts []state.Acc
 	}
 	limit := TargetLimit(cur, set, now)
 	target, ok := Next(accts, usage, *st.ActiveCode, limit, now, set)
-	if !ok {
-		// Usage reads fail often (429s): an account whose last numbers leave plenty of room beats staying full.
-		target, ok = next(accts, usage, *st.ActiveCode, limit, now, set, false)
-	}
 	if !ok {
 		return Decision{NotifyAllExhausted: !st.NotifiedAllExhausted}
 	}
