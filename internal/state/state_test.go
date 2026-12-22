@@ -100,6 +100,30 @@ func TestFindBySlotEmailAlias(t *testing.T) {
 	}
 }
 
+// One email can be saved for two organizations, and two emails can start the same: Find never picks one of them.
+func TestFindRefusesToGuess(t *testing.T) {
+	s := open(t)
+	if err := s.SaveAccounts([]Account{
+		{Slot: 1, Key: AccountKey{"a", "1"}, Email: "me@x.com"},
+		{Slot: 2, Key: AccountKey{"a", "2"}, Email: "me@x.com", Alias: "team"},
+		{Slot: 3, Key: AccountKey{"b", "1"}, Email: "jane@x.com"},
+		{Slot: 4, Key: AccountKey{"c", "1"}, Email: "jane@y.com", Alias: "me"},
+		{Slot: 5, Key: AccountKey{"d", "1"}, Email: "bob@y.com"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{"me@x.com", "ME@x.com", "jane"} {
+		if a, err := s.Find(q); err == nil || !strings.Contains(err.Error(), " or ") {
+			t.Errorf("Find(%q) = %+v, %v", q, a, err)
+		}
+	}
+	for q, slot := range map[string]int{"1": 1, "team": 2, "me": 4, "jane@x.com": 3, "Bob": 5} {
+		if a, err := s.Find(q); err != nil || a.Slot != slot {
+			t.Errorf("Find(%q) = %+v, %v", q, a, err)
+		}
+	}
+}
+
 func TestLockExcludes(t *testing.T) {
 	s := open(t)
 	unlock, err := s.Lock()

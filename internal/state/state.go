@@ -211,7 +211,9 @@ func (s *Store) SaveSettings(v Settings) error {
 		v.Cooldown.String(), v.PollEvery.String(), v.InputIdle.String(), v.Strategy, v.ChatHandoff, v.AutoContinue, v.AutoUpdate})
 }
 
-// Find matches in three passes: slot number, then email (case-insensitive), then alias (exact).
+// Find matches in four passes: slot number, then email (case-insensitive), then alias (exact), then the part of the
+// email before the @, which is how baton shows an account without an alias. An email or a part of it that fits
+// several accounts is an error, so nothing happens to the wrong one.
 func (s *Store) Find(query string) (Account, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
@@ -228,15 +230,32 @@ func (s *Store) Find(query string) (Account, error) {
 			}
 		}
 	}
-	for _, a := range accts {
-		if strings.EqualFold(a.Email, query) {
-			return a, nil
+	only := func(match func(a Account) bool) (found Account, ok bool, err error) {
+		var slots []string
+		for _, a := range accts {
+			if match(a) {
+				found, slots = a, append(slots, strconv.Itoa(a.Slot))
+			}
 		}
+		if len(slots) > 1 {
+			return Account{}, false, fmt.Errorf("%q fits %d accounts. Use the account's number instead: %s. Run baton list to see which is which.",
+				query, len(slots), strings.Join(slots, " or "))
+		}
+		return found, len(slots) == 1, nil
+	}
+	if a, ok, err := only(func(a Account) bool { return strings.EqualFold(a.Email, query) }); ok || err != nil {
+		return a, err
 	}
 	for _, a := range accts {
 		if a.Alias == query {
 			return a, nil
 		}
+	}
+	if a, ok, err := only(func(a Account) bool {
+		name, _, _ := strings.Cut(a.Email, "@")
+		return strings.EqualFold(name, query)
+	}); ok || err != nil {
+		return a, err
 	}
 	return Account{}, fmt.Errorf("no account matches %q", query)
 }
