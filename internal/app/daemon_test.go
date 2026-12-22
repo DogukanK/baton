@@ -35,6 +35,8 @@ type fakeAPI struct {
 	calls        map[string]int
 	refresh      int
 	refreshCalls int
+	profileCalls int
+	owner        map[string]state.AccountKey // whose token the profile endpoint says it is; others get HTTP 500
 }
 
 func (f *fakeAPI) serve(t *testing.T, e *switchEnv) {
@@ -66,6 +68,16 @@ func (f *fakeAPI) serve(t *testing.T, e *switchEnv) {
 			}
 			reset := time.Now().Add(3 * time.Hour).UTC().Format(time.RFC3339)
 			w.Write([]byte(`{"five_hour":{"utilization":` + strconv.Itoa(pct) + `,"resets_at":"` + reset + `"},"seven_day":{"utilization":5,"resets_at":"` + reset + `"}}`))
+			return
+		}
+		if r.URL.Path == "/api/oauth/profile" {
+			f.profileCalls++
+			k, ok := f.owner[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]
+			if !ok {
+				w.WriteHeader(500)
+				return
+			}
+			w.Write([]byte(`{"account":{"uuid":"` + k.AccountUUID + `"},"organization":{"uuid":"` + k.OrgUUID + `"}}`))
 			return
 		}
 		f.refreshCalls++

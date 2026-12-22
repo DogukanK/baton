@@ -169,6 +169,7 @@ func TestDoctorUsageRateLimitedIsWarning(t *testing.T) {
 	cj := filepath.Join(t.TempDir(), ".claude.json")
 	os.WriteFile(cj, []byte(`{"oauthAccount":{"accountUuid":"a","organizationUuid":"o"}}`), 0o600)
 	t.Setenv("BATON_CLAUDE_JSON", cj)
+	t.Setenv("BATON_HOME", t.TempDir()) // ReadLive looks up saved accounts there
 	exp := strconv.FormatInt(time.Now().Add(time.Hour).UnixMilli(), 10)
 	env.KC.Set("Claude Code-credentials", os.Getenv("USER"), []byte(`{"claudeAiOauth":{"accessToken":"at","refreshToken":"rt","expiresAt":`+exp+`}}`))
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(429) }))
@@ -206,6 +207,7 @@ func TestDoctorNamesALoginMismatch(t *testing.T) {
 	cj := filepath.Join(t.TempDir(), ".claude.json")
 	os.WriteFile(cj, []byte(`{"oauthAccount":{"accountUuid":"a","organizationUuid":"o"}}`), 0o600)
 	t.Setenv("BATON_CLAUDE_JSON", cj)
+	t.Setenv("BATON_HOME", t.TempDir()) // ReadLive looks up saved accounts there
 	env.KC.Set("Claude Code-credentials", os.Getenv("USER"), []byte(`{"claudeAiOauth":{"accessToken":"at","refreshToken":"rt","expiresAt":1,"accountUuid":"b"}}`))
 	if c := codeLogin(env); c.OK || !c.Warn || !strings.Contains(c.Detail, "different accounts") {
 		t.Fatalf("login check: %+v", c)
