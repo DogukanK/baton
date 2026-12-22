@@ -35,6 +35,8 @@ type Live struct {
 	Key   state.AccountKey
 	Email string
 	Creds oauth.Creds
+	// OAuthAccount is ~/.claude.json's object, from the same read as Key: ids, emails and names, no tokens
+	OAuthAccount map[string]any
 }
 
 func macUser() string {
@@ -223,7 +225,7 @@ func ReadLive(kc keychain.Keychain) (Live, error) {
 	if owner.OrgUUID != "" && owner.OrgUUID != key.OrgUUID {
 		return Live{Creds: c}, fmt.Errorf("%w: Keychain credential and ~/.claude.json disagree on the organization", ErrForeignLogin)
 	}
-	return Live{Key: key, Email: email, Creds: c}, nil
+	return Live{Key: key, Email: email, Creds: c, OAuthAccount: acct}, nil
 }
 
 // LoginReadable reports whether Claude Code's Keychain credential can be read and holds a claudeAiOauth object.

@@ -2,8 +2,12 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -145,4 +149,74 @@ func TestLearnLoginLimits(t *testing.T) {
 	if e.savedRT(t, keyB) != "rt-B" || len(e.kc.Keys()) != n {
 		t.Fatalf("saved B %s, items %v", e.savedRT(t, keyB), e.kc.Keys())
 	}
+}
+
+// slowProfile makes the profile endpoint run during once per request, before it answers with k.
+func (e *switchEnv) slowProfile(t *testing.T, k state.AccountKey, during func()) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if during != nil {
+			during()
+		}
+		w.Write([]byte(`{"account":{"uuid":"` + k.AccountUUID + `","email":"me@x.com"},"organization":{"uuid":"` + k.OrgUUID + `"}}`))
+	}))
+	t.Cleanup(srv.Close)
+	e.a.Client.HTTP, e.a.Client.APIBase, e.a.Client.TokenURL = srv.Client(), srv.URL, srv.URL
+}
+
+// A switch that lands while add waits for the profile must not mix the two accounts.
+func TestAddRefusesALoginThatChangedMeanwhile(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.slowProfile(t, keyA, func() {
+		if codeauth.Swap(e.kc, keyA, keyB, e.account(t, keyB).OAuthAccount) != nil {
+			t.Error("switch failed")
+		}
+		e.a.updateState(func(s *state.State) { s.ActiveCode = &keyB })
+	})
+	if _, err := e.a.Add(context.Background()); !errors.Is(err, errLoginChanged) {
+		t.Fatalf("err = %v, want errLoginChanged", err)
+	}
+	if got := e.account(t, keyA).OAuthAccount["accountUuid"]; got != acctA {
+		t.Errorf("A's oauthAccount names %v", got)
+	}
+	if *e.state(t).ActiveCode != keyB {
+		t.Error("ActiveCode moved off B")
+	}
+	e.slowProfile(t, keyB, nil)
+	if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+		t.Errorf("switch back to A: %v", err)
+	}
+}
+
+// Logging in again and running baton add is what baton tells the user to do, so it must clear the mark by itself.
+func TestAddClearsNeedsSignIn(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.a.update(keyB, func(x *state.Account, _ []state.Account) error {
+		x.Unhealthy, x.RefreshFailures = true, unhealthyAfter
+		return nil
+	})
+	e.login(t, acctB, orgB, hour())
+	if _, err := e.a.Add(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if x := e.account(t, keyB); x.Unhealthy || x.RefreshFailures != 0 {
+		t.Fatalf("still needs sign-in: %+v", x)
+	}
+}
+
+// Run with -race: the menu's add runs next to the daemon's tick, and both repair ~/.claude.json.
+func TestAddAndFollowLiveShareTheRepairSafely(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.staleClaudeJSON(t, "acct-x", "org-x") // stays mismatched, so every call goes through fixClaudeJSON
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 20 {
+			e.a.followLive()
+			e.a.updateState(func(*state.State) { e.a.lastLoginErr = "" }) // so the next repair writes it again
+		}
+	})
+	for range 20 {
+		e.a.Add(context.Background())
+	}
+	wg.Wait()
 }

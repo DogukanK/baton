@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/DogukanK/baton/internal/fsx"
@@ -122,7 +123,10 @@ func defaultSettings() Settings {
 	return Settings{95, 10, 5 * time.Minute, 60 * time.Second, 60 * time.Second, "best", false, false, false}
 }
 
-type Store struct{ dir string }
+type Store struct {
+	dir string
+	mu  sync.Mutex // held with state.lock: a flock alone doesn't synchronise this process's goroutines in Go's eyes
+}
 
 // Open creates the baton home (0700) if needed.
 func Open() (*Store, error) {
