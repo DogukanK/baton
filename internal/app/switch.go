@@ -272,6 +272,12 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	if err != nil {
 		return wait("can't tell if Claude Desktop is running", err)
 	}
+	if running && st.RelaunchDesktop { // it didn't quit last time, or was opened since: nothing to reopen
+		if err := a.updateState(func(s *state.State) { s.RelaunchDesktop = false }); err != nil {
+			return false, "", err
+		}
+		st.RelaunchDesktop = false
+	}
 	accts, err := a.Store.Accounts()
 	if err != nil {
 		return false, "", err
@@ -319,6 +325,11 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		}
 	}
 	if running {
+		// Remembered before quitting: a Desktop that quits after the timeout, or that a failed restore or a crash leaves
+		// quit, is reopened once the switch commits or goes away.
+		if err := a.updateState(func(s *state.State) { s.RelaunchDesktop = true }); err != nil {
+			return wait("couldn't save baton's state", err)
+		}
 		a.notify("Switching Claude Desktop to " + a.displayName(target))
 		if err := a.Desktop.Quit(desktopQuitTimeout); err != nil {
 			// back off on any failure, so a daemon poll doesn't re-announce the switch every minute
@@ -335,10 +346,6 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 				err = nil // expected outcome (a dialog is open), not a failure
 			}
 			return false, "retrying at " + at, errors.Join(err, serr)
-		}
-		// remembered, so a Desktop a failed restore leaves quit is relaunched once the switch commits or goes away
-		if err := a.updateState(func(s *state.State) { s.RelaunchDesktop = true }); err != nil {
-			return wait("couldn't save baton's state", errors.Join(err, a.Desktop.Launch()))
 		}
 	}
 	relaunch := func() error {
@@ -411,10 +418,12 @@ func (a *App) nothingToSwitch(st state.State, force bool) (bool, string, error) 
 	return false, errDesktopPaused.Error(), err
 }
 
-// relaunchDesktop starts Desktop again after baton quit it for a switch, and clears that debt.
+// relaunchDesktop starts Desktop again after baton quit it for a switch, unless it is running, and clears that debt.
 func (a *App) relaunchDesktop() error {
-	if err := a.Desktop.Launch(); err != nil {
-		return err
+	if running, err := a.Desktop.Running(); err != nil || !running {
+		if err := a.Desktop.Launch(); err != nil {
+			return err
+		}
 	}
 	return a.updateState(func(s *state.State) { s.RelaunchDesktop = false })
 }
