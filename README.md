@@ -69,7 +69,7 @@ baton checks GitHub for a new release once a day.
 - **If an update fails,** baton stays on the version it has, tells you once, and tries again a day later. The menu item tries right away.
 - **After an update,** the first start of the new version tells you so, with a line on what's new.
 
-Every update gets the same checks as a download: signed by baton's Developer ID and notarized by Apple.
+Every update gets the same checks as a download: signed by baton's Developer ID and notarized by Apple. An update that needs a newer macOS than yours isn't installed.
 
 ## Add your accounts
 
