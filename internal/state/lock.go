@@ -10,8 +10,13 @@ import (
 
 // Lock takes a blocking exclusive flock on state.lock; call the returned func to release.
 func (s *Store) Lock() (unlock func(), err error) {
-	unlock, _, err = s.flock("state.lock", syscall.LOCK_EX)
-	return unlock, err
+	s.mu.Lock()
+	release, _, err := s.flock("state.lock", syscall.LOCK_EX)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	return sync.OnceFunc(func() { release(); s.mu.Unlock() }), nil
 }
 
 // TryLock takes an exclusive flock on <name> in the baton home without waiting; ok is false when another holder has it.
