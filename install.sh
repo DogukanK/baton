@@ -23,14 +23,35 @@ check_zip() {
 	fi
 }
 
+# cleanup runs on every exit. If the install stopped halfway, it puts the old app back and starts the baton that was
+# running again, so a failed upgrade leaves things as they were.
+cleanup() {
+	[[ -z ${tmp:-} ]] || rm -rf "$tmp"
+	[[ -n ${installing:-} ]] || return 0
+	if [[ ! -e $dest/baton.app && -e $dest/baton.app.old ]]; then
+		mv "$dest/baton.app.old" "$dest/baton.app" || true
+	fi
+	rm -rf "$dest/baton.app.tmp" || true
+	[[ -n ${stopped:-} ]] || return 0
+	for _ in {1..10}; do # launchd may still be ending the copy just stopped
+		if launchctl bootstrap "$domain" "$HOME/Library/LaunchAgents/dev.baton.plist" >/dev/null 2>&1; then
+			say "The install didn't finish. baton was started again." >&2
+			return 0
+		fi
+		sleep 0.5
+	done
+	say "The install didn't finish and baton isn't running. Open baton.app in $dest to start it." >&2
+}
+
 # everything runs from main, so a download cut off halfway executes nothing
 main() {
 	local repo=DogukanK/baton team=HTT6RU8WU4 tag=""
 	[[ $(uname -s) == Darwin ]] || fail "baton runs on macOS only."
 	(($(sw_vers -productVersion | cut -d. -f1) >= 13)) || fail "baton needs macOS 13 or later."
 
-	tmp=$(mktemp -d) # global: the EXIT trap runs after main returns
-	trap 'rm -rf "$tmp"' EXIT
+	tmp=$(mktemp -d) # global, like dest, domain, installing and stopped: the EXIT trap runs after main returns
+	installing="" stopped=""
+	trap cleanup EXIT
 	if [[ -n ${BATON_ZIP:-} ]]; then
 		cp "$BATON_ZIP" "$tmp/baton.zip"
 	else
@@ -63,28 +84,33 @@ main() {
 		[[ $v == "${tag#v}" ]] || fail "the download is version ${v:-unknown}, not ${tag#v}. Nothing was installed."
 	fi
 
-	local dest=/Applications
+	dest=/Applications
 	if [[ ! -w $dest ]]; then
 		dest=$HOME/Applications
 		mkdir -p "$dest"
 	fi
-	# a running baton is stopped first; its own install starts it again
-	local domain=gui/$(id -u)
+	# everything that can easily fail comes before a running baton is stopped
+	installing=1
+	rm -rf "$dest/baton.app.tmp" "$dest/baton.app.old" ||
+		fail "couldn't delete an old copy in $dest. Delete baton.app.old there, then run this again. Nothing was installed."
+	ditto "$app" "$dest/baton.app.tmp" || fail "couldn't copy baton to $dest. Nothing was installed."
+	# a running baton is stopped before its app is replaced; the new one's install starts it again
+	domain=gui/$(id -u)
 	if launchctl print "$domain/dev.baton" >/dev/null 2>&1; then
+		stopped=1
 		launchctl bootout "$domain/dev.baton" || true
 		for _ in {1..25}; do
 			launchctl print "$domain/dev.baton" >/dev/null 2>&1 || break
 			sleep 0.2
 		done
 	fi
-	rm -rf "$dest/baton.app.tmp" "$dest/baton.app.old"
-	ditto "$app" "$dest/baton.app.tmp"
 	[[ -e $dest/baton.app ]] && mv "$dest/baton.app" "$dest/baton.app.old"
 	mv "$dest/baton.app.tmp" "$dest/baton.app"
-	rm -rf "$dest/baton.app.old"
+	rm -rf "$dest/baton.app.old" || say "Couldn't delete the old version. You can delete $dest/baton.app.old yourself."
 	say "Installed $("$dest/baton.app/Contents/MacOS/baton" version) in $dest."
 
 	"$dest/baton.app/Contents/MacOS/baton" install
+	installing=""
 	say "Next: log in to Claude Code with each account and pick \"Add the account Claude Code is logged in to\" in the baton menu, or run baton add."
 }
 
