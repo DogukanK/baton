@@ -419,6 +419,9 @@ func (a *App) fetchUpdate(ctx context.Context, dir string) (string, error) {
 	if err := a.checkBundleVersion(ctx, app, rel.Tag); err != nil {
 		return "", err
 	}
+	if err := a.checkMacOS(ctx, app); err != nil {
+		return "", err
+	}
 	return app, nil
 }
 
@@ -435,6 +438,28 @@ func (a *App) checkBundleVersion(ctx context.Context, app, tag string) error {
 		return fmt.Errorf("app version %q doesn't match release %s newer than %s", v, tag, a.version)
 	}
 	return nil
+}
+
+// checkMacOS refuses an app that asks for a newer macOS than this Mac runs: it could leave the user without a
+// baton that starts. When either version can't be read there is nothing to hold against the update.
+func (a *App) checkMacOS(ctx context.Context, app string) error {
+	out, err := a.runAll(ctx, "/usr/bin/plutil", "-extract", "LSMinimumSystemVersion", "raw", "-o", "-",
+		filepath.Join(app, "Contents", "Info.plist"))
+	need, ok := macOSVersion(out)
+	if err != nil || !ok {
+		return nil
+	}
+	out, err = a.runAll(ctx, "/usr/bin/sw_vers", "-productVersion")
+	if have, ok := macOSVersion(out); err != nil || !ok || slices.Compare(have, need) >= 0 {
+		return nil
+	}
+	return updateErr(fmt.Sprintf("The new version of baton needs macOS %d.%d or later, so baton stays on %s.", need[0], need[1], strings.TrimPrefix(a.version, "v")))
+}
+
+// macOSVersion parses "14", "14.1" or "14.1.2", a missing part being 0.
+func macOSVersion(out []byte) ([]int, bool) {
+	s := strings.TrimSpace(string(out))
+	return semver(s + strings.Repeat(".0", max(0, 2-strings.Count(s, "."))))
 }
 
 func (a *App) download(ctx context.Context, url, dst string) error {

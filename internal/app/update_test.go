@@ -53,6 +53,8 @@ type updateEnv struct {
 	body     string // release notes, already JSON-escaped
 	redirect string // where github.com sends the download
 	zip      []byte
+	minOS    string // the release's LSMinimumSystemVersion; "" leaves it out
+	macOS    string // sw_vers -productVersion
 	team     string // TeamIdentifier codesign reports
 	spctl    string // spctl's output
 	launch   [][]string
@@ -67,7 +69,7 @@ type updateEnv struct {
 // whose latest release is v1.3.0 with a properly signed and notarized zip.
 func newUpdateEnv(t *testing.T) *updateEnv {
 	t.Helper()
-	e := &updateEnv{env: newEnv(t), tag: "v1.3.0", redirect: "https://objects.githubusercontent.com/blob", team: updateTeam,
+	e := &updateEnv{env: newEnv(t), tag: "v1.3.0", minOS: "13.0", macOS: "15.5", redirect: "https://objects.githubusercontent.com/blob", team: updateTeam,
 		spctl: "baton.app: accepted\nsource=Notarized Developer ID\norigin=Developer ID Application: X (" + updateTeam + ")\n"}
 	e.ctx, e.quit = context.WithCancel(context.Background())
 	t.Cleanup(e.quit)
@@ -128,6 +130,8 @@ func newUpdateEnv(t *testing.T) *updateEnv {
 			return nil, nil
 		case "/usr/bin/plutil":
 			return plutil(args...)
+		case "/usr/bin/sw_vers":
+			return []byte(e.macOS + "\n"), nil
 		}
 		return nil, errors.New("unexpected command " + name)
 	}
@@ -138,11 +142,15 @@ func newUpdateEnv(t *testing.T) *updateEnv {
 func (e *updateEnv) pack(t *testing.T, version string) {
 	t.Helper()
 	src := filepath.Join(t.TempDir(), "baton.app")
+	minOS := ""
+	if e.minOS != "" {
+		minOS = "<key>LSMinimumSystemVersion</key><string>" + e.minOS + "</string>"
+	}
 	writeAll(t, map[string]string{
 		filepath.Join(src, "Contents", "marker"): "new",
 		filepath.Join(src, "Contents", "Info.plist"): `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>` + version + `</string></dict></plist>
+<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>` + version + `</string>` + minOS + `</dict></plist>
 `,
 	})
 	os.Chmod(filepath.Join(src, "Contents", "marker"), 0o755)
@@ -357,6 +365,34 @@ func TestInstallUpdateRefuses(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestInstallUpdateNeedsNewerMacOS(t *testing.T) {
+	for _, c := range []struct {
+		min, macOS string
+		ok         bool
+	}{
+		{"14.0", "13.6.1", false},
+		{"14.1", "14", false},
+		{"14.0", "14.0", true},
+		{"14", "14.0.1", true},
+		{"13.0", "26.1", true},
+		{"", "13.0", true},   // not said
+		{"14.0", "", true},   // unknown
+		{"soon", "13", true}, // unreadable
+	} {
+		e := autoUpdateEnv(t)
+		e.minOS, e.macOS = c.min, c.macOS
+		e.pack(t, "1.3.0")
+		e.a.autoInstallUpdate(e.ctx)
+		if got := e.installed(t); (got == "new") != c.ok {
+			t.Errorf("needs %q on %q: installed %q", c.min, c.macOS, got)
+		}
+		want := "The new version of baton needs macOS " + c.min + " or later, so baton stays on 1.2.0."
+		if !c.ok && (len(e.notes) != 1 || e.notes[0] != want) {
+			t.Errorf("notes = %q, want %q", e.notes, want)
+		}
 	}
 }
 
