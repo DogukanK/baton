@@ -290,7 +290,13 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		in := a.restartInputs(st)
 		noNotice := in
 		noNotice.Notice = 0
-		if ok, _ := engine.CanRestartDesktop(noNotice, set); ok && in.Notice > 0 {
+		ok, _ := engine.CanRestartDesktop(noNotice, set)
+		if ok && !st.PendingManual { // the user's own switch goes ahead: they asked for that account
+			if us, err := a.Store.Usage(); err == nil && engine.Limited(us[target], in.Now) {
+				return wait("the other account is out of room too", nil) // a restart would gain nothing
+			}
+		}
+		if ok && in.Notice > 0 {
 			// Only the notice is left. It runs from when the user is told, which can be long after Code switched
 			// (Desktop's account may fill up hours later): tell them now if this pending switch hasn't been.
 			if st.NoticeSince.IsZero() { // a new target clears it
