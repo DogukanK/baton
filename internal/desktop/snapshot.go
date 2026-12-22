@@ -261,11 +261,11 @@ func BackupLogin(dst string) error {
 	return nil
 }
 
-// RemoveSnapshot deletes the saved login for uuid.
+// RemoveSnapshot deletes the saved login for uuid, and the copies an interrupted save can leave next to it.
 func RemoveSnapshot(uuid string) error {
 	dir, err := snapshotDir(uuid)
 	if err != nil {
 		return err
 	}
-	return fsx.RemoveAny(dir)
+	return errors.Join(fsx.RemoveAny(dir), fsx.RemoveAny(dir+".tmp"), fsx.RemoveAny(dir+".old"))
 }
