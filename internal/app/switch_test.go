@@ -541,6 +541,32 @@ func TestDesktopRestartsOnlyWhenLimited(t *testing.T) {
 	}
 }
 
+// An automatic switch doesn't restart Desktop onto an account that is full as well; one the user asked for does.
+func TestAutoDesktopSwitchWaitsWhileTheTargetIsFull(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.a.notice = 2 * time.Minute
+	e.autoPendingB(t)
+	full := state.Usage{FiveHour: &state.Window{Pct: 100, ResetsAt: time.Now().Add(time.Hour)}, Limited: true}
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: full, keyB: full})
+	if switched, reason, err := e.a.TryDesktop(context.Background(), false); switched || err != nil || reason != "the other account is out of room too" || e.dt.quits != 0 || len(e.notes) != 0 {
+		t.Fatalf("TryDesktop = %v %q %v, quits %d, notes %q", switched, reason, err, e.dt.quits, e.notes)
+	}
+	e.a.notice = 0
+	reset := full
+	reset.FiveHour = &state.Window{Pct: 100, ResetsAt: time.Now().Add(-time.Minute)}
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: full, keyB: reset}) // B has room again
+	if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("after the reset: TryDesktop = %v %q %v", switched, reason, err)
+	}
+
+	e = newSwitchEnv(t)
+	e.pendingB(t)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: full, keyB: full})
+	if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("manual: TryDesktop = %v %q %v", switched, reason, err)
+	}
+}
+
 // The user's own switch moves Desktop without waiting for its account to run out, but still waits for a busy
 // session and for the notice, and only gives the notice once nothing else holds the restart back.
 func TestManualSwitchDoesNotWaitForTheLimit(t *testing.T) {
