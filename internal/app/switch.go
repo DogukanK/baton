@@ -161,12 +161,8 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 			st.ClearPending()
 		}
 	} else {
+		adoptDesktop(&st, accts)
 		cur, cerr := desktop.CurrentAccountUUID()
-		if st.ActiveDesktop == nil && cur != "" {
-			if k, ok := byUUID(accts, cur, nil); ok {
-				st.ActiveDesktop = &k
-			}
-		}
 		half := st.DesktopHalfRestored && cur == ""
 		used := st.ActiveDesktop != nil || cur != "" || cerr != nil || half // unreadable config: let TryDesktop report it
 		switch {
@@ -185,6 +181,45 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 		}
 	}
 	return a.Store.SaveState(st)
+}
+
+// adoptDesktop sets st.ActiveDesktop to the saved account Desktop is really on, when the user signed it in by hand,
+// and reports whether that changed st. A signed-out Desktop can still name its last account, so that one counts only
+// while baton knows no better.
+func adoptDesktop(st *state.State, accts []state.Account) bool {
+	cur, signedIn, err := desktop.LoginState(paths.DesktopDir())
+	if err != nil || cur == "" || (st.ActiveDesktop != nil && !signedIn) {
+		return false
+	}
+	k, ok := byUUID(accts, cur, st.ActiveDesktop)
+	if !ok || (st.ActiveDesktop != nil && *st.ActiveDesktop == k) {
+		return false
+	}
+	st.ActiveDesktop = &k
+	return true
+}
+
+// followDesktop is followLive for Desktop.
+func (a *App) followDesktop() {
+	unlock, err := a.Store.Lock()
+	if err != nil {
+		a.logf("check Claude Desktop's login: %v", err)
+		return
+	}
+	defer unlock()
+	st, err := a.Store.State()
+	if err != nil {
+		return // the tick reports it
+	}
+	accts, err := a.Store.Accounts()
+	if err != nil || !adoptDesktop(&st, accts) {
+		return
+	}
+	if err := a.Store.SaveState(st); err != nil {
+		a.logf("check Claude Desktop's login: %v", err)
+		return
+	}
+	a.logf("Claude Desktop is on account %s: baton follows it", st.ActiveDesktop.AccountUUID)
 }
 
 // adoptCodeLogin sets st.ActiveCode to the saved account Claude Code is really on, for a switch the user asks for
@@ -249,6 +284,19 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		return a.nothingToSwitch(st, force)
 	}
 	target := *st.PendingDesktop
+	if cur, signedIn, err := desktop.LoginState(paths.DesktopDir()); err == nil && signedIn && cur == target.AccountUUID {
+		// already there, signed in by hand: no restart
+		err := a.updateState(func(s *state.State) {
+			s.ActiveDesktop, s.DesktopBackoffUntil = &target, time.Time{}
+			if s.PendingDesktop != nil && *s.PendingDesktop == target {
+				s.ClearPending()
+			}
+		})
+		if err != nil {
+			return false, "", err
+		}
+		return a.nothingToSwitch(st, force)
+	}
 	wait := func(reason string, err error) (bool, string, error) {
 		serr := a.updateState(func(s *state.State) {
 			if s.PendingDesktop != nil && *s.PendingDesktop == target {

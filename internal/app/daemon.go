@@ -158,6 +158,7 @@ type pollResult struct {
 // Desktop attempt.
 func (a *App) Tick(ctx context.Context) error {
 	a.followLive()
+	a.followDesktop()
 	accts, err := a.Store.Accounts()
 	if err != nil {
 		return err
