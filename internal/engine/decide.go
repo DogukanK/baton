@@ -72,15 +72,17 @@ const staleMargin = 30
 const staleMaxAge = 2 * time.Hour
 
 // target reports an account's max(5h, 7d) at now and whether it may be switched to: enabled, healthy, its saved
-// login not failing to refresh, and below limitPct. strict: a failed reading only qualifies once its windows have
-// reset, since its old numbers may understate the account's use. Not strict: it also qualifies when its last
-// numbers sit staleMargin below limitPct and the error was the usage request's own (ReadFailed), not the login's.
+// login working, and below limitPct. A failed usage request (ReadFailed) leaves old numbers, which may understate
+// the account's use. strict: it only qualifies once its windows have reset. Not strict: also when those numbers sit
+// staleMargin below limitPct.
 func target(a state.Account, u state.Usage, exclude state.AccountKey, limitPct float64, now time.Time, strict bool) (float64, bool) {
 	p, ok := maxPct(u, now)
 	switch {
 	case a.Key == exclude, a.Disabled, a.Unhealthy, a.RefreshFailures > 0, !ok, p >= limitPct:
 		return p, false
-	case u.Err != "" && p > 0 && (strict || !u.ReadFailed || p > limitPct-staleMargin || now.Sub(u.FetchedAt) > staleMaxAge):
+	case u.Err != "" && !u.ReadFailed: // the saved login fails: switching to it would too, however much room it has
+		return p, false
+	case u.Err != "" && p > 0 && (strict || p > limitPct-staleMargin || now.Sub(u.FetchedAt) > staleMaxAge):
 		return p, false
 	}
 	return p, true

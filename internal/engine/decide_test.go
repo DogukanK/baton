@@ -243,7 +243,7 @@ func TestDecideAtRealLimitWithStaleReading(t *testing.T) {
 
 func TestBestSkipsStaleTargetUntilItResets(t *testing.T) {
 	later := now.Add(time.Hour)
-	staleLow := state.Usage{FiveHour: &state.Window{Pct: 20, ResetsAt: later}, Err: "HTTP 500"}
+	staleLow := state.Usage{FiveHour: &state.Window{Pct: 20, ResetsAt: later}, FetchedAt: now.Add(-3 * time.Hour), Err: "HTTP 500", ReadFailed: true}
 	u := map[state.AccountKey]state.Usage{kA: use(100, 0, later), kB: staleLow}
 	if _, ok := Best(accs[:2], u, kA, set.ThresholdPct, now); ok {
 		t.Fatal("a stale 20% may be far higher by now")
@@ -307,5 +307,21 @@ func TestTargetsSkipAccountsFailingToRefresh(t *testing.T) {
 	u := map[state.AccountKey]state.Usage{kA: use(97, 0, later), kB: use(0, 0, later)}
 	if d := Decide(now, active(), set, accts, u); d.Switch {
 		t.Fatalf("switched to an account failing to refresh: %+v", d)
+	}
+}
+
+// A saved login that fails stays unusable when its usage windows reset: it would win every tick with 0% used, fail,
+// and keep Claude Code from ever reaching an account that works.
+func TestTargetsSkipAFailedLoginAfterItsReset(t *testing.T) {
+	past, later := now.Add(-time.Minute), now.Add(time.Hour)
+	b := use(40, 40, past)
+	b.SevenDay.ResetsAt, b.FetchedAt, b.Err = past, now.Add(-time.Hour), "keychain: item not found"
+	u := map[state.AccountKey]state.Usage{kA: use(100, 0, later), kB: b, kC: use(30, 0, later)}
+	if d := Decide(now, active(), set, accs, u); !d.Switch || d.Target != kC {
+		t.Fatalf("want the account whose login works (C): %+v", d)
+	}
+	delete(u, kC)
+	if d := Decide(now, active(), set, accs, u); d.Switch {
+		t.Fatalf("switched to an account whose login fails: %+v", d)
 	}
 }
