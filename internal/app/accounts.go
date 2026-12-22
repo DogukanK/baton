@@ -21,21 +21,18 @@ import (
 
 var (
 	errExpired = errors.New("Your Claude Code login looks expired. Run any claude command once so it refreshes, then run baton add again.")
-	errSwapped = errors.New("A previous switch was interrupted and baton can't tell which account Claude Code is on. Log in again with `claude /login`, then run `baton add`. (Details: ~/.baton/swap-journal.json)")
+	// errLoginChanged: another login landed while Add asked whose the first one was.
+	errLoginChanged = errors.New("Claude Code's login changed while baton was saving it. Run baton add again.")
+	errSwapped      = errors.New("A previous switch was interrupted and baton can't tell which account Claude Code is on. Log in again with `claude /login`, then run `baton add`. (Details: ~/.baton/swap-journal.json)")
 )
 
 // Add captures the live Claude Code login (and Desktop's, when it is the same account). It never refreshes
 // the live token: that would rotate the refresh token Claude Code itself holds.
 // Desktop is copied as-is even if running; the next switch re-saves it after a clean quit.
 func (a *App) Add(ctx context.Context) (state.Account, error) {
-	// An interrupted swap can't tell which account Claude Code is on; the token's own profile below can.
-	interrupted := codeauth.Recover(a.KC)
+	live, interrupted, err := a.settleLogin()
 	if interrupted != nil && !errors.Is(interrupted, codeauth.ErrSwapInterrupted) {
 		return state.Account{}, interrupted
-	}
-	live, err := codeauth.ReadLive(a.KC)
-	if errors.Is(err, codeauth.ErrForeignLogin) { // ~/.claude.json left behind a saved login: put it right
-		live, err = a.fixClaudeJSON(err, false)
 	}
 	if errors.Is(err, keychain.ErrNotFound) {
 		return state.Account{}, errors.New("Claude Code isn't logged in. Run claude, then /login, and try again.")
@@ -67,16 +64,16 @@ func (a *App) Add(ctx context.Context) (state.Account, error) {
 	if email == "" {
 		email = live.Email
 	}
-	oa, err := codeauth.ReadOAuthAccount()
-	if err != nil {
-		return state.Account{}, err
-	}
 
 	unlock, err := a.Store.Lock()
 	if err != nil {
 		return state.Account{}, err
 	}
 	defer unlock()
+	// The profile request ran without the lock: only the login it vouched for may be saved.
+	if now, err := codeauth.ReadLive(a.KC); err != nil || now.Key != live.Key || now.Creds.RefreshToken != live.Creds.RefreshToken {
+		return state.Account{}, errLoginChanged
+	}
 	accts, err := a.Store.Accounts()
 	if err != nil {
 		return state.Account{}, err
@@ -118,8 +115,9 @@ func (a *App) Add(ctx context.Context) (state.Account, error) {
 		idx = len(accts) - 1
 	}
 	acct := &accts[idx]
-	acct.Email, acct.OrgName, acct.OAuthAccount = email, orgName, oa
+	acct.Email, acct.OrgName, acct.OAuthAccount = email, orgName, live.OAuthAccount
 	acct.HasCode = true
+	acct.Unhealthy, acct.RefreshFailures = false, 0 // the profile request just showed the login works
 	acct.HasDesktop = captured || desktop.HasSnapshot(uuid)
 	if err := a.Store.SaveAccounts(accts); err != nil {
 		return state.Account{}, err
@@ -141,6 +139,23 @@ func (a *App) Add(ctx context.Context) (state.Account, error) {
 		return state.Account{}, err
 	}
 	return *acct, nil
+}
+
+// settleLogin reads Claude Code's login under the store lock, after finishing a switch that was cut off and putting a
+// ~/.claude.json left behind a saved login right. interrupted is Recover's error: an interrupted swap can't tell which
+// account Claude Code is on, but the token's own profile can.
+func (a *App) settleLogin() (live codeauth.Live, interrupted, err error) {
+	unlock, err := a.Store.Lock()
+	if err != nil {
+		return codeauth.Live{}, nil, err
+	}
+	defer unlock()
+	interrupted = codeauth.Recover(a.KC)
+	live, err = codeauth.ReadLive(a.KC)
+	if errors.Is(err, codeauth.ErrForeignLogin) {
+		live, err = a.fixClaudeJSON(err, false)
+	}
+	return live, interrupted, err
 }
 
 // captureDesktop saves Desktop's login for uuid when Desktop is signed in to that account. It skips the capture,
