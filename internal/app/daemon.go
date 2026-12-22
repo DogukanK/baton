@@ -77,6 +77,9 @@ func (a *App) RunDaemon(ctx context.Context, fe Frontend) error {
 	if err := pruneUnsavedBackups(a.clock()); err != nil {
 		a.logf("prune old Desktop login backups: %v", err)
 	}
+	if err := pruneHandoffs(a.clock()); err != nil {
+		a.logf("prune old chat transcripts: %v", err)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	go a.loop(ctx, fe.Refresh)
 	fe.Run(ctx)

@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -245,5 +246,36 @@ func TestRecentChatsDoesNotCacheCancellation(t *testing.T) {
 	}
 	if convs, err := e.a.RecentChats(context.Background(), e.key); err != nil || len(convs) != 1 {
 		t.Fatalf("a canceled fetch was cached: %v %v", convs, err)
+	}
+}
+
+func TestPbcopyGetsAUTF8Locale(t *testing.T) {
+	t.Setenv("LC_ALL", "C")
+	if env := pbcopyCmd("ğ").Environ(); !slices.Contains(env, "LC_ALL=en_US.UTF-8") || slices.Contains(env, "LC_ALL=C") {
+		t.Fatal("pbcopy would read the text in another encoding")
+	}
+}
+
+func TestDaemonStartPrunesOldHandoffs(t *testing.T) {
+	e := newEnv(t)
+	dir := filepath.Join(paths.Home(), "handoff")
+	old, recent := filepath.Join(dir, "old.md"), filepath.Join(dir, "new.md")
+	writeAll(t, map[string]string{old: "x", recent: "x"})
+	at := func(p string, age time.Duration) {
+		when := time.Now().Add(-age)
+		if err := os.Chtimes(p, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at(old, 31*24*time.Hour)
+	at(recent, 29*24*time.Hour)
+	if err := e.a.RunDaemon(context.Background(), quitFrontend{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatal("a transcript older than 30 days was kept")
+	}
+	if _, err := os.Stat(recent); err != nil {
+		t.Fatal("a recent transcript was removed")
 	}
 }
