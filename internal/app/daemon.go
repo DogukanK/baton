@@ -170,7 +170,7 @@ func (a *App) Tick(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	now := a.clock()
+	now := a.clock().Round(0) // wall clock only: the monotonic one stands still while the Mac sleeps, and waits must not
 	results := make([]pollResult, len(accts))
 	sem := make(chan struct{}, pollConcurrency)
 	var wg sync.WaitGroup

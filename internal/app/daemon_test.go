@@ -1227,3 +1227,16 @@ func TestTickReadsDisabledAccountDesktopIsLeaving(t *testing.T) {
 		t.Fatal("a disabled account nothing waits for was read")
 	}
 }
+
+// Go's monotonic clock stands still while the Mac sleeps, so the schedule must hold wall-clock times only.
+func TestScheduleCountsTimeAsleep(t *testing.T) {
+	e := newSwitchEnv(t)
+	api := &fakeAPI{usage: map[string]int{"at-B": 10}, limit: map[string]string{"at-" + acctA: "1800"}}
+	api.serve(t, e)
+	e.tickAt(t, 0)
+	for _, k := range []state.AccountKey{keyA, keyB} {
+		if f := e.sched(k); f.at.IsZero() || f.at != f.at.Round(0) || f.until != f.until.Round(0) {
+			t.Fatalf("the schedule holds a monotonic time: %v %v", f.at, f.until)
+		}
+	}
+}
