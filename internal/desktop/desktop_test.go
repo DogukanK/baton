@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/pbkdf2"
@@ -361,7 +362,7 @@ type fakeRunner struct {
 
 func (f *fakeRunner) proc() sysProcess {
 	return sysProcess{
-		run: func(name string, args ...string) error {
+		run: func(_ context.Context, name string, args ...string) error {
 			f.calls = append(f.calls, name+" "+strings.Join(args, " "))
 			if strings.HasSuffix(name, "pgrep") {
 				switch {
@@ -418,7 +419,7 @@ func TestQuitSendsTermWhenAppleScriptFails(t *testing.T) {
 	var calls []string
 	termed := false
 	p := sysProcess{
-		run: func(name string, args ...string) error {
+		run: func(_ context.Context, name string, args ...string) error {
 			calls = append(calls, name+" "+strings.Join(args, " "))
 			switch {
 			case strings.HasSuffix(name, "osascript"):
@@ -452,6 +453,35 @@ func TestQuitSendsTermAfterGracePeriod(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("TERM sent %d times", n)
+	}
+}
+
+// osascript blocks while Desktop shows a dialog or macOS asks for permission: that time counts too, and SIGTERM
+// still goes out.
+func TestQuitDoesNotWaitForAStuckAppleScript(t *testing.T) {
+	termed := false
+	p := sysProcess{
+		run: func(ctx context.Context, name string, args ...string) error {
+			switch {
+			case strings.HasSuffix(name, "osascript"):
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(10 * time.Second):
+				}
+			case strings.HasSuffix(name, "pkill"):
+				termed = true
+			}
+			return nil
+		},
+		sleep: func(time.Duration) {},
+	}
+	start := time.Now()
+	if err := p.Quit(time.Second); !errors.Is(err, ErrQuitRefused) {
+		t.Fatalf("err = %v", err)
+	}
+	if d := time.Since(start); d > 5*time.Second || !termed {
+		t.Fatalf("Quit(1s) took %v, SIGTERM sent: %v", d, termed)
 	}
 }
 
