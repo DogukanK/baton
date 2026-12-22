@@ -9,7 +9,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/DogukanK/baton/internal/codeauth"
+	"github.com/DogukanK/baton/internal/oauth"
 	"github.com/DogukanK/baton/internal/paths"
 )
 
@@ -103,5 +106,37 @@ func TestUninstallPurgeRemovesOnlyBatonData(t *testing.T) {
 	}
 	if desktopFiles(t) != desk {
 		t.Fatal("purge touched Desktop's files")
+	}
+}
+
+func TestPurgeWaitsForTheDaemon(t *testing.T) {
+	e := newSwitchEnv(t)
+	recordRuns(e.a, true)
+	defer func(d time.Duration) { purgeWait = d }(purgeWait)
+	purgeWait = 0
+	keys := len(e.kc.Keys())
+	unlock, ok, err := e.a.Store.TryLock("daemon.lock") // a daemon in the middle of something
+	if err != nil || !ok {
+		t.Fatal(err)
+	}
+	if err := e.a.Uninstall(true); err == nil {
+		t.Fatal("purged under a running daemon")
+	}
+	if _, err := os.Stat(paths.Home()); err != nil || len(e.kc.Keys()) != keys {
+		t.Fatal("refused purge still deleted something")
+	}
+
+	// it finishes: the login it saves last is purged too
+	purgeWait = 10 * time.Second
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		codeauth.SaveTo(e.kc, keyB, oauth.Creds{AccessToken: "n", RefreshToken: "n", ExpiresAt: 1})
+		unlock()
+	}()
+	if err := e.a.Uninstall(true); err != nil {
+		t.Fatal(err)
+	}
+	if ks := e.kc.Keys(); slices.ContainsFunc(ks, func(k [2]string) bool { return k[0] == "baton" }) {
+		t.Fatalf("keychain after purge: %v", ks)
 	}
 }

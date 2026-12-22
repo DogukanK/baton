@@ -315,11 +315,11 @@ func run(args []string, jsonOut bool) error {
 				return errors.New("nothing removed")
 			}
 		}
+		if err := a.Uninstall(purge); err != nil {
+			return err // the baton command stays, to run this again
+		}
 		if exe, err := selfPath(); err == nil {
 			a.UnlinkCLI(exe)
-		}
-		if err := a.Uninstall(purge); err != nil {
-			return err
 		}
 		fmt.Println("baton won't start at login anymore.")
 	default:
