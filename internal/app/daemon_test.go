@@ -1259,3 +1259,58 @@ func TestTickReadsUsageAfterTheClockMovedBack(t *testing.T) {
 		t.Fatalf("A read %d times, B %d, want 2 each", a, b)
 	}
 }
+
+// Restarting for an update must not drop a refreshed login that so far exists in memory only.
+func TestUpdateWaitsForAnUnsavedLogin(t *testing.T) {
+	e := newSwitchEnv(t)
+	kc := &flakyKC{Fake: e.kc}
+	e.a.KC = kc
+	asked := 0
+	e.a.updateTransport = roundTrip(func(*http.Request) (*http.Response, error) { asked++; return nil, errors.New("offline") })
+	e.a.version = "v1.2.0"
+	e.a.SetAutoUpdate(true)
+	e.a.updateState(func(s *state.State) { s.UpdateVersion = "1.3.0" })
+	saved := func() string { b, _ := e.kc.Get("baton", acctB+":"+orgB+":code"); return string(b) }
+	e.a.unsaved = map[state.AccountKey]oauth.Creds{keyB: {AccessToken: "at-B2", RefreshToken: "rt-B2", ExpiresAt: hour().Add(time.Hour).UnixMilli()}}
+	markUnsaved(keyB)
+
+	kc.fails.Store(1)
+	e.a.autoInstallUpdate(context.Background())
+	if st := e.state(t); asked != 0 || st.UpdateFailedVersion != "" || len(e.notes) != 0 {
+		t.Fatalf("asked GitHub %d times, failed version %q, notes %q", asked, st.UpdateFailedVersion, e.notes)
+	}
+	kc.fails.Store(1)
+	if err := e.a.InstallUpdate(context.Background()); err != errUpdateUnsaved || asked != 0 {
+		t.Fatalf("Update in the menu: %v, asked GitHub %d times", err, asked)
+	}
+	kc.fails.Store(0)
+	e.a.autoInstallUpdate(context.Background())
+	if asked == 0 || !strings.Contains(saved(), "rt-B2") || hasUnsaved(keyB) {
+		t.Fatalf("asked GitHub %d times; saved login has rt-B2: %v", asked, strings.Contains(saved(), "rt-B2"))
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestQuitSavesAnUnsavedLogin(t *testing.T) {
+	e := newSwitchEnv(t)
+	(&fakeAPI{usage: map[string]int{"at-" + acctA: 20, "at-B": 10}}).serve(t, e)
+	gone := state.AccountKey{AccountUUID: "gone", OrgUUID: "o"} // removed from baton meanwhile: must not come back
+	cr := oauth.Creds{AccessToken: "at-B2", RefreshToken: "rt-B2", ExpiresAt: hour().Add(time.Hour).UnixMilli()}
+	e.a.unsaved = map[state.AccountKey]oauth.Creds{keyB: cr, gone: cr}
+	e.a.updateState(func(s *state.State) { s.UpdateCheckedAt = time.Now() })
+	if err := e.a.SetDisabledKey(keyB, true); err != nil { // so no tick saves it
+		t.Fatal(err)
+	}
+	if err := e.a.RunDaemon(context.Background(), quitFrontend{}); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := e.kc.Get("baton", acctB+":"+orgB+":code"); !strings.Contains(string(b), "rt-B2") {
+		t.Fatal("quitting dropped the refreshed login")
+	}
+	if _, err := e.kc.Get("baton", "gone:o:code"); !errors.Is(err, keychain.ErrNotFound) {
+		t.Fatalf("a removed account's login came back: %v", err)
+	}
+}

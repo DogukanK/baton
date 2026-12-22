@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -85,6 +86,9 @@ func (a *App) RunDaemon(ctx context.Context, fe Frontend) error {
 	fe.Run(ctx)
 	cancel()
 	<-done // a switch in progress finishes before the process exits
+	if err := a.saveAllUnsaved(); err != nil {
+		a.logf("quit: %v", err)
+	}
 	a.logf("daemon stopped")
 	return nil
 }
@@ -543,6 +547,35 @@ func (a *App) saveUnsavedLocked(k state.AccountKey) error {
 	}
 	a.forgetUnsaved(k)
 	return nil
+}
+
+// saveAllUnsaved retries every pending save before this process ends and the logins it holds in memory are gone. An
+// account removed meanwhile is dropped, so its login doesn't come back.
+func (a *App) saveAllUnsaved() error {
+	a.mu.Lock()
+	keys := slices.Collect(maps.Keys(a.unsaved))
+	a.mu.Unlock()
+	if len(keys) == 0 {
+		return nil
+	}
+	unlock, err := a.Store.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	accts, err := a.Store.Accounts()
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, k := range keys {
+		if !slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key == k }) {
+			a.forgetUnsaved(k)
+		} else if err := a.saveUnsavedLocked(k); err != nil {
+			errs = append(errs, fmt.Errorf("account %s: %w", k.AccountUUID, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (a *App) forgetUnsaved(keys ...state.AccountKey) {
