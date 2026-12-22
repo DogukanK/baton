@@ -125,7 +125,7 @@ func (a *App) Add(ctx context.Context) (state.Account, error) {
 	// Claude Code is on this account now, whatever baton thought: an inactive account's token gets refreshed,
 	// and refreshing this one would rotate the refresh token Claude Code holds.
 	k := live.Key
-	st.ActiveCode = &k
+	st.ActiveCode, st.Switching = &k, nil
 	if first {
 		st.AutoSwitch = true // on by default (README); a later toggle in the menu or `baton config` sticks
 	}

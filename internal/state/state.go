@@ -72,7 +72,7 @@ type Switching struct {
 
 type State struct {
 	ActiveCode            *AccountKey `json:"activeCode,omitempty"`
-	Switching             *Switching  `json:"switching,omitempty"` // still there later: baton died mid-switch, or the switch failed
+	Switching             *Switching  `json:"switching,omitempty"` // still there later: baton died mid-switch, or a switch that failed half-way
 	ActiveDesktop         *AccountKey `json:"activeDesktop,omitempty"`
 	PendingDesktop        *AccountKey `json:"pendingDesktop,omitempty"`
 	PendingReason         string      `json:"pendingReason,omitempty"`
