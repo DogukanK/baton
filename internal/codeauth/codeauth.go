@@ -402,6 +402,20 @@ func DropJournal() error {
 	return nil
 }
 
+// SwapTarget returns the account an unfinished swap was going to, and whether there is one; the account is zero if its
+// journal can't be read.
+func SwapTarget() (to state.AccountKey, unfinished bool) {
+	b, err := os.ReadFile(journalPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return state.AccountKey{}, false
+	}
+	var j journal
+	if err != nil || json.Unmarshal(b, &j) != nil {
+		return state.AccountKey{}, true
+	}
+	return j.To, true
+}
+
 // Swap moves Claude Code from account `from` to `to`, holding Claude Code's refresh locks so a token
 // rotation can't land between saving from's credential and installing to's.
 func Swap(kc keychain.Keychain, from, to state.AccountKey, toAccount map[string]any) error {

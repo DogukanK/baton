@@ -153,6 +153,7 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 			return fmt.Errorf("%w than ~/.claude.json says, so baton didn't switch. Run claude, then /login, then baton add.", codeauth.ErrForeignLogin)
 		}
 		// Saved first, so a baton that dies after the swap still knows it switched.
+		before := st.Switching
 		st.Switching = &state.Switching{To: to, At: time.Now(), Auto: auto != nil}
 		if err := a.Store.SaveState(st); err != nil {
 			return err
@@ -166,6 +167,15 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 		}
 		err := swap(a.KC, *st.ActiveCode, to, target.OAuthAccount)
 		if err != nil && !errors.Is(err, codeauth.ErrJournalCleanup) { // a leftover journal is cleared by the next Recover
+			// Nothing moved, unless this swap is unfinished or ~/.claude.json says it got there: then followLive
+			// finds out. Else a /login to that account later would pass for this switch.
+			unfinished, pending := codeauth.SwapTarget()
+			if on, _ := codeauth.ConfigKey(); on != to && (!pending || unfinished != to) {
+				if st.Switching = before; !pending {
+					st.Switching = nil
+				}
+				err = errors.Join(err, a.Store.SaveState(st))
+			}
 			if errors.Is(err, codeauth.ErrSwapInterrupted) {
 				return errors.Join(errSwapped, err)
 			}

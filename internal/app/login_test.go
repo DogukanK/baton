@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +16,7 @@ import (
 	"github.com/DogukanK/baton/internal/codeauth"
 	"github.com/DogukanK/baton/internal/keychain"
 	"github.com/DogukanK/baton/internal/oauth"
+	"github.com/DogukanK/baton/internal/paths"
 	"github.com/DogukanK/baton/internal/state"
 )
 
@@ -267,7 +270,6 @@ func TestFailedSwitchLeavesNoTrace(t *testing.T) {
 	if err := e.a.SwitchCode(context.Background(), keyB); err == nil {
 		t.Fatal("no error")
 	}
-	e.a.followLive()
 	if st := e.state(t); st.Switching != nil || *st.ActiveCode != keyA {
 		t.Fatalf("state = %+v", st)
 	}
@@ -462,4 +464,51 @@ func TestLearnLoginBacksOff(t *testing.T) {
 			t.Error("not asked again after Retry-After")
 		}
 	})
+}
+
+// A switch that never started (Claude Code is logged out) is forgotten, so a later /login to that account is not it.
+func TestLoginAfterAFailedSwitchIsNoSwitch(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.kc.Delete("Claude Code-credentials", "tester")
+	if err := e.a.SwitchCode(context.Background(), keyB); err == nil {
+		t.Fatal("switched while logged out")
+	}
+	if st := e.state(t); st.Switching != nil {
+		t.Fatalf("still switching: %+v", st.Switching)
+	}
+	e.login(t, acctB, orgB, hour())
+	e.a.followLive()
+	if st := e.state(t); *st.ActiveCode != keyB || !st.LastSwitch.IsZero() || st.PendingDesktop != nil {
+		t.Fatalf("state = %+v", st)
+	}
+}
+
+// A switch refused because an earlier one is still unfinished doesn't take that one's place in state.json.
+func TestRefusedSwitchKeepsTheUnfinishedOne(t *testing.T) {
+	e := newSwitchEnv(t)
+	at := time.Now().Add(-time.Minute).Round(0)
+	e.a.updateState(func(s *state.State) { s.Switching = &state.Switching{To: keyA, At: at} })
+	// Claude Code's login matches neither side of the journal
+	os.WriteFile(filepath.Join(paths.Home(), "swap-journal.json"),
+		[]byte(`{"from":"acct-x:org-x","to":"acct-y:org-y","toAccount":{}}`), 0o600)
+	if err := e.a.SwitchCode(context.Background(), keyB); !errors.Is(err, errSwapped) {
+		t.Fatalf("err = %v", err)
+	}
+	if sw := e.state(t).Switching; sw == nil || sw.To != keyA || !sw.At.Equal(at) {
+		t.Fatalf("switching = %+v", sw)
+	}
+}
+
+// baton add says which account Claude Code is on, so a switch noted before it is over.
+func TestAddDropsAnOldSwitch(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.slowProfile(t, keyB, nil)
+	e.login(t, acctB, orgB, hour())
+	e.a.updateState(func(s *state.State) { s.Switching = &state.Switching{To: keyB, At: time.Now()} })
+	if _, err := e.a.Add(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if st := e.state(t); st.Switching != nil || !st.LastSwitch.IsZero() {
+		t.Fatalf("state = %+v", st)
+	}
 }
