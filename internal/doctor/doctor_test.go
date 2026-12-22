@@ -122,6 +122,24 @@ func TestDoctorSignedOutOrMissingDesktopDoesNotFail(t *testing.T) {
 	}
 }
 
+// Without Claude Desktop there is no cookie key either: that must not fail a healthy Claude Code setup.
+func TestDoctorCookieKeyNeverFails(t *testing.T) {
+	env := healthyDesktop(t, "24")
+	if c := find(t, Run(env), "Desktop cookie key"); c.OK || !c.Warn || !strings.Contains(c.Detail, "chat handoff") {
+		t.Fatalf("no key: %+v", c)
+	}
+	env.KC.Set("Claude Safe Storage", "Claude", []byte("x"))
+	if c := find(t, Run(env), "Desktop cookie key"); !c.OK {
+		t.Fatalf("key: %+v", c)
+	}
+	env.DesktopDir = filepath.Join(t.TempDir(), "nope")
+	for _, c := range Run(env) {
+		if strings.HasPrefix(c.Name, "Desktop") && !c.OK && !c.Warn || c.Name == "Desktop cookie key" {
+			t.Fatalf("no Desktop: %+v", c)
+		}
+	}
+}
+
 func TestDoctorFlagsUnknownCookieVersion(t *testing.T) {
 	c := find(t, Desktop(healthyDesktop(t, "24")), "Desktop cookie format")
 	if !c.OK {
