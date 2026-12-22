@@ -73,6 +73,34 @@ func TestReplaceDirRestoresLeftoverOld(t *testing.T) {
 	}
 }
 
+// An old copy that can't be deleted must not turn a finished replacement into a failure, now or the next time.
+func TestReplaceDirKeepsUndeletableOld(t *testing.T) {
+	d := t.TempDir()
+	dst := filepath.Join(d, "x")
+	os.MkdirAll(filepath.Join(dst, "ro"), 0o700)
+	os.WriteFile(filepath.Join(dst, "ro", "a"), []byte("0"), 0o600)
+	os.Chmod(filepath.Join(dst, "ro"), 0o500)
+	t.Cleanup(func() {
+		ro, _ := filepath.Glob(filepath.Join(d, "*", "ro"))
+		for _, p := range ro {
+			os.Chmod(p, 0o700)
+		}
+	})
+	for _, want := range []string{"1", "2"} {
+		if err := ReplaceDir(dst, func(tmp string) error {
+			return os.WriteFile(filepath.Join(tmp, "a"), []byte(want), 0o600)
+		}); err != nil {
+			t.Fatalf("replacement %s: %v", want, err)
+		}
+		if b, _ := os.ReadFile(filepath.Join(dst, "a")); string(b) != want {
+			t.Fatalf("content = %q, want %q", b, want)
+		}
+	}
+	if _, err := os.Lstat(dst + ".tmp"); !os.IsNotExist(err) {
+		t.Fatal(".tmp left behind")
+	}
+}
+
 func TestCopyTreeRoundTrip(t *testing.T) {
 	d := t.TempDir()
 	src, dst := filepath.Join(d, "src"), filepath.Join(d, "dst")
