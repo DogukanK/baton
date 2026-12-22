@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/DogukanK/baton/internal/fsx"
 	"github.com/DogukanK/baton/internal/paths"
@@ -22,6 +23,8 @@ var (
 	ErrForeignLogin = errors.New("Desktop is logged into a different account")
 	// ErrNotLoggedIn: config.json carries no oauth token cache, so there is no login worth saving.
 	ErrNotLoggedIn = errors.New("Desktop is not logged in")
+	// ErrInUse: Desktop kept writing its login files while they were copied, so the older snapshot was kept.
+	ErrInUse = errors.New("Desktop is using its login files")
 )
 
 var (
@@ -121,8 +124,58 @@ func HasSnapshot(uuid string) bool {
 }
 
 // Save copies Desktop's live login into ~/.baton/desktop/<uuid>/, replacing any older snapshot only on success.
-// Desktop should be quit first so the copied databases are consistent; the caller enforces that.
-func Save(uuid string) error {
+// Desktop should be quit first so the copied databases are consistent; the caller enforces that. SaveLive is for a
+// Desktop that may be running.
+func Save(uuid string) error { return save(uuid, fsx.CopyTree, func() error { return nil }) }
+
+// SaveLive is Save while Desktop may be running. A copy during which Desktop changed its files may not be
+// consistent: it is retried, and if Desktop never holds still it is kept only when there is no older snapshot to
+// lose. Otherwise the older one stays and the error is ErrInUse.
+func SaveLive(uuid string) error { return saveLive(uuid, fsx.CopyLive) }
+
+func saveLive(uuid string, copyTree func(src, dst string) error) error {
+	const tries = 3
+	for try := 1; ; try++ {
+		before := loginStamp()
+		err := save(uuid, copyTree, func() error {
+			if maps.Equal(before, loginStamp()) {
+				return nil
+			}
+			if cur, err := CurrentAccountUUID(); try < tries || HasSnapshot(uuid) || err != nil || cur != uuid {
+				return ErrInUse
+			}
+			return nil
+		})
+		if try == tries || !errors.Is(err, ErrInUse) {
+			return err
+		}
+	}
+}
+
+type fileStamp struct {
+	size int64
+	mod  time.Time
+}
+
+// loginStamp maps each of Desktop's login files, and config.json, to its size and change time.
+func loginStamp() map[string]fileStamp {
+	m := map[string]fileStamp{}
+	for _, p := range append([]string{"config.json"}, loginPaths...) {
+		filepath.WalkDir(filepath.Join(paths.DesktopDir(), p), func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil // missing or just deleted: not in the map
+			}
+			if fi, err := d.Info(); err == nil {
+				m[p] = fileStamp{fi.Size(), fi.ModTime()}
+			}
+			return nil
+		})
+	}
+	return m
+}
+
+// save is Save with the copy to use; check runs on the finished copy, and an error from it keeps the old snapshot.
+func save(uuid string, copyTree func(src, dst string) error, check func() error) error {
 	dst, err := snapshotDir(uuid)
 	if err != nil {
 		return err
@@ -158,9 +211,12 @@ func Save(uuid string) error {
 			} else if err != nil {
 				return err
 			}
-			if err := fsx.CopyTree(src, filepath.Join(tmp, p)); err != nil {
+			if err := copyTree(src, filepath.Join(tmp, p)); err != nil {
 				return err
 			}
+		}
+		if err := check(); err != nil {
+			return err
 		}
 		if err := fsx.WriteFileAtomic(filepath.Join(tmp, keysFile), keysJSON, 0o600); err != nil {
 			return err
@@ -249,8 +305,14 @@ func writeConfig(path string, cfg map[string]json.RawMessage, perm os.FileMode) 
 	return fsx.WriteFileAtomic(path, buf.Bytes(), perm)
 }
 
-// BackupLogin copies Desktop's login set plus config.json into dst (a new directory), for the one-time safety backup.
-func BackupLogin(dst string) error {
+// BackupLogin copies Desktop's login set plus config.json into dst (a new directory), leaving nothing behind
+// when it fails. Desktop may be running.
+func BackupLogin(dst string) (err error) {
+	defer func() {
+		if err != nil {
+			fsx.RemoveAny(dst)
+		}
+	}()
 	if err := os.MkdirAll(dst, 0o700); err != nil {
 		return err
 	}
@@ -261,7 +323,7 @@ func BackupLogin(dst string) error {
 		} else if err != nil {
 			return err
 		}
-		if err := fsx.CopyTree(src, filepath.Join(dst, p)); err != nil {
+		if err := fsx.CopyLive(src, filepath.Join(dst, p)); err != nil {
 			return err
 		}
 	}

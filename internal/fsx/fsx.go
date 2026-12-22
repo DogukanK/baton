@@ -81,8 +81,19 @@ func ReplaceDir(dst string, build func(tmp string) error) error {
 }
 
 // CopyTree copies files and dirs from src to dst, keeping modes. Symlinks are recreated; sockets and other special files are skipped.
-func CopyTree(src, dst string) error {
-	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+func CopyTree(src, dst string) error { return copyTree(src, dst, false) }
+
+// CopyLive is CopyTree for files an app may be using: one that is deleted during the copy is skipped.
+func CopyLive(src, dst string) error { return copyTree(src, dst, true) }
+
+func copyTree(src, dst string, live bool) error {
+	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) (rerr error) {
+		defer func() {
+			// about p itself, not the target; p may exist again already (a journal file)
+			if pe := (*fs.PathError)(nil); live && errors.Is(rerr, fs.ErrNotExist) && errors.As(rerr, &pe) && pe.Path == p {
+				rerr = nil
+			}
+		}()
 		if err != nil {
 			return err
 		}

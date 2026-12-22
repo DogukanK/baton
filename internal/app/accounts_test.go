@@ -386,6 +386,26 @@ func TestAddSkipsDesktopWhileDesktopSwitches(t *testing.T) {
 	}
 }
 
+// A Desktop login that can't be copied doesn't fail the add: Claude Code's login is saved, and a note says so.
+func TestAddSurvivesAnUnreadableDesktopLogin(t *testing.T) {
+	e := newEnv(t)
+	var notes []string
+	e.a.Notify = func(s string) { notes = append(notes, s) }
+	e.login(t, acctA, orgA, hour())
+	if _, err := e.a.Add(context.Background()); err != nil { // past the first add, whose backup must succeed
+		t.Fatal(err)
+	}
+	e.desktopLogin(t, acctA)
+	os.Chmod(filepath.Join(paths.DesktopDir(), "Cookies"), 0)
+	acct, err := e.a.Add(context.Background())
+	if err != nil || !acct.HasCode || acct.HasDesktop {
+		t.Fatalf("Add = %+v %v", acct, err)
+	}
+	if len(notes) != 1 || !strings.Contains(notes[0], "couldn't copy Claude Desktop's login") {
+		t.Fatalf("notes = %q", notes)
+	}
+}
+
 // Add capturing Desktop on the pending account means Desktop is already there: nothing is left to switch.
 func TestAddClearsPendingDesktopWhenCaptured(t *testing.T) {
 	e := newEnv(t)
