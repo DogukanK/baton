@@ -710,3 +710,30 @@ func TestNoSubscriptionLoginIsNotFound(t *testing.T) {
 		t.Fatalf("broken credential: err = %v", err)
 	}
 }
+
+// With ~/.claude a symlink, Claude Code locks the folder it points to, so baton must wait on that lock.
+func TestLockCredentialsFollowsASymlinkedHome(t *testing.T) {
+	setup(t, keyA)
+	home := os.Getenv("BATON_CLAUDE_HOME")
+	real := filepath.Join(t.TempDir(), "dotclaude")
+	if err := os.Rename(home, real); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, home); err != nil {
+		t.Fatal(err)
+	}
+	hold, err := AcquireProperLock(real+".lock", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold()
+	old := lockWait
+	lockWait = 100 * time.Millisecond
+	defer func() { lockWait = old }()
+	if release, err := lockCredentials(); !errors.Is(err, ErrLockTimeout) {
+		if err == nil {
+			release()
+		}
+		t.Fatalf("err = %v, want ErrLockTimeout", err)
+	}
+}

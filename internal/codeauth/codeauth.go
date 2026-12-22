@@ -246,6 +246,9 @@ func HoldSignals() (release func()) {
 
 func lockCredentials() (release func(), err error) {
 	home := filepath.Clean(paths.ClaudeHome())
+	if real, err := filepath.EvalSymlinks(home); err == nil { // Claude Code locks the resolved path too
+		home = real
+	}
 	var rels []func()
 	release = func() {
 		for i := len(rels) - 1; i >= 0; i-- {
