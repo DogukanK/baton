@@ -1189,3 +1189,15 @@ func TestSwitchAndAddFixClaudeJSONFirst(t *testing.T) {
 		}
 	})
 }
+
+func TestWarningNamesTheAccountAutoSwitchWouldPick(t *testing.T) {
+	e := newSwitchEnv(t)
+	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 90}, limit: map[string]string{"at-B": ""}}
+	api.serve(t, e)
+	e.autoSwitch(t)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyB: {FiveHour: &state.Window{Pct: 3, ResetsAt: hour()}, FetchedAt: time.Now().Add(-40 * time.Minute)}})
+	e.tickAt(t, 0)
+	if !slices.Contains(e.notes, "work is at 90%. baton moves Claude Code to home at 95%.") {
+		t.Fatalf("notes = %q", e.notes)
+	}
+}

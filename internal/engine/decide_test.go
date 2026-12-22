@@ -325,3 +325,17 @@ func TestTargetsSkipAFailedLoginAfterItsReset(t *testing.T) {
 		t.Fatalf("switched to an account whose login fails: %+v", d)
 	}
 }
+
+func TestBestFallsBackToAFailedReadingWithRoom(t *testing.T) {
+	later := now.Add(time.Hour)
+	b := use(3, 0, later)
+	b.FetchedAt, b.Err, b.ReadFailed = now.Add(-40*time.Minute), "HTTP 429", true
+	u := map[state.AccountKey]state.Usage{kA: use(100, 0, later), kB: b, kC: use(40, 0, later)}
+	if k, ok := Best(accs, u, kA, set.ThresholdPct, now); !ok || k != kC {
+		t.Fatalf("a good reading must win over a failed one: %v %v", k, ok)
+	}
+	delete(u, kC)
+	if k, ok := Best(accs, u, kA, set.ThresholdPct, now); !ok || k != kB {
+		t.Fatalf("Best refuses what Decide switches to: %v %v", k, ok)
+	}
+}
