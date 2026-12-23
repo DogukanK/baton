@@ -246,6 +246,9 @@ func (a *App) Tick(ctx context.Context) error {
 		})
 	}
 	wg.Wait()
+	if ctx.Err() != nil { // baton quit during the poll: no readings came, and a switch must not start now
+		return nil
+	}
 	a.schedule(results, now)
 	sick, err := a.saveReadings(results, now)
 	if err != nil {
@@ -688,6 +691,9 @@ func (a *App) refreshToken(ctx context.Context, k state.AccountKey, mayRefresh, 
 	case err != nil:
 		return "", err
 	}
+	if ctx.Err() != nil { // baton quit while this waited for its turn
+		return "", ctx.Err()
+	}
 	// Quitting must not drop a rotated token between the refresh and the save; the HTTP timeout still bounds this.
 	nc, err := a.Client.Refresh(context.WithoutCancel(ctx), cr)
 	if err != nil {
@@ -915,7 +921,9 @@ func (a *App) autoSwitch(ctx context.Context) error {
 	if !d.Switch && st.AutoSwitch && st.ActiveCode != nil {
 		errs = append(errs, a.warnNearing(accts, st, us, set, now))
 	}
-	_, _, err = a.TryDesktop(ctx, false)
+	if ctx.Err() == nil { // else baton quit meanwhile; the switch stays pending for the next start
+		_, _, err = a.TryDesktop(ctx, false)
+	}
 	return errors.Join(append(errs, err)...)
 }
 
