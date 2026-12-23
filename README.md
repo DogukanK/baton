@@ -131,7 +131,7 @@ Desktop's Chat tab history lives on Anthropic's servers, per account. Turn on **
 |---|---|---|
 | Switch at | 95% | **Settings > Switch at**: 80, 90, 95, 98 or **Custom**, or `baton config threshold 85` |
 | Next account | most room | **Settings > Next account**: the one with the most room, or the next one in order. `baton config strategy order` |
-| Account names | email | account row > **Rename…**, or `baton alias 1 main` |
+| Account names | the part of the email before the @, or the whole email when two accounts would look the same | account row > **Rename…**, or `baton alias 1 main` |
 | Account order | order added | `baton order backup main` puts backup first |
 | Auto-switch | on | **Auto-switch** in the menu, or `baton config autoswitch off`. Manual switching always works |
 | Chat handoff | off | **Settings > Chat handoff (unofficial)**, or `baton config handoff on` |

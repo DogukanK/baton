@@ -625,7 +625,7 @@ func TestFixOAuthAccount(t *testing.T) {
 	t.Run("credential names want, claude.json is stale", func(t *testing.T) {
 		kc := setup(t, keyA)
 		kc.Set(codeServices[0], "tester", blobNaming(t, keyB))
-		wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com"))
+		wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com"), "")
 		if err != nil || !wrote {
 			t.Fatalf("wrote %v, err %v", wrote, err)
 		}
@@ -650,7 +650,7 @@ func TestFixOAuthAccount(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			kc := setup(t, keyA)
 			kc.Set(codeServices[0], "tester", blob(t))
-			if wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com")); err != nil || wrote {
+			if wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com"), ""); err != nil || wrote {
 				t.Fatalf("wrote %v, err %v", wrote, err)
 			}
 			if b, _ := os.ReadFile(os.Getenv("BATON_CLAUDE_JSON")); string(b) != claudeJSON(keyA) {
@@ -661,7 +661,7 @@ func TestFixOAuthAccount(t *testing.T) {
 	t.Run("credential names the account but no organization", func(t *testing.T) {
 		kc := setup(t, keyA)
 		kc.Set(codeServices[0], "tester", blobNaming(t, state.AccountKey{AccountUUID: keyB.AccountUUID}))
-		if wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com")); err != nil || !wrote {
+		if wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com"), ""); err != nil || !wrote {
 			t.Fatalf("wrote %v, err %v", wrote, err)
 		}
 	})
@@ -669,7 +669,7 @@ func TestFixOAuthAccount(t *testing.T) {
 		kc := setup(t, keyA)
 		kc.Set(codeServices[0], "tester", blobNaming(t, keyB))
 		os.WriteFile(filepath.Join(os.Getenv("BATON_CLAUDE_HOME"), ".credentials.json"), []byte(`{}`), 0o600)
-		if wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com")); !errors.Is(err, ErrPlaintextLogin) || wrote {
+		if wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com"), ""); !errors.Is(err, ErrPlaintextLogin) || wrote {
 			t.Fatalf("wrote %v, err %v", wrote, err)
 		}
 		if b, _ := os.ReadFile(os.Getenv("BATON_CLAUDE_JSON")); string(b) != claudeJSON(keyA) {
@@ -679,11 +679,92 @@ func TestFixOAuthAccount(t *testing.T) {
 	t.Run("already in step", func(t *testing.T) {
 		kc := setup(t, keyB)
 		kc.Set(codeServices[0], "tester", blobNaming(t, keyB))
-		if wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com")); err != nil || wrote {
+		if wrote, err := FixOAuthAccount(kc, oauthAccount(keyB, "b@x.com"), ""); err != nil || wrote {
 			t.Fatalf("wrote %v, err %v", wrote, err)
 		}
 		if b, _ := os.ReadFile(os.Getenv("BATON_CLAUDE_JSON")); string(b) != claudeJSON(keyB) {
 			t.Error("~/.claude.json rewritten")
 		}
 	})
+}
+
+// A Console API key is stored raw in the item "Claude Code"; it is no subscription login, like an item with only MCP
+// logins left. Both must read as logged out, not as a broken credential.
+func TestNoSubscriptionLoginIsNotFound(t *testing.T) {
+	for name, item := range map[string][2]string{
+		"Console API key": {"Claude Code", "sk-ant-api03-xyz"},
+		"only MCP logins": {codeServices[0], `{"mcpOAuth":{"x":1}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			kc := setup(t, keyA)
+			kc.Delete(codeServices[0], "tester")
+			kc.Set(item[0], "tester", []byte(item[1]))
+			if _, err := ReadLive(kc); !errors.Is(err, keychain.ErrNotFound) {
+				t.Fatalf("err = %v, want ErrNotFound", err)
+			}
+		})
+	}
+	kc := setup(t, keyA)
+	kc.Set(codeServices[0], "tester", []byte("broken"))
+	if _, err := ReadLive(kc); err == nil || errors.Is(err, keychain.ErrNotFound) {
+		t.Fatalf("broken credential: err = %v", err)
+	}
+}
+
+// With ~/.claude a symlink, Claude Code locks the folder it points to, so baton must wait on that lock.
+func TestLockCredentialsFollowsASymlinkedHome(t *testing.T) {
+	setup(t, keyA)
+	home := os.Getenv("BATON_CLAUDE_HOME")
+	real := filepath.Join(t.TempDir(), "dotclaude")
+	if err := os.Rename(home, real); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, home); err != nil {
+		t.Fatal(err)
+	}
+	hold, err := AcquireProperLock(real+".lock", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold()
+	old := lockWait
+	lockWait = 100 * time.Millisecond
+	defer func() { lockWait = old }()
+	if release, err := lockCredentials(); !errors.Is(err, ErrLockTimeout) {
+		if err == nil {
+			release()
+		}
+		t.Fatalf("err = %v, want ErrLockTimeout", err)
+	}
+}
+
+// Claude Code refreshed the token after the cut, so it matches neither saved side, but the credential names its
+// account itself: To finishes the switch, From clears it, anything less than a full match changes nothing.
+func TestRecoverTrustsTheCredentialsOwnIDs(t *testing.T) {
+	creds := func(k state.AccountKey) string {
+		return `{"accessToken":"at-x","refreshToken":"rt-x","expiresAt":1,"accountUuid":"` + k.AccountUUID + `","organizationUuid":"` + k.OrgUUID + `"}`
+	}
+	for name, c := range map[string]struct {
+		names, config state.AccountKey
+		stuck         bool
+	}{
+		"target":                  {names: keyB, config: keyB},
+		"old account":             {names: keyA, config: keyA},
+		"another account":         {names: keyC, config: keyA, stuck: true},
+		"target, no organization": {names: state.AccountKey{AccountUUID: keyB.AccountUUID}, config: keyA, stuck: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			kc := setup(t, keyA)
+			halfSwap(t, kc, creds(c.names))
+			if err := Recover(kc); errors.Is(err, ErrSwapInterrupted) != c.stuck {
+				t.Fatalf("err = %v", err)
+			}
+			if k := liveOAuthAccount(t); k != c.config {
+				t.Errorf("~/.claude.json names %v", k)
+			}
+			if _, err := os.Stat(journalPath()); errors.Is(err, os.ErrNotExist) == c.stuck {
+				t.Errorf("journal: %v", err)
+			}
+		})
+	}
 }
