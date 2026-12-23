@@ -105,7 +105,8 @@ type State struct {
 	UpdateNotes           string      `json:"updateNotes,omitempty"`         // one line about UpdateVersion: its release name or first note
 	UpdateFailedVersion   string      `json:"updateFailedVersion,omitempty"` // a version auto-update failed to install: told once, retried daily
 	UpdateFailedAt        time.Time   `json:"updateFailedAt"`                // when auto-update last failed to install UpdateFailedVersion
-	SessionsKept          bool        `json:"sessionsKept,omitempty"`        // baton turned Claude Code's account question off: done once, undone by uninstall
+	SessionsKept          bool        `json:"sessionsKept,omitempty"`        // baton turned Claude Code's account question off: undone by uninstall
+	SessionsAsked         bool        `json:"sessionsAsked,omitempty"`       // the user chose whether open sessions go on after a switch: don't ask again
 	RanVersion            string      `json:"ranVersion,omitempty"`          // the version the daemon last started as, to tell the user it was updated
 	// Resumed: Claude Code session id -> the LastSwitch `baton hook --resume` woke it for, so it wakes once per switch
 	Resumed map[string]time.Time `json:"resumed,omitempty"`
@@ -118,7 +119,7 @@ type Settings struct {
 	ChatHandoff                    bool // off by default: it reads claude.ai's undocumented API
 	AutoContinue                   bool // opt-in, off by default: `baton hook --resume` wakes a session stopped by a limit after a switch
 	AutoUpdate                     bool // off by default: the daemon installs a new release by itself
-	KeepSessions                   bool // on by default: Claude Code doesn't stop open sessions after a switch to ask about the account
+	KeepSessions                   bool // off until the user says yes: Claude Code doesn't stop open sessions after a switch to ask about the account
 }
 
 // ClearPending drops the pending Desktop switch and everything that times it.
@@ -142,7 +143,7 @@ type settingsFile struct {
 }
 
 func defaultSettings() Settings {
-	return Settings{95, 10, 5 * time.Minute, 60 * time.Second, 60 * time.Second, "best", false, false, false, true}
+	return Settings{95, 10, 5 * time.Minute, 60 * time.Second, 60 * time.Second, "best", false, false, false, false}
 }
 
 type Store struct {

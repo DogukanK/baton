@@ -24,6 +24,8 @@ type App struct {
 
 	Notify  func(text string) // nil-safe: use a.notify
 	Desktop desktop.Process
+	// AskKeepSessions asks KeepSessionsQuestion and waits for the answer; ok is false without one. Nil: never ask.
+	AskKeepSessions func(ctx context.Context) (on, ok bool)
 
 	mu             sync.Mutex
 	ticking        sync.Mutex   // held by each daemon tick; ImportFromMenu and InstallUpdate hold it to pause the loop. Taken before busy
@@ -42,7 +44,8 @@ type App struct {
 	learned        learnedLogin                     // what the server said about the last login learnLogin asked about
 	loginSeen      loginPair                        // the login mismatch the previous tick saw; zero when it saw none
 	loginFixes     map[loginPair][]time.Time        // the daemon's repairs of each login mismatch in the last hour
-	keepErr        string                           // the keepSessions error the loop last logged, so it logs a lasting one once
+	keepErr        string                           // the askKeepSessions error the loop last logged, so it logs a lasting one once
+	keepAsked      bool                             // askKeepSessions has asked since the start; only the poll goroutine touches it
 	autoFailAt     time.Time                        // last failed auto-switch; only the poll goroutine touches it
 	fetch          map[state.AccountKey]fetchSched  // per-account usage schedule and 429 backoff
 	chatCache      map[state.AccountKey]chatCacheEntry
