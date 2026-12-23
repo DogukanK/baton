@@ -688,7 +688,7 @@ func TestRemoveSnapshotRemovesInterruptedCopies(t *testing.T) {
 	d := env(t)
 	login(t, d, uuidB, "B")
 	snap := filepath.Join(paths.Home(), "desktop", uuidB)
-	for _, p := range []string{snap, snap + ".old", snap + ".tmp"} {
+	for _, p := range []string{snap, snap + ".old", snap + ".old-1700000000", snap + ".tmp"} {
 		write(t, filepath.Join(p, "Cookies"), "cookies-B")
 	}
 	if err := RemoveSnapshot(uuidB); err != nil {
