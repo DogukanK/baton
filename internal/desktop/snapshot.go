@@ -336,5 +336,12 @@ func RemoveSnapshot(uuid string) error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(fsx.RemoveAny(dir), fsx.RemoveAny(dir+".tmp"), fsx.RemoveAny(dir+".old"))
+	errs := []error{fsx.RemoveAny(dir), fsx.RemoveAny(dir + ".tmp"), fsx.RemoveAny(dir + ".old")}
+	ents, _ := os.ReadDir(filepath.Dir(dir))
+	for _, e := range ents { // old copies ReplaceDir couldn't delete at the time
+		if strings.HasPrefix(e.Name(), uuid+".old-") {
+			errs = append(errs, fsx.RemoveAny(filepath.Join(filepath.Dir(dir), e.Name())))
+		}
+	}
+	return errors.Join(errs...)
 }

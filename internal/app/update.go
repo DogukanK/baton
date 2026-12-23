@@ -31,16 +31,27 @@ const (
 	updateEvery       = 24 * time.Hour
 	latestRelease     = "https://api.github.com/repos/DogukanK/baton/releases/latest"
 	maxUpdateSize     = 200 << 20
+	updateCheckLimit  = 2 * time.Minute  // for each of codesign, spctl and plutil
+	restartGrace      = 10 * time.Second // from launchctl's answer until this process should be gone
 )
 
 // updateHosts are the only hosts the updater talks to. GitHub serves release files from github.com through a
 // redirect to one of its githubusercontent.com hosts.
 var updateHosts = []string{"api.github.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
 
-var (
-	errUpdateFailed  = errors.New("Update failed. See baton.log.")
-	errUpdateUnsaved = errors.New("baton couldn't save an account's latest login to the Keychain, so it can't restart to update yet. Try again in a minute.")
-	errUpdateRestart = errors.New("baton was updated. Quit it and open it again to finish.")
+// updateErr is a failed update's reason in words for the user; any other reason only reaches baton.log.
+type updateErr string
+
+func (e updateErr) Error() string { return string(e) }
+
+const (
+	errUpdateFailed  = updateErr("Update failed. See baton.log.")
+	errUpdateUnsaved = updateErr("baton couldn't save an account's latest login to the Keychain, so it can't restart to update yet. Try again in a minute.")
+	errUpdateRestart = updateErr("baton was updated. Quit it and open it again to finish.")
+	errUpdateRunning = updateErr("baton is already installing an update.")
+	errUpdateBusy    = updateErr("Claude Desktop is switching accounts right now. Update baton again in a minute.")
+	errUpdateBundle  = updateErr("baton isn't running from baton.app, so it can't update itself.")
+	errUpdateFolder  = updateErr("baton can't update itself, because you can't change the folder baton.app is in. Move baton.app to the Applications folder in your home folder and open it there, or ask an admin to install the new version.")
 )
 
 // updateGuard sees every request the updater makes, redirects included: GET over https to updateHosts only.
@@ -166,7 +177,12 @@ func (a *App) CheckUpdate(ctx context.Context, manual bool) error {
 		return nil
 	}
 	rel, err := a.latest(ctx)
-	serr := a.updateState(func(s *state.State) { s.UpdateCheckedAt = a.clock() }) // a failed check counts too
+	serr := a.updateState(func(s *state.State) {
+		s.UpdateCheckedAt = a.clock() // a failed check counts too
+		if err == nil && !newer(rel.Tag, a.version) && newer(s.UpdateVersion, a.version) {
+			s.UpdateVersion, s.UpdateNotes = "", "" // the release an earlier check found was withdrawn
+		}
+	})
 	if err != nil || serr != nil {
 		return errors.Join(err, serr)
 	}
@@ -195,22 +211,25 @@ func (a *App) autoUpdateOn() bool {
 	return err == nil && set.AutoUpdate
 }
 
-// autoInstallUpdate installs a found update by itself when auto-update is on. The daemon calls it between ticks,
-// and it waits while a Desktop switch is pending or Desktop is owed a relaunch. A version that failed is tried
-// again once a day, so a network blip doesn't stop it for good, and the user hears about its failure only once.
+// autoInstallUpdate installs a found update by itself when auto-update is on. The daemon calls it after each tick,
+// in the background, and it waits while Desktop is owed a relaunch. A pending Desktop switch doesn't hold it up: it
+// can wait for days, and state.json carries it over the restart. A version that failed is tried again once a day,
+// so a network blip doesn't stop it for good, and the user hears about its failure only once.
 func (a *App) autoInstallUpdate(ctx context.Context) {
 	st, err := a.Store.State()
 	v := a.UpdateAvailable(st)
-	if err != nil || v == "" || a.updated.Load() || st.PendingDesktop != nil || st.RelaunchDesktop || !a.autoUpdateOn() ||
-		(v == st.UpdateFailedVersion && a.clock().Sub(st.UpdateFailedAt) < updateEvery) {
+	if err != nil || v == "" || a.updated.Load() || st.RelaunchDesktop || !a.autoUpdateOn() ||
+		(v == st.UpdateFailedVersion && a.clock().Sub(st.UpdateFailedAt).Abs() < updateEvery) {
 		return
 	}
 	if a.saveAllUnsaved() != nil { // a restart would lose that login: wait for a later tick
 		return
 	}
-	a.logf("auto-update: installing %s", v)
-	err = a.InstallUpdate(ctx) // on success baton restarts and this doesn't return
-	if err == nil || ctx.Err() != nil {
+	switch err = a.InstallUpdate(ctx); { // on success baton restarts
+	case err == nil, ctx.Err() != nil, err == errUpdateRunning, err == errUpdateBusy, err == errUpdateUnsaved: // the next tick tries again
+		return
+	case err == errUpdateRestart: // installed: not a failure
+		a.notify(err.Error())
 		return
 	}
 	if serr := a.updateState(func(s *state.State) { s.UpdateFailedVersion, s.UpdateFailedAt = v, a.clock() }); serr != nil {
@@ -249,7 +268,7 @@ func (a *App) noteUpdated() {
 // autoCheckUpdate is the daemon's CheckUpdate, at most once per 24 h; failures only reach the log.
 func (a *App) autoCheckUpdate(ctx context.Context) {
 	st, err := a.Store.State()
-	if err != nil || a.clock().Sub(st.UpdateCheckedAt) < updateEvery {
+	if err != nil || a.clock().Sub(st.UpdateCheckedAt).Abs() < updateEvery { // Abs: a check dated far ahead (the clock was wrong) is no reason to wait
 		return
 	}
 	if err := a.CheckUpdate(ctx, false); err != nil {
@@ -267,74 +286,185 @@ func (a *App) UpdateAvailable(st state.State) string {
 
 // InstallUpdate installs the latest release over the app, only after codesign and Gatekeeper accept it as
 // baton's notarized Developer ID build, then restarts baton. Any failure leaves the current app as it was.
+// Polling and switching go on during the download and the checks, and stop only while the app is replaced and
+// baton restarts. With an update already in place it only restarts.
 func (a *App) InstallUpdate(ctx context.Context) error {
-	// no tick may be mid-switch when the app is replaced and restarted; kickstart ends this process with it held
-	a.ticking.Lock()
-	defer a.ticking.Unlock()
-	if err := a.saveAllUnsaved(); err != nil { // no tick runs until the restart, so none adds another
+	if !a.updating.TryLock() {
+		return errUpdateRunning
+	}
+	defer a.updating.Unlock()
+	if err := a.saveBeforeRestart(); err != nil { // before the download, which would be for nothing
+		return err
+	}
+	dir := filepath.Join(paths.Home(), "update")
+	app, dst := "", ""
+	var err error
+	if !a.updated.Load() {
+		if dst, err = a.updateTarget(); err == nil { // first: without a place to put it there is nothing to download
+			a.logf("update: downloading")
+			app, err = a.fetchUpdate(ctx, dir)
+		}
+	}
+	if err == nil {
+		a.ticking.Lock() // no tick until this process ends, or lives on without a restart
+		defer a.ticking.Unlock()
+		// Work: quitting, which launchd's SIGTERM starts too, waits until the app is in place, and for a switch from the
+		// menu that waited for these locks meanwhile. A switch clicked later is refused.
+		err = a.Work(func() error {
+			if err := a.saveBeforeRestart(); err != nil { // again: polls went on during the download
+				return err
+			}
+			unlock, err := a.replaceApp(ctx, app, dst)
+			if err != nil {
+				return err
+			}
+			defer unlock()
+			os.RemoveAll(dir) // before the restart, which ends this process
+			return a.restart(ctx)
+		})
+	}
+	os.RemoveAll(dir)
+	switch ue, ok := errors.AsType[updateErr](err); {
+	case err == nil, err == errQuitting:
+		return nil
+	case ue == errUpdateRestart, ue == errUpdateUnsaved: // logged with the reason
+		return ue
+	default:
+		a.logf("update: %v", err)
+		if ok {
+			return ue
+		}
+		return errUpdateFailed
+	}
+}
+
+// saveBeforeRestart saves the refreshed logins only this process holds: a restart would lose them.
+func (a *App) saveBeforeRestart() error {
+	if err := a.saveAllUnsaved(); err != nil {
 		a.logf("update: %v", err)
 		return errUpdateUnsaved
 	}
-	dir := filepath.Join(paths.Home(), "update")
-	err := a.installUpdate(ctx, dir)
-	os.RemoveAll(dir)
+	return nil
+}
+
+// replaceApp puts app in place of the installed one ("" when that is done already; if anything fails the old app
+// stays) and returns with the store lock and desktop.lock held, so neither the replacement nor the restart can cut
+// off a switch that is already running. One that starts meanwhile waits for unlock, and quitting then waits for it.
+// Until unlock, a.Store.Lock (so updateState too) would wait for itself.
+// It fails with errUpdateBusy while a Desktop switch runs, which can take a minute.
+//
+// The lock order is ticking, busy (Work), the store lock, desktop.lock; the caller holds the first two. Nothing that
+// holds the store lock waits for one of them: a switch from the menu waits for the store lock inside Work, so with a
+// quit pending, taking busy after the store lock would deadlock. A Desktop switch takes the last two the other way
+// round, which can't deadlock because desktop.lock is only ever tried, never waited for.
+func (a *App) replaceApp(ctx context.Context, app, dst string) (unlock func(), err error) {
+	unlockStore, err := a.Store.Lock()
 	if err != nil {
-		a.logf("update: %v", err)
-		return errUpdateFailed
+		return nil, err
 	}
+	unlockDesktop, ok, err := a.Store.TryLock("desktop.lock")
+	if err == nil && !ok {
+		err = errUpdateBusy
+	}
+	if err != nil {
+		unlockStore()
+		return nil, err
+	}
+	unlock = func() {
+		unlockDesktop()
+		unlockStore()
+	}
+	if err = ctx.Err(); err == nil && app != "" {
+		err = fsx.ReplaceDir(dst, func(tmp string) error { return fsx.CopyTree(app, tmp) })
+	}
+	if err != nil {
+		unlock()
+		return nil, err
+	}
+	a.updated.Store(true)
+	return unlock, nil
+}
+
+// restart has launchd start the new version in place of this process. It returns nil when baton is quitting, and
+// errUpdateRestart when this process lives on: launchctl failed, or launchd runs another copy than this one.
+func (a *App) restart(ctx context.Context) error {
 	if ctx.Err() != nil { // the user quit meanwhile: the next start is the new version
 		a.logf("update installed")
 		return nil
 	}
 	a.logf("update installed, restarting")
-	if _, err := a.runCmd(launchctl, "kickstart", "-k", guiDomain()+"/"+agentLabel); err != nil { // ends this process
-		a.logf("update: restart: %v", err)
-		a.updated.Store(true)
-		return errUpdateRestart
+	done := make(chan error, 1)
+	go func() { // launchctl may wait for this process to end, so quitting must not wait for launchctl
+		_, err := a.runCmd(launchctl, "kickstart", "-k", guiDomain()+"/"+agentLabel)
+		done <- err
+	}()
+	var err error
+	select {
+	case <-ctx.Done():
+		return nil
+	case err = <-done:
+	case <-time.After(updateCheckLimit):
+		err = errors.New("launchctl didn't answer")
 	}
-	return nil
+	if err == nil {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(a.restartGrace):
+			err = errors.New("launchd didn't end this process")
+		}
+	}
+	if ctx.Err() != nil {
+		return nil // it ended just then: select picks any ready case
+	}
+	a.logf("update: restart: %v", err)
+	return errUpdateRestart
 }
 
-func (a *App) installUpdate(ctx context.Context, dir string) error {
+// fetchUpdate downloads the latest release into dir and returns its app once every check passed.
+func (a *App) fetchUpdate(ctx context.Context, dir string) (string, error) {
 	rel, err := a.latest(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !newer(rel.Tag, a.version) {
-		return fmt.Errorf("latest release %q is not newer than %s", rel.Tag, a.version)
+		return "", fmt.Errorf("latest release %q is not newer than %s", rel.Tag, a.version)
 	}
 	name := "baton-" + strings.TrimPrefix(rel.Tag, "v") + ".zip"
 	i := slices.IndexFunc(rel.Assets, func(x ghAsset) bool { return x.Name == name })
 	if i < 0 {
-		return fmt.Errorf("release %s has no %s", rel.Tag, name)
+		return "", fmt.Errorf("release %s has no %s", rel.Tag, name)
 	}
 	if err := os.RemoveAll(dir); err != nil {
-		return err
+		return "", err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+		return "", err
 	}
 	zip := filepath.Join(dir, name)
 	if err := a.download(ctx, rel.Assets[i].URL, zip); err != nil {
-		return err
+		return "", err
 	}
 	if err := extractUpdateZip(zip, dir); err != nil {
-		return err
+		return "", err
 	}
 	app := filepath.Join(dir, "baton.app")
-	if err := a.verifyUpdate(app); err != nil {
-		return err
+	if err := a.verifyUpdate(ctx, app); err != nil {
+		return "", err
 	}
-	if err := a.checkBundleVersion(app, rel.Tag); err != nil {
-		return err
+	if err := a.checkBundleVersion(ctx, app, rel.Tag); err != nil {
+		return "", err
 	}
-	return a.swapApp(app)
+	if err := a.checkMacOS(ctx, app); err != nil {
+		return "", err
+	}
+	return app, nil
 }
 
 // checkBundleVersion refuses a signed app whose own version isn't the release tag or isn't newer than this baton,
 // so an old genuine build can't be republished under a new tag to downgrade.
-func (a *App) checkBundleVersion(app, tag string) error {
-	out, err := a.runAll("/usr/bin/plutil", "-extract", "CFBundleShortVersionString", "raw", "-o", "-",
+func (a *App) checkBundleVersion(ctx context.Context, app, tag string) error {
+	out, err := a.runAll(ctx, "/usr/bin/plutil", "-extract", "CFBundleShortVersionString", "raw", "-o", "-",
 		filepath.Join(app, "Contents", "Info.plist"))
 	if err != nil {
 		return fmt.Errorf("read app version: %v: %s", err, strings.TrimSpace(string(out)))
@@ -344,6 +474,28 @@ func (a *App) checkBundleVersion(app, tag string) error {
 		return fmt.Errorf("app version %q doesn't match release %s newer than %s", v, tag, a.version)
 	}
 	return nil
+}
+
+// checkMacOS refuses an app that asks for a newer macOS than this Mac runs: it could leave the user without a
+// baton that starts. When either version can't be read there is nothing to hold against the update.
+func (a *App) checkMacOS(ctx context.Context, app string) error {
+	out, err := a.runAll(ctx, "/usr/bin/plutil", "-extract", "LSMinimumSystemVersion", "raw", "-o", "-",
+		filepath.Join(app, "Contents", "Info.plist"))
+	need, ok := macOSVersion(out)
+	if err != nil || !ok {
+		return nil
+	}
+	out, err = a.runAll(ctx, "/usr/bin/sw_vers", "-productVersion")
+	if have, ok := macOSVersion(out); err != nil || !ok || slices.Compare(have, need) >= 0 {
+		return nil
+	}
+	return updateErr(fmt.Sprintf("The new version of baton needs macOS %d.%d or later, so baton stays on %s.", need[0], need[1], strings.TrimPrefix(a.version, "v")))
+}
+
+// macOSVersion parses "14", "14.1" or "14.1.2", a missing part being 0.
+func macOSVersion(out []byte) ([]int, bool) {
+	s := strings.TrimSpace(string(out))
+	return semver(s + strings.Repeat(".0", max(0, 2-strings.Count(s, "."))))
 }
 
 func (a *App) download(ctx context.Context, url, dst string) error {
@@ -368,12 +520,12 @@ func (a *App) download(ctx context.Context, url, dst string) error {
 
 // verifyUpdate accepts app only if its signature is intact, it is signed by baton's team, and Gatekeeper accepts it
 // as a notarized Developer ID app.
-func (a *App) verifyUpdate(app string) error {
+func (a *App) verifyUpdate(ctx context.Context, app string) error {
 	// codesign checks the signature and the requirement itself, so nothing depends on parsing its output
-	if out, err := a.runAll("/usr/bin/codesign", "--verify", "--deep", "--strict", "-R="+updateRequirement, app); err != nil {
+	if out, err := a.runAll(ctx, "/usr/bin/codesign", "--verify", "--deep", "--strict", "-R="+updateRequirement, app); err != nil {
 		return fmt.Errorf("not baton signed by team %s: %v: %s", updateTeam, err, strings.TrimSpace(string(out)))
 	}
-	out, err := a.runAll("/usr/sbin/spctl", "-a", "-t", "exec", "-vv", app)
+	out, err := a.runAll(ctx, "/usr/sbin/spctl", "-a", "-t", "exec", "-vv", app)
 	if err != nil || !strings.Contains(string(out), ": accepted") || !hasLine(out, "source=Notarized Developer ID") {
 		return fmt.Errorf("Gatekeeper didn't accept it as notarized (%v): %s", err, strings.TrimSpace(string(out)))
 	}
@@ -399,31 +551,31 @@ func (a *App) installedBundle() (string, error) {
 	}
 	bundle := filepath.Dir(filepath.Dir(filepath.Dir(exe))) // baton.app/Contents/MacOS/baton
 	if filepath.Ext(bundle) != ".app" {
-		return "", errors.New("baton isn't running from baton.app, so it can't update itself")
+		return "", errUpdateBundle
 	}
 	return bundle, nil
 }
 
-// swapApp puts src in place of the installed app; if anything fails the old app stays.
-func (a *App) swapApp(src string) error {
+// updateTarget is the installed app, once it is clear that baton can replace it there.
+func (a *App) updateTarget() (string, error) {
 	dst, err := a.installedBundle()
-	if err != nil {
-		return err
+	if err == nil && syscall.Access(filepath.Dir(dst), 2) != nil { // W_OK
+		err = errUpdateFolder
 	}
-	if syscall.Access(filepath.Dir(dst), 2) != nil { // W_OK
-		return fmt.Errorf("%s isn't writable, so baton can't replace itself there", filepath.Dir(dst))
-	}
-	return a.Work(func() error { // quitting halfway could leave no app at all
-		return fsx.ReplaceDir(dst, func(tmp string) error { return fsx.CopyTree(src, tmp) })
-	})
+	return dst, err
 }
 
-// runAll is runCmd with stderr in the output, for codesign and spctl, which report there.
-func (a *App) runAll(name string, args ...string) ([]byte, error) {
+// runAll is runCmd with stderr in the output, for codesign and spctl, which report there. It gives up when ctx ends
+// or after updateCheckLimit.
+func (a *App) runAll(ctx context.Context, name string, args ...string) ([]byte, error) {
 	if a.run != nil {
 		return a.run(name, args...)
 	}
-	return exec.Command(name, args...).CombinedOutput()
+	ctx, cancel := context.WithTimeout(ctx, updateCheckLimit)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = time.Second // a child holding the output pipe can't keep baton waiting
+	return cmd.CombinedOutput()
 }
 
 // extractUpdateZip unpacks the archive into dir itself, so what is written is exactly what was checked. It refuses,

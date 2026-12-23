@@ -46,7 +46,7 @@ What's in scope, so you know where to look:
 
 Network access:
 
-- `api.anthropic.com` and `platform.claude.com`, with each account's own OAuth token, to read usage and refresh tokens. Redirects are never followed.
+- `api.anthropic.com` and `platform.claude.com`, with each account's own OAuth token, to read usage, to ask whose a login is, and to refresh tokens. Redirects are never followed.
 - `claude.ai`, GET only and only with chat handoff turned on, to read your own chats with Desktop's saved cookies. A transport-level guard refuses any other HTTP method.
 - `api.github.com`, `github.com`, and the `githubusercontent.com` hosts GitHub serves release files from, GET only, to check for and download updates. A download is installed only if it is signed with baton's Developer ID and notarized by Apple: `codesign --verify --deep --strict` passes, the team is baton's, and `spctl` accepts it as a notarized Developer ID app. The app's own version must also match the release tag and be newer than the running baton, so an old build can't be passed off as a new release. Otherwise it is deleted and the installed app stays.
 

@@ -419,6 +419,10 @@ func TestAddSurvivesAnUnreadableDesktopLogin(t *testing.T) {
 	if len(notes) != 1 || !strings.Contains(notes[0], "couldn't copy Claude Desktop's login") {
 		t.Fatalf("notes = %q", notes)
 	}
+	// Desktop is on this very account: the text after that note must not say otherwise
+	if DesktopElsewhere(acct) || strings.Contains(e.a.AddedText(acct), "another account") {
+		t.Fatalf("text = %q", e.a.AddedText(acct))
+	}
 }
 
 // Add capturing Desktop on the pending account means Desktop is already there: nothing is left to switch.

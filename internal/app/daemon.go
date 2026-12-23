@@ -156,8 +156,14 @@ func (a *App) checkDesktop() error {
 }
 
 func (a *App) loop(ctx context.Context, refresh func()) {
+	var updates sync.WaitGroup
+	defer updates.Wait() // ctx's end stops a download; quitting waits for an app being put in place through Work
 	for {
 		a.ticking.Lock()
+		if ctx.Err() != nil { // baton quit while an update or an import held the loop: a cancelled poll reads nothing
+			a.ticking.Unlock()
+			return
+		}
 		if err := a.Work(func() error { return a.Tick(ctx) }); err != nil && ctx.Err() == nil {
 			a.logf("tick: %v", err)
 		}
@@ -165,7 +171,7 @@ func (a *App) loop(ctx context.Context, refresh func()) {
 		if ctx.Err() == nil {
 			a.pruneOld()
 			a.autoCheckUpdate(ctx)
-			a.autoInstallUpdate(ctx) // between ticks, so never mid-switch; a success restarts baton
+			updates.Go(func() { a.autoInstallUpdate(ctx) }) // a slow download must not hold up polling; a success restarts baton
 		}
 		refresh()
 		select {
@@ -330,6 +336,13 @@ func (a *App) askOwner(ctx context.Context, c oauth.Creds, switching bool) state
 	return l.owner
 }
 
+// AskLogin asks the server whose Claude Code's login is when nothing on this Mac tells, for the doctor. It saves nothing.
+func (a *App) AskLogin(ctx context.Context) {
+	if c, unknown := codeauth.UnknownLogin(a.KC); unknown && a.owner(c) == (state.AccountKey{}) {
+		a.askOwner(ctx, c, true)
+	}
+}
+
 // owner is the account the server said login c belongs to; zero if it hasn't said.
 func (a *App) owner(c oauth.Creds) state.AccountKey {
 	a.mu.Lock()
@@ -354,7 +367,10 @@ func (a *App) readLive() (codeauth.Live, error) {
 // off, and follows a /login the user ran inside Claude Code. Without it baton would refresh (rotate) the token
 // Claude Code holds, mark the wrong account full and fail every switch. An account baton doesn't know changes
 // nothing: there is no saved login to manage.
-func (a *App) followLive() {
+func (a *App) followLive() { a.followLogin(true) }
+
+// followLogin is followLive; without daemon set it puts a ~/.claude.json that is behind right at once (fixClaudeJSON).
+func (a *App) followLogin(daemon bool) {
 	// Under the store lock, taken first: a switch holds it from its first read to its last write, so the login
 	// read below can't be one a switch is about to replace. Store lock, then Claude Code's: switchCode's order.
 	unlock, err := a.Store.Lock()
@@ -374,7 +390,7 @@ func (a *App) followLive() {
 	}
 	live, err := a.readLive()
 	if errors.Is(err, codeauth.ErrForeignLogin) {
-		live, err = a.fixClaudeJSON(err, true)
+		live, err = a.fixClaudeJSON(err, daemon)
 	} else {
 		a.loginSeen, a.lastLoginErr = loginPair{}, ""
 	}
@@ -400,6 +416,35 @@ func (a *App) followLive() {
 	if was == nil || *was != k { // else only a failed switch was dropped
 		a.logf("Claude Code is on account %s: baton follows it", k.AccountUUID)
 	}
+}
+
+// liveCode is the account Claude Code's login belongs to, also while ~/.claude.json names another one.
+func (a *App) liveCode() (state.AccountKey, error) {
+	live, err := a.readLive()
+	if !errors.Is(err, codeauth.ErrForeignLogin) {
+		return live.Key, err
+	}
+	if k := a.owner(live.Creds); k != (state.AccountKey{}) {
+		return k, nil
+	}
+	k, kerr := codeauth.LoginKey(a.KC)
+	if kerr != nil || k.AccountUUID == "" || k.OrgUUID == "" {
+		return state.AccountKey{}, err
+	}
+	return k, nil
+}
+
+// CheckCode returns nil when Claude Code really is on k, else what is wrong, in words for the user.
+func (a *App) CheckCode(k state.AccountKey) error {
+	switch on, err := a.liveCode(); {
+	case errors.Is(err, keychain.ErrNotFound):
+		return errLoggedOut
+	case err != nil:
+		return fmt.Errorf("baton couldn't check which account Claude Code is on: %w", err)
+	case on != k:
+		return fmt.Errorf("%w. Run baton switch again.", codeauth.ErrForeignLogin)
+	}
+	return nil
 }
 
 // loginPair is a mismatch between the account Claude Code's Keychain login names and the one ~/.claude.json names.
@@ -777,7 +822,7 @@ func (a *App) saveReadings(rs []pollResult, now time.Time) (sick []state.Account
 		case r.keep:
 		case r.err != nil:
 			u := us[r.key]
-			if _, limited := errors.AsType[oauth.RateLimitedError](r.err); limited && (u.Err == "" || u.ReadFailed) && now.Sub(u.FetchedAt) < staleAfter {
+			if _, limited := errors.AsType[oauth.RateLimitedError](r.err); limited && (u.Err == "" || u.ReadFailed) && now.Sub(u.FetchedAt).Abs() < staleAfter {
 				break
 			}
 			u.Err, u.ReadFailed = r.err.Error(), r.readErr

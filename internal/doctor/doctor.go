@@ -32,11 +32,19 @@ type Env struct {
 	DesktopDir, ClaudeHome string
 	DesktopPlist           string // Claude Desktop's Info.plist
 	KC                     keychain.Keychain
+	Live                   func() (codeauth.Live, error) // Claude Code's login; nil means codeauth.ReadLive
 	Client                 *oauth.Client
 	Loaded                 func(label string) bool // launchd has this agent loaded
 	Exe                    string                  // this baton's binary; "" skips checking the hooks point to it
 	BinDirs                []string                // where the baton command is linked, for a bare `baton` off PATH
 	AutoContinue           bool                    // auto-continue is on, so the `--resume` hook is expected
+}
+
+func (env Env) live() (codeauth.Live, error) {
+	if env.Live != nil {
+		return env.Live()
+	}
+	return codeauth.ReadLive(env.KC)
 }
 
 const othersWarning = "claude-swap is also switching accounts; run baton import, then turn it off"
@@ -137,7 +145,7 @@ func codeLogin(env Env) Check {
 	if err := codeauth.LoginReadable(env.KC); err != nil {
 		return Check{Name: "Claude Code login", Detail: err.Error()}
 	}
-	if _, err := codeauth.ReadLive(env.KC); errors.Is(err, codeauth.ErrForeignLogin) {
+	if _, err := env.live(); errors.Is(err, codeauth.ErrForeignLogin) {
 		return Check{Name: "Claude Code login", Warn: true, Detail: "the Keychain login and ~/.claude.json name different accounts; " +
 			"baton puts ~/.claude.json right when the login is a saved account, otherwise run claude, then /login"}
 	}
@@ -161,7 +169,7 @@ func sessionsDir(env Env) Check {
 // would rotate the refresh token Claude Code holds.
 func usage(env Env) Check {
 	c := Check{Name: "Usage endpoint"}
-	live, err := codeauth.ReadLive(env.KC)
+	live, err := env.live()
 	switch {
 	case errors.Is(err, codeauth.ErrForeignLogin):
 		c.Warn, c.Detail = true, "not tested: see Claude Code login"

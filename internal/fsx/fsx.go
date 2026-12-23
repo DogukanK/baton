@@ -7,6 +7,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
+	"time"
 )
 
 // WriteFileAtomic writes data to a temp file in the same dir, then renames over path. If path is a symlink (a
@@ -40,7 +42,8 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 }
 
 // ReplaceDir builds dst.tmp via build, then swaps it in for dst. On any error dst is left as it was.
-// A dst.old left without dst by an earlier interrupted call is moved back first.
+// A dst.old left without dst by an earlier interrupted call is moved back first. An old copy that can't be deleted
+// (its folders belong to another user, say) is left behind: dst is already replaced by then.
 func ReplaceDir(dst string, build func(tmp string) error) error {
 	tmp, old := dst+".tmp", dst+".old"
 	if _, err := os.Lstat(dst); errors.Is(err, fs.ErrNotExist) {
@@ -58,9 +61,11 @@ func ReplaceDir(dst string, build func(tmp string) error) error {
 		os.RemoveAll(tmp)
 		return err
 	}
-	if err := os.RemoveAll(old); err != nil {
-		os.RemoveAll(tmp)
-		return err
+	if os.RemoveAll(old) != nil { // left by an earlier call that couldn't delete it either: move it out of the way
+		if err := os.Rename(old, old+"-"+strconv.FormatInt(time.Now().UnixNano(), 10)); err != nil {
+			os.RemoveAll(tmp)
+			return err
+		}
 	}
 	hadOld := true
 	if err := os.Rename(dst, old); err != nil {
@@ -77,7 +82,8 @@ func ReplaceDir(dst string, build func(tmp string) error) error {
 		os.RemoveAll(tmp)
 		return err
 	}
-	return os.RemoveAll(old)
+	os.RemoveAll(old)
+	return nil
 }
 
 // CopyTree copies files and dirs from src to dst, keeping modes. Symlinks are recreated; sockets and other special files are skipped.
