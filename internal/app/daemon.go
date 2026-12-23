@@ -336,6 +336,13 @@ func (a *App) askOwner(ctx context.Context, c oauth.Creds, switching bool) state
 	return l.owner
 }
 
+// AskLogin asks the server whose Claude Code's login is when nothing on this Mac tells, for the doctor. It saves nothing.
+func (a *App) AskLogin(ctx context.Context) {
+	if c, unknown := codeauth.UnknownLogin(a.KC); unknown && a.owner(c) == (state.AccountKey{}) {
+		a.askOwner(ctx, c, true)
+	}
+}
+
 // owner is the account the server said login c belongs to; zero if it hasn't said.
 func (a *App) owner(c oauth.Creds) state.AccountKey {
 	a.mu.Lock()

@@ -444,6 +444,7 @@ func statusLine() {
 
 // doctorCmd prints the checklist; only a failed check (not a warning) makes it exit non-zero.
 func doctorCmd(a *app.App) error {
+	a.AskLogin(context.Background())
 	failed := 0
 	for _, c := range doctor.Run(a.DoctorEnv()) {
 		mark := "✓"

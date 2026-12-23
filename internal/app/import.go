@@ -137,7 +137,7 @@ func (a *App) importCswap(ctx context.Context, w io.Writer, bin string) (n, tota
 			err = errors.Join(err, fmt.Errorf("couldn't put Claude Code back on claude-swap account %d. Run cswap switch %d. (%w)",
 				l.ActiveAccountNumber, l.ActiveAccountNumber, rerr))
 		}
-		err = errors.Join(err, a.syncActiveCode())
+		err = errors.Join(err, a.syncActiveCode(ctx))
 	}()
 	for _, x := range l.Accounts {
 		if ctx.Err() != nil {
@@ -148,7 +148,7 @@ func (a *App) importCswap(ctx context.Context, w io.Writer, bin string) (n, tota
 			fmt.Fprintf(w, "  -  %s  skipped: cswap switch failed (%v)\n", name, err)
 			continue
 		}
-		if acct, ok := a.newerInBaton(); ok {
+		if acct, ok := a.newerInBaton(ctx); ok {
 			a.keepAlias(acct, x.Alias)
 			fmt.Fprintf(w, "  %d  %s  already in baton\n", acct.Slot, name)
 			n++
@@ -171,8 +171,9 @@ func (a *App) importCswap(ctx context.Context, w io.Writer, bin string) (n, tota
 
 // newerInBaton: the live login's account is already saved in baton with a login at least as fresh, so adding
 // claude-swap's copy would overwrite baton's working login with an older one.
-func (a *App) newerInBaton() (state.Account, bool) {
-	live, err := codeauth.ReadLive(a.KC)
+func (a *App) newerInBaton(ctx context.Context) (state.Account, bool) {
+	a.learnLogin(ctx, true)
+	live, err := a.readLive()
 	if err != nil {
 		return state.Account{}, false // let Add report it
 	}
@@ -198,16 +199,20 @@ func (a *App) keepAlias(acct state.Account, alias string) {
 
 // syncActiveCode records the account Claude Code is really on as baton's active one, or none if baton doesn't
 // manage it: a switch must never save the live login under the wrong account.
-func (a *App) syncActiveCode() error {
-	live, err := codeauth.ReadLive(a.KC)
-	if err != nil {
-		return err
-	}
+func (a *App) syncActiveCode(ctx context.Context) error {
+	a.learnLogin(ctx, true)
 	unlock, err := a.Store.Lock()
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	live, err := a.readLive()
+	if errors.Is(err, codeauth.ErrForeignLogin) {
+		live, err = a.fixClaudeJSON(err, false)
+	}
+	if err != nil {
+		return err
+	}
 	accts, err := a.Store.Accounts()
 	if err != nil {
 		return err

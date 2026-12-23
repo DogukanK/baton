@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/DogukanK/baton/internal/codeauth"
+	"github.com/DogukanK/baton/internal/doctor"
 	"github.com/DogukanK/baton/internal/keychain"
 	"github.com/DogukanK/baton/internal/oauth"
 	"github.com/DogukanK/baton/internal/paths"
@@ -553,5 +554,45 @@ func TestStatusSaysWhenClaudeCodeIsOnNoSavedAccount(t *testing.T) {
 	}
 	if err := e.a.CheckCode(keyA); err != errLoggedOut {
 		t.Fatalf("CheckCode = %v", err)
+	}
+}
+
+// The import and the doctor go by the server's answer too: B's refreshed login, with ~/.claude.json behind on A, is not
+// "already in baton" as A, not recorded as A, and not fine.
+func TestImportAndDoctorAskWhoseTheLoginIs(t *testing.T) {
+	stale := func(t *testing.T) *switchEnv {
+		e := newSwitchEnv(t)
+		(&fakeAPI{usage: map[string]int{"at-B9": 10}, owner: map[string]state.AccountKey{"at-B9": keyB}}).serve(t, e)
+		e.savedLogin(t, "A", keyA)
+		e.swapBlob("B9", keyB, false)
+		return e
+	}
+	login := func(e *switchEnv) (c doctor.Check) {
+		for _, c = range doctor.Run(e.a.DoctorEnv()) {
+			if c.Name == "Claude Code login" {
+				break
+			}
+		}
+		return c
+	}
+	e := stale(t)
+	e.a.AskLogin(context.Background())
+	if c := login(e); !c.Warn {
+		t.Errorf("doctor: %+v", c)
+	}
+	if e.savedRT(t, keyB) != "rt-B" || e.configAcct() != acctA {
+		t.Error("the doctor changed something")
+	}
+
+	e = stale(t)
+	if x, ok := e.a.newerInBaton(context.Background()); ok && x.Key != keyB {
+		t.Errorf("already in baton as %+v", x.Key)
+	}
+	e = stale(t)
+	if err := e.a.syncActiveCode(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if st := e.state(t); *st.ActiveCode != keyB || e.configAcct() != acctB || e.savedRT(t, keyB) != "rt-B9" {
+		t.Errorf("after the import: %+v, ~/.claude.json on %s", st.ActiveCode, e.configAcct())
 	}
 }
