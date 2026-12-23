@@ -342,8 +342,11 @@ func (a *App) askOwner(ctx context.Context, c oauth.Creds, switching bool) state
 		l.until, l.limited = now.Add(l.backoff), false
 	}
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.learned.token == l.token && a.learned.owner != (state.AccountKey{}) {
+		return a.learned.owner // a request that ran at the same time got the answer: a failure must not erase it
+	}
 	a.learned = l
-	a.mu.Unlock()
 	return l.owner
 }
 

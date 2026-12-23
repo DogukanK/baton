@@ -31,7 +31,7 @@
 </p>
 
 - **Auto-switch** at 95% of the 5-hour or 7-day limit, or the moment Claude Code hits it.
-- **Claude Code switches in place.** Running sessions keep going on the new account, and one stopped by the limit can [pick up by itself](#auto-continue-optional).
+- **Claude Code switches in place.** Running sessions can [keep going](#keep-open-sessions-going) on the new account, and one stopped by the limit can [pick up by itself](#auto-continue-optional).
 - **Claude Desktop follows** when it's safe, without stealing focus.
 - **Sessions follow you** across accounts, in the terminal and in Desktop's Code tab.
 - **Menu bar and CLI**, signed and notarized, with one-click or automatic updates.
@@ -90,7 +90,7 @@ macOS asks for Keychain access twice, for **Claude Code-credentials** and **Clau
 | | Claude Code | Claude Desktop |
 |---|---|---|
 | **Switches** | right away, in place | when it's safe: it has to restart |
-| **Running work** | sessions pick up the new account within about 30 s | Code tab sessions are copied to every account |
+| **Running work** | sessions pick up the new account within about 30 s, once [Claude Code's question](#keep-open-sessions-going) is off | Code tab sessions are copied to every account |
 | **Chats** | `claude --resume` finds every session on any account | Chat history stays per account. Optional handoff copies a chat over |
 
 **When it switches.** Every 3 minutes baton reads each account's 5-hour and 7-day usage, and every minute for the active account once it is at 80%. When the active account reaches the switch point (95% by default), it moves to the account with the most room. If Claude Code hits a limit first, its `StopFailure` hook tells baton at once.
@@ -181,9 +181,19 @@ Add to `~/.claude/settings.json`:
 
 Use the full path from `which baton` if Claude Code doesn't find `baton`. `baton doctor` checks the hooks are there.
 
+### Keep open sessions going
+
+Since version 2.1.339 Claude Code stops an open session after a switch with "This session belongs to another account" and waits for your answer. Sessions you start after the switch aren't affected. To let open sessions go on by themselves, turn the question off in `~/.claude/settings.json`:
+
+```json
+{ "env": { "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1" } }
+```
+
+It applies to sessions started afterwards. Claude Code asks because going on shares the conversation with the account you switched to, so leave the question on if your accounts must not see each other's work. baton never changes this setting; `baton doctor` tells you when the question is on.
+
 ### Auto-continue (optional)
 
-Off by default. With it on, a terminal session stopped by a limit goes on by itself once baton has switched, so you don't have to send it a message. Turn it on with **Settings > Continue after a switch**, or:
+Off by default. With it on, a terminal session stopped by a limit goes on by itself once baton has switched, so you don't have to send it a message. It needs [Claude Code's account question](#keep-open-sessions-going) turned off. Turn it on with **Settings > Continue after a switch**, or:
 
 ```sh
 baton config autocontinue on
