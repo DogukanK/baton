@@ -55,7 +55,12 @@ func (a *App) CanImport() bool { return a.cswapPath() != "" }
 func (a *App) ImportFromMenu(ctx context.Context) error {
 	a.ticking.Lock()
 	defer a.ticking.Unlock()
-	n, total, stopped, err := a.importAll(ctx, io.Discard, true) // the output names accounts: not for the log
+	var n, total int
+	var stopped bool
+	err := a.Work(func() (err error) {
+		n, total, stopped, err = a.importAll(ctx, io.Discard, true) // the output names accounts: not for the log
+		return err
+	})
 	if err != nil {
 		return err
 	}

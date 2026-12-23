@@ -24,19 +24,23 @@ import (
 // noIcon is not an image, so the status item drops its icon (systray has no call to clear it).
 var noIcon = []byte{0}
 
-// Menu is the menu bar. It is rebuilt from scratch after every tick and every click.
+// Menu is the menu bar. It is rebuilt from scratch after every tick and every click, but not while it is open.
 type Menu struct {
 	a     *app.App
-	mu    sync.Mutex // one rebuild at a time
-	built bool       // a full menu is showing; guarded by mu
+	ctx   context.Context // Run's: ends when baton quits
+	mu    sync.Mutex      // one rebuild at a time
+	built bool            // a full menu is showing; guarded by mu
 	ready atomic.Bool
+	later atomic.Bool // a rebuild waits for the menu to close
 }
 
 func NewMenu(a *app.App) *Menu { return &Menu{a: a} }
 
 // Run owns the main thread until the user quits or ctx ends.
 func (m *Menu) Run(ctx context.Context) {
+	m.ctx = ctx
 	systray.Run(func() {
+		watchMenu()
 		systray.SetTooltip("baton")
 		m.ready.Store(true)
 		go func() {
@@ -49,6 +53,10 @@ func (m *Menu) Run(ctx context.Context) {
 
 func (m *Menu) Refresh() {
 	if !m.ready.Load() {
+		return
+	}
+	if menuOpen() {
+		m.refreshOnceClosed()
 		return
 	}
 	m.mu.Lock()
@@ -67,22 +75,19 @@ func (m *Menu) Refresh() {
 		m.addQuit()
 		return
 	}
-	// fetched before the reset, so the menu is never empty while claude.ai answers
 	src, hasSrc := m.a.HandoffSource()
 	var convs []chats.Conversation
 	var chatErr error
-	chatsShown := false
+	var chatsState app.ChatsState
 	if hasSrc {
-		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		convs, chatsShown, chatErr = m.a.MenuChats(cctx, src)
-		cancel()
+		convs, chatsState, chatErr = m.a.MenuChats(src, m.Refresh)
 	}
 
 	systray.ResetMenu()
 	update := m.a.UpdateAvailable(st)
 	if update != "" {
 		systray.SetTooltip("baton " + update + " is available")
-		m.on(systray.AddMenuItem("Update baton to "+update, ""), "install update", func() error { return m.a.InstallUpdate(ctx) })
+		m.on(systray.AddMenuItem("Update baton to "+update, ""), "install update", func() error { return m.a.InstallUpdate(m.ctx) })
 		systray.AddSeparator()
 	} else {
 		systray.SetTooltip("baton")
@@ -96,7 +101,8 @@ func (m *Menu) Refresh() {
 	systray.SetTitle(app.UpdateTitle(title, update))
 	addItems := func() {
 		m.on(systray.AddMenuItem("Add the account Claude Code is logged in to", ""), "add", func() error {
-			acct, err := m.a.Add(ctx)
+			var acct state.Account
+			err := m.a.Work(func() (err error) { acct, err = m.a.Add(ctx); return err })
 			if err == nil {
 				Notify(m.a.AddedText(acct))
 			}
@@ -106,7 +112,7 @@ func (m *Menu) Refresh() {
 	if len(rows) == 0 {
 		addItems()
 		if m.a.CanImport() {
-			m.on(systray.AddMenuItem("Import from claude-swap", ""), "import", func() error { return m.a.ImportFromMenu(ctx) })
+			m.on(systray.AddMenuItem("Import from claude-swap", ""), "import", func() error { return m.a.ImportFromMenu(m.ctx) })
 		}
 	}
 
@@ -161,8 +167,10 @@ func (m *Menu) Refresh() {
 		}
 		systray.AddMenuItem(waiting, "").Disable()
 		m.on(systray.AddMenuItem("Switch Desktop now", ""), "switch Desktop now", func() error {
-			_, _, err := m.a.TryDesktop(ctx, true)
-			return err
+			return m.a.Work(func() error {
+				_, _, err := m.a.TryDesktop(ctx, true)
+				return err
+			})
 		})
 		m.on(systray.AddMenuItem("Postpone Desktop switch 30 minutes", ""), "postpone", func() error {
 			return m.a.PostponeDesktop(30 * time.Minute)
@@ -174,7 +182,9 @@ func (m *Menu) Refresh() {
 	if hasSrc {
 		ho := systray.AddMenuItem("Continue a chat from "+srcName, "")
 		switch {
-		case !chatsShown:
+		case chatsState == app.ChatsLoading:
+			ho.AddSubMenuItem("Loading chats…", "").Disable()
+		case chatsState == app.ChatsNone:
 			m.on(ho.AddSubMenuItem("Load recent chats", ""), "load chats", func() error {
 				m.a.WantChats()
 				return nil
@@ -246,6 +256,21 @@ func (m *Menu) Refresh() {
 	m.built = true
 }
 
+// refreshOnceClosed rebuilds the menu when the user has closed it: a rebuild removes every item, so it would close the
+// submenu they are in and move the rows under the pointer. It returns at once, so the poll loop goes on.
+func (m *Menu) refreshOnceClosed() {
+	if !m.later.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		for menuOpen() {
+			time.Sleep(100 * time.Millisecond)
+		}
+		m.later.Store(false)
+		m.Refresh()
+	}()
+}
+
 func (m *Menu) addQuit() {
 	quit := systray.AddMenuItem("Quit baton", "")
 	go func() {
@@ -255,13 +280,15 @@ func (m *Menu) addQuit() {
 	}()
 }
 
-// on runs f in its own goroutine for each click, reports a failure, then rebuilds the menu.
+// on runs f in its own goroutine for each click, reports a failure (App.Work logs one that comes after Quit), then
+// rebuilds the menu. Quit doesn't wait for f, so an f that must not be cut off (a switch) goes through App.Work; one
+// that waits for the user must not.
 // The listener ends when the next rebuild removes the item (systray closes ClickedCh).
 func (m *Menu) on(item *systray.MenuItem, action string, f func() error) {
 	go func() {
 		for range item.ClickedCh {
 			go func() {
-				if err := f(); err != nil {
+				if err := f(); err != nil && m.ctx.Err() == nil {
 					m.a.Report(action, err)
 				}
 				m.Refresh()
@@ -272,11 +299,13 @@ func (m *Menu) on(item *systray.MenuItem, action string, f func() error) {
 
 // switchTo moves Code now and Desktop when the restart rule allows, like `baton switch`.
 func (m *Menu) switchTo(ctx context.Context, k state.AccountKey) error {
-	if err := m.a.SwitchCode(ctx, k); err != nil {
+	return m.a.Work(func() error {
+		if err := m.a.SwitchCode(ctx, k); err != nil {
+			return err
+		}
+		_, _, err := m.a.TryDesktop(ctx, false)
 		return err
-	}
-	_, _, err := m.a.TryDesktop(ctx, false)
-	return err
+	})
 }
 
 // runDoctor opens Terminal on `<this binary> doctor`. The command reaches AppleScript as an argument.

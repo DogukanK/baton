@@ -321,11 +321,11 @@ func run(args []string, jsonOut bool) error {
 				return errors.New("nothing removed")
 			}
 		}
+		if err := a.Uninstall(purge); err != nil {
+			return err // the baton command stays, to run this again
+		}
 		if exe, err := selfPath(); err == nil {
 			a.UnlinkCLI(exe)
-		}
-		if err := a.Uninstall(purge); err != nil {
-			return err
 		}
 		fmt.Println("baton won't start at login anymore.")
 	default:
@@ -576,8 +576,10 @@ func shellPath() string {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	// the rc files may print, so the PATH goes on a line of its own at the end
-	out, err := exec.CommandContext(ctx, sh, "-ilc", `printf '\n%s' "$PATH"`).Output()
-	if err != nil {
+	cmd := exec.CommandContext(ctx, sh, "-ilc", `printf '\n%s' "$PATH"`)
+	cmd.WaitDelay = time.Second // a background job from the rc files can keep stdout open after the shell is done
+	out, err := cmd.Output()
+	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		return os.Getenv("PATH")
 	}
 	return string(out[strings.LastIndexByte(string(out), '\n')+1:])
