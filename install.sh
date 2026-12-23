@@ -23,10 +23,10 @@ check_zip() {
 	fi
 }
 
-# wait_stopped waits until launchd has ended the baton it was told to stop. launchd gives it two minutes (ExitTimeOut in
+# wait_stopped waits until launchd has ended the baton it was told to stop. launchd gives it a minute (ExitTimeOut in
 # its LaunchAgent) to finish a switch between accounts.
 wait_stopped() {
-	for _ in {1..625}; do
+	for _ in {1..325}; do
 		launchctl print "$domain/dev.baton" >/dev/null 2>&1 || return 0
 		sleep 0.2
 	done
