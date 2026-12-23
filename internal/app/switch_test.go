@@ -1170,3 +1170,71 @@ func TestDesktopNoticeAgainAfterAReset(t *testing.T) {
 		t.Fatalf("notes = %q", e.notes)
 	}
 }
+
+// hookDesktop runs a func once, the first time Desktop is looked at (atLook) or while it quits (atQuit).
+type hookDesktop struct {
+	*fakeDesktop
+	atLook, atQuit func()
+}
+
+func (h *hookDesktop) Running() (bool, error) {
+	if f := h.atLook; f != nil {
+		h.atLook = nil
+		f()
+	}
+	return h.fakeDesktop.Running()
+}
+
+func (h *hookDesktop) Quit(d time.Duration) error {
+	if f := h.atQuit; f != nil {
+		h.atQuit = nil
+		f()
+	}
+	return h.fakeDesktop.Quit(d)
+}
+
+// A Desktop switch the user takes back while it is starting, or while Desktop quits, doesn't go through any more.
+func TestSwitchBackWhileDesktopSwitchStarts(t *testing.T) {
+	for name, c := range map[string]struct {
+		running, atQuit, remove bool
+		quits, launches         int
+	}{
+		"before the quit":            {running: true},
+		"Desktop closed":             {},
+		"during the quit":            {running: true, atQuit: true, quits: 1, launches: 1},
+		"during the quit, B removed": {running: true, atQuit: true, remove: true, quits: 1, launches: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newSwitchEnv(t)
+			e.pendingB(t)
+			e.dt.running = c.running
+			h := &hookDesktop{fakeDesktop: e.dt}
+			back := func() {
+				if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+					t.Error(err)
+				}
+				if c.remove {
+					if err := e.a.Remove("home"); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			if c.atQuit {
+				h.atQuit = back
+			} else {
+				h.atLook = back
+			}
+			e.a.Desktop = h
+			if switched, _, err := e.a.TryDesktop(context.Background(), true); switched || err != nil {
+				t.Fatalf("TryDesktop = %v %v", switched, err)
+			}
+			if _, _, err := e.a.TryDesktop(context.Background(), false); err != nil { // the next tick
+				t.Fatal(err)
+			}
+			if *e.state(t).ActiveCode != keyA || e.dt.quits != c.quits || e.dt.running != c.running {
+				t.Fatalf("quits %d, running %v, state %+v", e.dt.quits, e.dt.running, e.state(t))
+			}
+			e.wantDesktopOn(t, keyA, c.launches)
+		})
+	}
+}
