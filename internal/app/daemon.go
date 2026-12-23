@@ -687,6 +687,9 @@ func (a *App) refreshToken(ctx context.Context, k state.AccountKey, mayRefresh, 
 		return cr.AccessToken, err
 	}
 	if !mayRefresh {
+		if !oauth.NeedsRefresh(cr, a.clock()) { // only a spare is waiting: a good reading allows refreshing again
+			return cr.AccessToken, nil
+		}
 		return "", errSignInAgain
 	}
 	// Under the store lock, like SwitchCode: a switch must never install this token while it rotates.
