@@ -55,7 +55,7 @@ func Run(env Env) []Check {
 	if _, err := os.Stat(env.DesktopDir); !errors.Is(err, os.ErrNotExist) { // no Desktop, no cookie key: nothing to check
 		out = append(out, cookieKey(env))
 	}
-	return append(out, codeLogin(env), sessionsDir(env), ClaudeHooks(env), usage(env), loginItem(env), others(env))
+	return append(out, codeLogin(env), sessionsDir(env), ClaudeHooks(env), accountDialog(env), usage(env), loginItem(env), others(env))
 }
 
 // Desktop is the checks Desktop switching depends on: the daemon pauses Desktop switching while one fails.
@@ -207,6 +207,34 @@ func others(env Env) Check {
 		return Check{Name: "Other switchers", Warn: true, Detail: othersWarning}
 	}
 	return Check{Name: "Other switchers", OK: true}
+}
+
+// accountDialog checks whether Claude Code's "This session belongs to another account" question is turned off. Claude
+// Code 2.1.339 and later stops an open session with it after every switch. Warn only: whether an account may see
+// the conversation the other one started is the user's choice.
+func accountDialog(env Env) Check {
+	const name = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+	c := Check{Name: "Claude Code account question", Warn: true}
+	var set struct {
+		Env map[string]any `json:"env"`
+	}
+	b, err := os.ReadFile(filepath.Join(env.ClaudeHome, "settings.json"))
+	if err == nil {
+		err = json.Unmarshal(b, &set)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		c.Detail = "can't read ~/.claude/settings.json"
+		return c
+	}
+	v := os.Getenv(name)
+	if x, ok := set.Env[name]; ok {
+		v = fmt.Sprint(x)
+	}
+	if v == "1" || v == "true" {
+		return Check{Name: c.Name, OK: true}
+	}
+	c.Detail = "after a switch Claude Code stops open sessions to ask about the other account; " + name + "=1 turns that off, see the README"
+	return c
 }
 
 // ClaudeHooksCheck names the check ClaudeHooks makes.

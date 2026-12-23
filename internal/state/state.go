@@ -212,10 +212,10 @@ func (s *Store) SaveSettings(v Settings) error {
 		v.Cooldown.String(), v.PollEvery.String(), v.InputIdle.String(), v.Strategy, v.ChatHandoff, v.AutoContinue, v.AutoUpdate})
 }
 
-// Find matches in four passes: slot number, then email (case-insensitive), then alias (exact), then the part of the
+// Find matches in five passes: slot number, then email (case-insensitive), then alias (exact), then "<email> #<number>", then the part of the
 // email before the @ of an account without an alias, which is how baton shows it. An email or a part of it that fits
-// several accounts is an error, so nothing happens to the wrong one. "<email> #<number>", baton's name for an account
-// whose email is shared, works too.
+// several accounts is an error, so nothing happens to the wrong one. "<email> #<number>" is baton's name for an account
+// whose email is shared.
 func (s *Store) Find(query string) (Account, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
@@ -245,16 +245,16 @@ func (s *Store) Find(query string) (Account, error) {
 		}
 		return found, len(slots) == 1, nil
 	}
-	for _, a := range accts {
-		if a.Email != "" && strings.EqualFold(a.Email+" #"+strconv.Itoa(a.Slot), query) {
-			return a, nil
-		}
-	}
 	if a, ok, err := only(func(a Account) bool { return strings.EqualFold(a.Email, query) }); ok || err != nil {
 		return a, err
 	}
 	for _, a := range accts {
 		if a.Alias == query {
+			return a, nil
+		}
+	}
+	for _, a := range accts {
+		if a.Email != "" && strings.EqualFold(a.Email+" #"+strconv.Itoa(a.Slot), query) {
 			return a, nil
 		}
 	}
