@@ -492,7 +492,9 @@ func (a *App) SetAliasKey(k state.AccountKey, alias string) error {
 			return errors.New("an alias can't be a number, it would clash with slot numbers")
 		}
 		for _, o := range all {
-			if alias != "" && o.Key != x.Key && (o.Alias == alias || strings.EqualFold(o.Email, alias)) {
+			// "<email> #<number>" is baton's own name for an account whose email is shared
+			name, _, _ := strings.Cut(alias, " #")
+			if alias != "" && o.Key != x.Key && (o.Alias == alias || strings.EqualFold(o.Email, alias) || strings.EqualFold(o.Email, name)) {
 				return peopleErr{fmt.Sprintf("alias %q is already in use", alias), "that alias is already in use"} // it may be an email
 			}
 		}

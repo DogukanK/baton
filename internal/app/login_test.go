@@ -161,6 +161,24 @@ func TestLearnLoginLimits(t *testing.T) {
 	}
 }
 
+// Two requests for the same login at once: the one that fails last must not erase the answer the other got.
+func TestAFailedRequestKeepsTheOwner(t *testing.T) {
+	e := newSwitchEnv(t)
+	x := state.AccountKey{AccountUUID: "acct-x", OrgUUID: "org-x"}
+	c, _ := codeauthCreds(credsJSON("X", time.Now().Add(time.Hour)))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		e.a.mu.Lock()
+		e.a.learned = learnedLogin{token: c.RefreshToken, owner: x}
+		e.a.mu.Unlock()
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+	e.a.Client.HTTP, e.a.Client.APIBase = srv.Client(), srv.URL
+	if got := e.a.askOwner(context.Background(), c, true); got != x || e.a.owner(c) != x {
+		t.Fatalf("owner %v, then %v", got, e.a.owner(c))
+	}
+}
+
 // slowProfile makes the profile endpoint run during once per request, before it answers with k.
 func (e *switchEnv) slowProfile(t *testing.T, k state.AccountKey, during func()) {
 	t.Helper()
