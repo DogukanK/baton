@@ -24,7 +24,7 @@ baton is a single Go binary. `baton daemon` hosts the menu bar item and the poll
 Everything lives in `~/.baton/` (mode 0700). Secrets live in the Keychain, never in these files.
 
 - `accounts.json`: email, account and org ids, alias, disabled flag
-- `state.json`: active account for Code and for Desktop, a pending Desktop switch, backoffs, the last update check and what it found, a failed auto-update, the version that last ran
+- `state.json`: active account for Code and for Desktop, a Claude Code switch in progress, a pending Desktop switch, backoffs, the last update check and what it found, a failed auto-update, the version that last ran
 - `update/`: a release download while it is checked; deleted right after
 - `usage.json`: last usage reading per account
 - `settings.json`: threshold, poll interval, idle time, and chat handoff, auto-continue and auto-update on or off
@@ -42,6 +42,10 @@ An account is the pair of account id and org id, because limits are per subscrip
 4. **Desktop swap.** baton quits Desktop, saves its login files to the old account's snapshot, restores the target's snapshot, merges Code tab sessions so both accounts see all of them, and relaunches.
 
 Every write goes to a temp file and is renamed into place. The first time baton changes a login it backs up what was there.
+
+### Whose login is it
+
+A saved login must never be overwritten with another account's, so baton checks who Claude Code's Keychain login belongs to before it saves it anywhere. The ids in the login decide. Some Claude Code versions write none; baton then looks for the saved account with the same refresh token, and asks the profile endpoint whose it is when Claude Code has replaced that token. If the answer is an account baton has no login for while `~/.claude.json` names a saved one, it refuses to switch until you log in again. If `~/.claude.json` names a different account, an older Claude Code process wrote its old state back. baton then goes by the Keychain login, puts `~/.claude.json` in step with it, and follows Claude Code to that account. The daemon does this once the mismatch has lasted a tick, `baton switch` right away.
 
 ## Chat handoff
 
