@@ -1110,3 +1110,38 @@ func TestDesktopWaitsSavedByAWrongClockAreOver(t *testing.T) {
 		t.Fatalf("notice still dated %v", st.NoticeSince)
 	}
 }
+
+// With Desktop's folder deleted there is no Desktop to switch: nothing stays pending and nothing is reported as failed.
+func TestDesktopFolderGone(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	e.a.updateState(func(s *state.State) { s.RelaunchDesktop, s.DesktopHalfRestored = true, true })
+	e.dt.running = false
+	os.RemoveAll(paths.DesktopDir())
+	e.notes = nil
+	for range 2 { // what was pending goes; a later switch adds nothing
+		if switched, reason, err := e.a.TryDesktop(context.Background(), false); switched || reason != "" || err != nil {
+			t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
+		}
+		if st := e.state(t); st.PendingDesktop != nil || st.RelaunchDesktop || st.DesktopHalfRestored {
+			t.Fatalf("state = %+v", st)
+		}
+		if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+			t.Fatal(err)
+		}
+		if st := e.state(t); st.PendingDesktop != nil {
+			t.Fatalf("a Desktop switch is pending: %+v", st)
+		}
+	}
+	if len(e.notes) != 0 || e.dt.launches != 0 {
+		t.Fatalf("launches %d, notes %q", e.dt.launches, e.notes)
+	}
+	// installed again, it follows as usual
+	os.MkdirAll(paths.DesktopDir(), 0o700)
+	e.desktopLogin(t, acctA)
+	e.pendingB(t)
+	if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
+	}
+	e.wantDesktopOn(t, keyB, 0)
+}

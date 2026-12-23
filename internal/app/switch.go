@@ -223,6 +223,8 @@ func desktopFollows(st *state.State, accts []state.Account, target state.Account
 		half := st.DesktopHalfRestored                                      // also when the restore got done and baton died: TryDesktop finishes the switch
 		used := st.ActiveDesktop != nil || cur != "" || cerr != nil || half // unreadable config: let TryDesktop report it
 		switch {
+		case noDesktop(): // deleted since: a switch could only fail, again and again
+			st.ClearPending()
 		// Desktop's login is per account, not per org, so Desktop on to's account is already there. Not when a
 		// switch is under way or failed: Desktop is quit, or its login is half-restored and is put back first.
 		case st.ActiveDesktop != nil && st.ActiveDesktop.AccountUUID == to.AccountUUID && !st.RelaunchDesktop && !half:
@@ -237,6 +239,13 @@ func desktopFollows(st *state.State, accts []state.Account, target state.Account
 			st.ClearPending()
 		}
 	}
+}
+
+// noDesktop reports whether Desktop's folder is gone, as after deleting Desktop with all its data. A folder that is
+// there but can't be read is not that.
+func noDesktop() bool {
+	_, err := os.Stat(paths.DesktopDir())
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 // adoptDesktop sets st.ActiveDesktop to the saved account Desktop is really on, when the user signed it in by hand,
@@ -341,6 +350,16 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	defer unlock()
 	if st, err = a.Store.State(); err != nil {
 		return false, "", err
+	}
+	if noDesktop() { // whatever was pending, owed or half done went with it
+		err := a.updateState(func(s *state.State) {
+			s.ClearPending()
+			s.RelaunchDesktop, s.DesktopHalfRestored = false, false
+		})
+		if force {
+			reason = "Claude Desktop has no data on this Mac"
+		}
+		return false, reason, err
 	}
 	if st, err = a.checkHalfRestored(st); err != nil {
 		return false, "", err
