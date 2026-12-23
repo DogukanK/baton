@@ -491,8 +491,13 @@ func TestRefusedSwitchKeepsTheUnfinishedOne(t *testing.T) {
 	// Claude Code's login matches neither side of the journal
 	os.WriteFile(filepath.Join(paths.Home(), "swap-journal.json"),
 		[]byte(`{"from":"acct-x:org-x","to":"acct-y:org-y","toAccount":{}}`), 0o600)
-	if err := e.a.SwitchCode(context.Background(), keyB); !errors.Is(err, errSwapped) {
-		t.Fatalf("err = %v", err)
+	for _, to := range []state.AccountKey{keyB, keyA} { // A: where baton's state already is, which says nothing now
+		if err := e.a.SwitchCode(context.Background(), to); !errors.Is(err, errSwapped) {
+			t.Fatalf("err = %v", err)
+		}
+	}
+	if err := e.a.switchCode(context.Background(), keyB, &autoFrom{code: keyA}); !errors.Is(err, errSwapped) {
+		t.Fatalf("auto-switch: %v", err)
 	}
 	if sw := e.state(t).Switching; sw == nil || sw.To != keyA || !sw.At.Equal(at) {
 		t.Fatalf("switching = %+v", sw)
@@ -510,5 +515,43 @@ func TestAddDropsAnOldSwitch(t *testing.T) {
 	}
 	if st := e.state(t); st.Switching != nil || !st.LastSwitch.IsZero() {
 		t.Fatalf("state = %+v", st)
+	}
+}
+
+// baton switch starts from the account the Keychain login belongs to at once, not a daemon tick later: with ~/.claude.json
+// and baton's state behind on A, the best target would otherwise be the account Claude Code is on already.
+func TestCommandsFollowAStaleClaudeJSONAtOnce(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.staleClaudeJSON(t, acctB, orgB)
+	if s, err := e.a.Status(); err != nil || s.ActiveCode != "b@x.com" || s.Accounts[0].Active || !s.Accounts[1].Active {
+		t.Fatalf("status = %+v %v", s, err)
+	}
+	if *e.state(t).ActiveCode != keyA || e.configAcct() != acctA {
+		t.Fatal("status changed something")
+	}
+	e.a.FollowCodeLogin(context.Background())
+	if st := e.state(t); *st.ActiveCode != keyB || e.configAcct() != acctB {
+		t.Fatalf("state %+v, ~/.claude.json on %s", st, e.configAcct())
+	}
+	if err := e.a.CheckCode(keyB); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.a.CheckCode(keyA); !errors.Is(err, codeauth.ErrForeignLogin) {
+		t.Fatalf("CheckCode(A) = %v", err)
+	}
+}
+
+func TestStatusSaysWhenClaudeCodeIsOnNoSavedAccount(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.login(t, "acct-x", "org-x", hour())
+	if s, err := e.a.Status(); err != nil || s.ActiveCode != "" || !strings.Contains(s.CodeNote, "isn't saved") || s.Accounts[0].Active {
+		t.Fatalf("another account: %+v %v", s, err)
+	}
+	e.kc.Delete("Claude Code-credentials", "tester")
+	if s, err := e.a.Status(); err != nil || s.ActiveCode != "" || !strings.Contains(s.CodeNote, "isn't logged in") {
+		t.Fatalf("logged out: %+v %v", s, err)
+	}
+	if err := e.a.CheckCode(keyA); err != errLoggedOut {
+		t.Fatalf("CheckCode = %v", err)
 	}
 }
