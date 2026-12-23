@@ -219,7 +219,7 @@ func (a *App) autoInstallUpdate(ctx context.Context) {
 	st, err := a.Store.State()
 	v := a.UpdateAvailable(st)
 	if err != nil || v == "" || a.updated.Load() || st.RelaunchDesktop || !a.autoUpdateOn() ||
-		(v == st.UpdateFailedVersion && a.clock().Sub(st.UpdateFailedAt) < updateEvery) {
+		(v == st.UpdateFailedVersion && a.clock().Sub(st.UpdateFailedAt).Abs() < updateEvery) {
 		return
 	}
 	if a.saveAllUnsaved() != nil { // a restart would lose that login: wait for a later tick
@@ -268,7 +268,7 @@ func (a *App) noteUpdated() {
 // autoCheckUpdate is the daemon's CheckUpdate, at most once per 24 h; failures only reach the log.
 func (a *App) autoCheckUpdate(ctx context.Context) {
 	st, err := a.Store.State()
-	if err != nil || a.clock().Sub(st.UpdateCheckedAt) < updateEvery {
+	if err != nil || a.clock().Sub(st.UpdateCheckedAt).Abs() < updateEvery { // Abs: a check dated far ahead (the clock was wrong) is no reason to wait
 		return
 	}
 	if err := a.CheckUpdate(ctx, false); err != nil {

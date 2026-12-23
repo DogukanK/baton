@@ -822,7 +822,7 @@ func (a *App) saveReadings(rs []pollResult, now time.Time) (sick []state.Account
 		case r.keep:
 		case r.err != nil:
 			u := us[r.key]
-			if _, limited := errors.AsType[oauth.RateLimitedError](r.err); limited && (u.Err == "" || u.ReadFailed) && now.Sub(u.FetchedAt) < staleAfter {
+			if _, limited := errors.AsType[oauth.RateLimitedError](r.err); limited && (u.Err == "" || u.ReadFailed) && now.Sub(u.FetchedAt).Abs() < staleAfter {
 				break
 			}
 			u.Err, u.ReadFailed = r.err.Error(), r.readErr

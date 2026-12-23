@@ -311,6 +311,11 @@ func TestAutoCheckUpdateOncePerDay(t *testing.T) {
 	if len(e.hosts) != 2 {
 		t.Fatalf("no check after a day: %d", len(e.hosts))
 	}
+	now = now.Add(-72 * time.Hour) // the clock was wrong until now
+	e.a.autoCheckUpdate(context.Background())
+	if len(e.hosts) != 3 {
+		t.Fatalf("no check after the clock moved back: %d", len(e.hosts))
+	}
 }
 
 func TestInstallUpdate(t *testing.T) {

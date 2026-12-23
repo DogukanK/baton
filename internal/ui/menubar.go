@@ -173,7 +173,7 @@ func (m *Menu) Refresh() {
 			})
 		})
 		m.on(systray.AddMenuItem("Postpone Desktop switch 30 minutes", ""), "postpone", func() error {
-			return m.a.PostponeDesktop(30 * time.Minute)
+			return m.a.PostponeDesktop(app.DesktopPostpone)
 		})
 	}
 	if s := app.DesktopPausedLabel(st, m.a.DesktopUntested()); s != "" {
