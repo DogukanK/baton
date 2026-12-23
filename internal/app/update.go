@@ -403,7 +403,7 @@ func (a *App) restart(ctx context.Context) error {
 	case <-ctx.Done():
 		return nil
 	case err = <-done:
-	case <-time.After(updateCheckLimit):
+	case <-time.After(exitTimeout + a.restartGrace): // it waits for the old process to end
 		err = errors.New("launchctl didn't answer")
 	}
 	if err == nil {
