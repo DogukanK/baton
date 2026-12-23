@@ -468,8 +468,14 @@ func recoverLocked(kc keychain.Keychain) error {
 		if named == k { // still true after Claude Code refreshed the token, which then matches no saved one
 			return true
 		}
-		c, err := Load(kc, k)
-		return err == nil && c.RefreshToken == live.RefreshToken && c.AccessToken == live.AccessToken
+		same := func(c oauth.Creds) bool {
+			return c.RefreshToken == live.RefreshToken && c.AccessToken == live.AccessToken
+		}
+		if c, err := Load(kc, k); err == nil && same(c) {
+			return true
+		}
+		spares, err := Spares(kc, k) // Swap saved the live login there if it looked older
+		return err == nil && slices.ContainsFunc(spares, same)
 	}
 	switch {
 	case is(j.To):
