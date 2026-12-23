@@ -656,6 +656,13 @@ func (a *App) freshToken(ctx context.Context, k state.AccountKey, mayRefresh boo
 // settleSpares finds out which of k's logins works before a switch installs one, when baton holds more than one. If it
 // can't, the switch goes on with the saved one and the spares stay.
 func (a *App) settleSpares(ctx context.Context, k state.AccountKey) {
+	accts, err := a.Store.Accounts()
+	if err != nil || !slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key == k }) {
+		return // removed meanwhile: its unsaved login must not come back
+	}
+	if err := a.saveUnsaved(k); err != nil { // it may become a spare. The switch tries again and reports a failure.
+		return
+	}
 	if spares, err := codeauth.Spares(a.KC, k); err != nil || len(spares) == 0 || hasUnsaved(k) {
 		return
 	}
