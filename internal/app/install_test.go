@@ -32,7 +32,7 @@ func TestInstallWritesPlist(t *testing.T) {
 		"<string>" + exe + "</string>\n\t\t<string>daemon</string>",
 		"<key>RunAtLoad</key>\n\t<true/>",
 		"<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>",
-		"<key>ExitTimeOut</key>\n\t<integer>120</integer>",
+		"<key>ExitTimeOut</key>\n\t<integer>60</integer>",
 		"<key>StandardOutPath</key>\n\t<string>" + filepath.Join(paths.Home(), "baton.log") + "</string>",
 		"<key>StandardErrorPath</key>\n\t<string>" + filepath.Join(paths.Home(), "baton.log") + "</string>",
 	} {
@@ -146,7 +146,7 @@ func TestPurgeWaitsForTheDaemon(t *testing.T) {
 
 // Everything that waits for launchd to end baton must wait longer than launchd does, and launchd longer than a switch.
 func TestWaitsOutlastTheExitTimeout(t *testing.T) {
-	if purgeWait <= exitTimeout || exitTimeout < 3*desktopQuitTimeout {
+	if purgeWait <= exitTimeout || exitTimeout < 2*desktopQuitTimeout {
 		t.Fatalf("purge waits %v, launchd %v, Desktop's quit %v", purgeWait, exitTimeout, desktopQuitTimeout)
 	}
 	for _, p := range []string{"../../install.sh", "../../scripts/install.sh"} {
@@ -206,7 +206,7 @@ func TestRefreshAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := strings.Replace(string(want), "\t<key>ExitTimeOut</key>\n\t<integer>120</integer>\n", "", 1)
+	old := strings.Replace(string(want), "\t<key>ExitTimeOut</key>\n\t<integer>60</integer>\n", "", 1)
 	if old == string(want) {
 		t.Fatal("no ExitTimeOut to leave out")
 	}

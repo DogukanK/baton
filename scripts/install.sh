@@ -11,10 +11,10 @@ codesign --verify --deep --strict "$src" || { echo "install: $src isn't signed. 
 
 domain=gui/$(id -u)
 stopped="" done=""
-# bootout returns before launchd is done, and bootstrapping too early fails. launchd gives baton two minutes
+# bootout returns before launchd is done, and bootstrapping too early fails. launchd gives baton a minute
 # (ExitTimeOut in packaging/dev.baton.plist.tmpl) to finish a switch between accounts.
 wait_stopped() {
-	for _ in {1..625}; do
+	for _ in {1..325}; do
 		launchctl print "$domain/dev.baton" >/dev/null 2>&1 || return 0
 		sleep 0.2
 	done
