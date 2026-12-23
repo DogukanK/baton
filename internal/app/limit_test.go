@@ -155,7 +155,10 @@ func TestResumeLeavesSessionAlone(t *testing.T) {
 	}
 	// turned off while the hook waits: the next switch doesn't wake it
 	resumeWait = 5 * time.Second
+	done := make(chan struct{})
+	defer func() { <-done }() // it still writes state.json once the hook is back
 	go func() {
+		defer close(done)
 		time.Sleep(50 * time.Millisecond)
 		e.a.SetAutoContinue(false)
 		e.a.updateState(func(s *state.State) { s.LastSwitch = time.Now() })
