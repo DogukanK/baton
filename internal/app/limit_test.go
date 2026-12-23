@@ -280,6 +280,22 @@ func TestLimitHitInDesktop(t *testing.T) {
 	}
 }
 
+// state.json names the account Desktop was on before a sign-in by hand.
+func TestLimitHitAfterADesktopSignInByHand(t *testing.T) {
+	for uuid, want := range map[string]*state.AccountKey{acctB: &keyB, "99999999-0000-0000-0000-000000000000": nil} {
+		e := newSwitchEnv(t)
+		e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{})
+		e.desktopLogin(t, uuid)
+		if hit, err := e.a.LimitHit(time.Now(), true); hit != (want != nil) || err != nil {
+			t.Fatalf("%s: hit = %v %v", uuid, hit, err)
+		}
+		us := e.usage(t)
+		if want == nil && len(us) != 0 || want != nil && (len(us) != 1 || !engine.Limited(us[*want], time.Now())) {
+			t.Errorf("%s: usage = %+v", uuid, us)
+		}
+	}
+}
+
 // A Claude Code switch doesn't move a Desktop session, so waking it would only stop it again.
 func TestResumeLeavesDesktopSessionsAlone(t *testing.T) {
 	e := newSwitchEnv(t)

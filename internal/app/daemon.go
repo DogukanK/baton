@@ -736,11 +736,18 @@ func (a *App) refreshToken(ctx context.Context, k state.AccountKey, mayRefresh, 
 		return "", ctx.Err()
 	}
 	// Quitting must not drop a rotated token between the refresh and the save; the HTTP timeout still bounds this.
+	// Nor must Ctrl-C in the CLI, which checks spare logins before a switch.
+	defer codeauth.HoldSignals()()
 	nc, err := a.Client.Refresh(context.WithoutCancel(ctx), cr)
 	for i := len(spares) - 1; i >= 0 && errors.Is(err, oauth.ErrRefreshDead) && ctx.Err() == nil; i-- {
 		if nc, err = a.Client.Refresh(context.WithoutCancel(ctx), spares[i]); err == nil {
 			a.logf("account %s: its saved login no longer works, a later one baton kept does", k.AccountUUID)
 		}
+	}
+	if err != nil && !force && !errors.Is(err, oauth.ErrRefreshDead) && !oauth.NeedsRefresh(cr, a.clock()) {
+		// Only a spare asked for this refresh. The server couldn't answer, which says nothing about the saved login.
+		a.logf("account %s: check which of its logins works: %v", k.AccountUUID, err)
+		return cr.AccessToken, nil
 	}
 	if err != nil {
 		return "", err
