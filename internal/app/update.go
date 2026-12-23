@@ -46,6 +46,7 @@ func (e updateErr) Error() string { return string(e) }
 
 const (
 	errUpdateFailed  = updateErr("Update failed. See baton.log.")
+	errUpdateUnsaved = updateErr("baton couldn't save an account's latest login to the Keychain, so it can't restart to update yet. Try again in a minute.")
 	errUpdateRestart = updateErr("baton was updated. Quit it and open it again to finish.")
 	errUpdateRunning = updateErr("baton is already installing an update.")
 	errUpdateBusy    = updateErr("Claude Desktop is switching accounts right now. Update baton again in a minute.")
@@ -221,8 +222,11 @@ func (a *App) autoInstallUpdate(ctx context.Context) {
 		(v == st.UpdateFailedVersion && a.clock().Sub(st.UpdateFailedAt) < updateEvery) {
 		return
 	}
+	if a.saveAllUnsaved() != nil { // a restart would lose that login: wait for a later tick
+		return
+	}
 	switch err = a.InstallUpdate(ctx); { // on success baton restarts
-	case err == nil, ctx.Err() != nil, err == errUpdateRunning, err == errUpdateBusy: // busy: the next tick tries again
+	case err == nil, ctx.Err() != nil, err == errUpdateRunning, err == errUpdateBusy, err == errUpdateUnsaved: // the next tick tries again
 		return
 	case err == errUpdateRestart: // installed: not a failure
 		a.notify(err.Error())
@@ -289,6 +293,9 @@ func (a *App) InstallUpdate(ctx context.Context) error {
 		return errUpdateRunning
 	}
 	defer a.updating.Unlock()
+	if err := a.saveBeforeRestart(); err != nil { // before the download, which would be for nothing
+		return err
+	}
 	dir := filepath.Join(paths.Home(), "update")
 	app, dst := "", ""
 	var err error
@@ -301,31 +308,55 @@ func (a *App) InstallUpdate(ctx context.Context) error {
 	if err == nil {
 		a.ticking.Lock() // no tick until this process ends, or lives on without a restart
 		defer a.ticking.Unlock()
-		var unlock func()
-		if unlock, err = a.replaceApp(ctx, app, dst); err == nil {
+		// Work: quitting, which launchd's SIGTERM starts too, waits until the app is in place, and for a switch from the
+		// menu that waited for these locks meanwhile. A switch clicked later is refused.
+		err = a.Work(func() error {
+			if err := a.saveBeforeRestart(); err != nil { // again: polls went on during the download
+				return err
+			}
+			unlock, err := a.replaceApp(ctx, app, dst)
+			if err != nil {
+				return err
+			}
 			defer unlock()
-		}
+			os.RemoveAll(dir) // before the restart, which ends this process
+			return a.restart(ctx)
+		})
 	}
-	os.RemoveAll(dir) // before the restart, which ends this process
-	if err != nil {
+	os.RemoveAll(dir)
+	switch ue, ok := errors.AsType[updateErr](err); {
+	case err == nil, err == errQuitting:
+		return nil
+	case ue == errUpdateRestart, ue == errUpdateUnsaved: // logged with the reason
+		return ue
+	default:
 		a.logf("update: %v", err)
-		if ue, ok := errors.AsType[updateErr](err); ok {
+		if ok {
 			return ue
 		}
 		return errUpdateFailed
 	}
-	return a.restart(ctx)
+}
+
+// saveBeforeRestart saves the refreshed logins only this process holds: a restart would lose them.
+func (a *App) saveBeforeRestart() error {
+	if err := a.saveAllUnsaved(); err != nil {
+		a.logf("update: %v", err)
+		return errUpdateUnsaved
+	}
+	return nil
 }
 
 // replaceApp puts app in place of the installed one ("" when that is done already; if anything fails the old app
 // stays) and returns with the store lock and desktop.lock held, so neither the replacement nor the restart can cut
-// off a switch that is already running. One that starts meanwhile waits for unlock, and quitting does not wait for it.
+// off a switch that is already running. One that starts meanwhile waits for unlock, and quitting then waits for it.
 // Until unlock, a.Store.Lock (so updateState too) would wait for itself.
 // It fails with errUpdateBusy while a Desktop switch runs, which can take a minute.
 //
-// The lock order is ticking (the caller holds it), the store lock, desktop.lock: a tick takes the store lock inside
-// ticking, and nothing that holds the store lock waits for ticking. A Desktop switch takes the last two the other
-// way round, which can't deadlock because desktop.lock is only ever tried, never waited for.
+// The lock order is ticking, busy (Work), the store lock, desktop.lock; the caller holds the first two. Nothing that
+// holds the store lock waits for one of them: a switch from the menu waits for the store lock inside Work, so with a
+// quit pending, taking busy after the store lock would deadlock. A Desktop switch takes the last two the other way
+// round, which can't deadlock because desktop.lock is only ever tried, never waited for.
 func (a *App) replaceApp(ctx context.Context, app, dst string) (unlock func(), err error) {
 	unlockStore, err := a.Store.Lock()
 	if err != nil {
@@ -357,8 +388,9 @@ func (a *App) replaceApp(ctx context.Context, app, dst string) (unlock func(), e
 // restart has launchd start the new version in place of this process. It returns nil when baton is quitting, and
 // errUpdateRestart when this process lives on: launchctl failed, or launchd runs another copy than this one.
 func (a *App) restart(ctx context.Context) error {
-	if ctx.Err() != nil {
-		return nil // the user quit meanwhile: the next start is the new version
+	if ctx.Err() != nil { // the user quit meanwhile: the next start is the new version
+		a.logf("update installed")
+		return nil
 	}
 	a.logf("update installed, restarting")
 	done := make(chan error, 1)

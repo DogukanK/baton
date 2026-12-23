@@ -152,3 +152,20 @@ func TestWriteFileAtomicKeepsSymlink(t *testing.T) {
 		t.Fatalf("target = %q", b)
 	}
 }
+
+// CopyLive skips what is missing by the time it gets there; CopyTree reports it.
+func TestCopyLiveSkipsMissing(t *testing.T) {
+	d := t.TempDir()
+	src := filepath.Join(d, "gone")
+	if err := CopyTree(src, filepath.Join(d, "x")); err == nil {
+		t.Fatal("CopyTree ignored a missing source")
+	}
+	if err := CopyLive(src, filepath.Join(d, "x")); err != nil {
+		t.Fatal(err)
+	}
+	// a missing destination is still an error
+	os.WriteFile(src, []byte("1"), 0o600)
+	if err := CopyLive(src, filepath.Join(d, "no", "dir")); err == nil {
+		t.Fatal("CopyLive ignored a missing destination")
+	}
+}

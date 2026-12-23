@@ -248,6 +248,7 @@ func TestRemoveKeepsSnapshotSharedWithAnotherOrg(t *testing.T) {
 	e.desktopLogin(t, acctB)
 	e.a.Add(context.Background())
 	e.login(t, acctB, "org-b2", hour())
+	e.kc.Set("Claude Code-credentials", "tester", []byte(`{"claudeAiOauth":`+credsJSON("b2", hour())+`}`)) // each organization has its own token
 	e.a.Add(context.Background())
 	if err := e.a.Remove("2"); err != nil {
 		t.Fatal(err)
@@ -339,6 +340,20 @@ func TestListAndFormat(t *testing.T) {
 	}
 }
 
+// While a failed check pauses Desktop switching, status says so instead of an old waiting reason, like the menu.
+func TestStatusSaysDesktopIsPaused(t *testing.T) {
+	e := newEnv(t)
+	e.a.Store.SaveState(state.State{PendingDesktop: &keyB, PendingReason: "you're active"})
+	if s, err := e.a.Status(); err != nil || s.PendingReason != "you're active" || s.DesktopPaused != "" {
+		t.Fatalf("Status = %+v %v", s, err)
+	}
+	e.a.updateState(func(s *state.State) { s.DesktopDisabled, s.DesktopDisabledReason = true, "Desktop config" })
+	s, err := e.a.Status()
+	if err != nil || s.PendingReason != "" || s.DesktopPaused != "Desktop switching paused: the Desktop config check failed. Run doctor." {
+		t.Fatalf("Status = %+v %v", s, err)
+	}
+}
+
 func TestAliasRules(t *testing.T) {
 	e := newEnv(t)
 	e.login(t, acctA, orgA, hour())
@@ -382,6 +397,26 @@ func TestAddSkipsDesktopWhileDesktopSwitches(t *testing.T) {
 		t.Fatal("Desktop saved while a Desktop switch held its lock")
 	}
 	if len(notes) != 1 || !strings.Contains(notes[0], "wasn't saved") {
+		t.Fatalf("notes = %q", notes)
+	}
+}
+
+// A Desktop login that can't be copied doesn't fail the add: Claude Code's login is saved, and a note says so.
+func TestAddSurvivesAnUnreadableDesktopLogin(t *testing.T) {
+	e := newEnv(t)
+	var notes []string
+	e.a.Notify = func(s string) { notes = append(notes, s) }
+	e.login(t, acctA, orgA, hour())
+	if _, err := e.a.Add(context.Background()); err != nil { // past the first add, whose backup must succeed
+		t.Fatal(err)
+	}
+	e.desktopLogin(t, acctA)
+	os.Chmod(filepath.Join(paths.DesktopDir(), "Cookies"), 0)
+	acct, err := e.a.Add(context.Background())
+	if err != nil || !acct.HasCode || acct.HasDesktop {
+		t.Fatalf("Add = %+v %v", acct, err)
+	}
+	if len(notes) != 1 || !strings.Contains(notes[0], "couldn't copy Claude Desktop's login") {
 		t.Fatalf("notes = %q", notes)
 	}
 }

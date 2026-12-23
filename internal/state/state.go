@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/DogukanK/baton/internal/fsx"
@@ -62,16 +63,25 @@ type Usage struct {
 	ReadFailed bool `json:"readFailed,omitempty"`
 }
 
+// Switching is the Claude Code switch being made: saved before it starts, dropped with the save after it.
+type Switching struct {
+	To   AccountKey `json:"to"`
+	At   time.Time  `json:"at"`
+	Auto bool       `json:"auto,omitempty"`
+}
+
 type State struct {
 	ActiveCode            *AccountKey `json:"activeCode,omitempty"`
+	Switching             *Switching  `json:"switching,omitempty"` // still there later: baton died mid-switch, or a switch that failed half-way
 	ActiveDesktop         *AccountKey `json:"activeDesktop,omitempty"`
 	PendingDesktop        *AccountKey `json:"pendingDesktop,omitempty"`
 	PendingReason         string      `json:"pendingReason,omitempty"`
-	PendingSince          time.Time   `json:"pendingSince"`              // when PendingDesktop was set: the notice period runs from here
-	PostponedUntil        time.Time   `json:"postponedUntil"`            // the user postponed the pending Desktop switch until then
-	PendingManual         bool        `json:"pendingManual,omitempty"`   // the user asked for the pending switch: Desktop needn't wait for its account to run out
-	NoticeSince           time.Time   `json:"noticeSince"`               // when the user was told Desktop would restart: the notice runs from here
-	RelaunchDesktop       bool        `json:"relaunchDesktop,omitempty"` // baton quit Desktop for a switch and owes it a relaunch
+	PendingSince          time.Time   `json:"pendingSince"`                  // when PendingDesktop was set: the notice period runs from here
+	PostponedUntil        time.Time   `json:"postponedUntil"`                // the user postponed the pending Desktop switch until then
+	PendingManual         bool        `json:"pendingManual,omitempty"`       // the user asked for the pending switch: Desktop needn't wait for its account to run out
+	NoticeSince           time.Time   `json:"noticeSince"`                   // when the user was told Desktop would restart: the notice runs from here
+	RelaunchDesktop       bool        `json:"relaunchDesktop,omitempty"`     // baton quit Desktop for a switch and owes it a relaunch
+	DesktopHalfRestored   bool        `json:"desktopHalfRestored,omitempty"` // a restore of Desktop's login began and didn't finish: never start Desktop on it
 	LastSwitch            time.Time   `json:"lastSwitch"`
 	DesktopBackoffUntil   time.Time   `json:"desktopBackoffUntil"`
 	AutoSwitch            bool        `json:"autoSwitch"`
@@ -122,7 +132,10 @@ func defaultSettings() Settings {
 	return Settings{95, 10, 5 * time.Minute, 60 * time.Second, 60 * time.Second, "best", false, false, false}
 }
 
-type Store struct{ dir string }
+type Store struct {
+	dir string
+	mu  sync.Mutex // held with state.lock: a flock alone doesn't synchronise this process's goroutines in Go's eyes
+}
 
 // Open creates the baton home (0700) if needed.
 func Open() (*Store, error) {
@@ -199,7 +212,10 @@ func (s *Store) SaveSettings(v Settings) error {
 		v.Cooldown.String(), v.PollEvery.String(), v.InputIdle.String(), v.Strategy, v.ChatHandoff, v.AutoContinue, v.AutoUpdate})
 }
 
-// Find matches in three passes: slot number, then email (case-insensitive), then alias (exact).
+// Find matches in four passes: slot number, then email (case-insensitive), then alias (exact), then the part of the
+// email before the @ of an account without an alias, which is how baton shows it. An email or a part of it that fits
+// several accounts is an error, so nothing happens to the wrong one. "<email> #<number>", baton's name for an account
+// whose email is shared, works too.
 func (s *Store) Find(query string) (Account, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
@@ -216,15 +232,37 @@ func (s *Store) Find(query string) (Account, error) {
 			}
 		}
 	}
+	only := func(match func(a Account) bool) (found Account, ok bool, err error) {
+		var slots []string
+		for _, a := range accts {
+			if match(a) {
+				found, slots = a, append(slots, strconv.Itoa(a.Slot))
+			}
+		}
+		if len(slots) > 1 {
+			return Account{}, false, fmt.Errorf("%q fits %d accounts. Use the account's number instead: %s. Run baton list to see which is which.",
+				query, len(slots), strings.Join(slots, " or "))
+		}
+		return found, len(slots) == 1, nil
+	}
 	for _, a := range accts {
-		if strings.EqualFold(a.Email, query) {
+		if a.Email != "" && strings.EqualFold(a.Email+" #"+strconv.Itoa(a.Slot), query) {
 			return a, nil
 		}
+	}
+	if a, ok, err := only(func(a Account) bool { return strings.EqualFold(a.Email, query) }); ok || err != nil {
+		return a, err
 	}
 	for _, a := range accts {
 		if a.Alias == query {
 			return a, nil
 		}
+	}
+	if a, ok, err := only(func(a Account) bool {
+		name, _, _ := strings.Cut(a.Email, "@")
+		return a.Alias == "" && strings.EqualFold(name, query)
+	}); ok || err != nil {
+		return a, err
 	}
 	return Account{}, fmt.Errorf("no account matches %q", query)
 }

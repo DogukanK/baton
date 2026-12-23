@@ -2,12 +2,16 @@ package app
 
 import (
 	"context"
+	"errors"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/DogukanK/baton/internal/chats"
 	"github.com/DogukanK/baton/internal/desktop"
+	"github.com/DogukanK/baton/internal/paths"
 	"github.com/DogukanK/baton/internal/state"
 )
 
@@ -16,22 +20,51 @@ const (
 	menuChatShow = 10 * time.Minute
 )
 
+// ChatsState says what MenuChats has to show.
+type ChatsState int
+
+const (
+	ChatsNone    ChatsState = iota // not asked for, or too old: the menu offers "Load recent chats"
+	ChatsLoading                   // a fetch is running
+	ChatsLoaded                    // a list or an error
+)
+
 // MenuChats lists from's chats for the menu without polling claude.ai: it fetches only when asked (WantChats, or a
-// handoff offered after a Desktop switch), then shows that list for menuChatShow. ok is false when nothing was
-// asked for and nothing fresh is cached; the menu then offers "Load recent chats".
-func (a *App) MenuChats(ctx context.Context, from state.AccountKey) (convs []chats.Conversation, ok bool, err error) {
+// handoff offered after a Desktop switch), then shows that list for menuChatShow. It never waits: the fetch reads
+// the Keychain, which macOS can hold on a prompt until somebody answers, and the poll loop must go on meanwhile.
+// done is called when the fetch ends. One fetch runs at a time, so an open prompt isn't joined by a second one.
+func (a *App) MenuChats(from state.AccountKey, done func()) ([]chats.Conversation, ChatsState, error) {
 	a.mu.Lock()
-	want := a.wantChats
-	a.wantChats = false
+	if a.wantChats && !a.chatsLoading {
+		a.wantChats, a.chatsLoading = false, true
+		go func() {
+			a.loadChats(from)
+			done()
+		}()
+	}
+	loading := a.chatsLoading
 	a.mu.Unlock()
-	if want {
-		convs, err = a.RecentChats(ctx, from)
-		return convs, true, err
+	if loading {
+		return nil, ChatsLoading, nil
 	}
 	if e, cached := a.cachedChats(from); cached && time.Since(e.at) < menuChatShow {
-		return e.convs, true, e.err
+		return e.convs, ChatsLoaded, e.err
 	}
-	return nil, false, nil
+	return nil, ChatsNone, nil
+}
+
+// loadChats fetches from's chats into the cache, where MenuChats finds them.
+func (a *App) loadChats(from state.AccountKey) {
+	_, err := a.RecentChats(context.Background(), from)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if errors.Is(err, context.DeadlineExceeded) { // not cached by RecentChats: show it, but let a click retry at once
+		if a.chatCache == nil {
+			a.chatCache = map[state.AccountKey]chatCacheEntry{}
+		}
+		a.chatCache[from] = chatCacheEntry{at: time.Now().Add(-chatCacheTTL), err: err}
+	}
+	a.chatsLoading = false
 }
 
 // WantChats makes the next menu build fetch the recent chats.
@@ -50,17 +83,56 @@ func shortName(alias, email string) string {
 	return name
 }
 
-func RowName(r Row) string { return shortName(r.Alias, r.Email) }
+// names is what baton calls each account: shortName, or the full email when another account is called the same, with
+// the account's number added when that is shared too (one login in two organizations). An alias stays as it is.
+func names(accts []state.Account) map[state.AccountKey]string {
+	short, emails := map[string]int{}, map[string]int{}
+	for _, x := range accts {
+		short[strings.ToLower(shortName(x.Alias, x.Email))]++
+		emails[strings.ToLower(x.Email)]++
+	}
+	out := make(map[state.AccountKey]string, len(accts))
+	for _, x := range accts {
+		name := shortName(x.Alias, x.Email)
+		if x.Alias == "" && short[strings.ToLower(name)] > 1 {
+			name = x.Email
+			if emails[strings.ToLower(x.Email)] > 1 {
+				name += " #" + strconv.Itoa(x.Slot)
+			}
+		}
+		out[x.Key] = name
+	}
+	return out
+}
+
+// RowName is the row's name in the menu; rows from List carry one that no other account has.
+func RowName(r Row) string {
+	if r.Name != "" {
+		return r.Name
+	}
+	return shortName(r.Alias, r.Email)
+}
 
 // AccountName is RowName for a saved account.
-func AccountName(x state.Account) string { return shortName(x.Alias, x.Email) }
+func (a *App) AccountName(k state.AccountKey) string { return a.displayName(k) }
+
+// DesktopElsewhere reports whether Claude Desktop is signed in to another account than x.
+func DesktopElsewhere(x state.Account) bool {
+	uuid, signedIn, err := desktop.LoginState(paths.DesktopDir())
+	return err == nil && signedIn && uuid != "" && uuid != x.Key.AccountUUID
+}
 
 // AddedText is the notification after the menu adds an account.
-func AddedText(x state.Account) string {
-	if !x.HasDesktop {
-		return "Added " + AccountName(x) + " for Claude Code. Claude Desktop is on another account, so its login wasn't saved: sign Desktop in to this account and pick Add again."
+func (a *App) AddedText(x state.Account) string {
+	name := a.displayName(x.Key)
+	switch {
+	case x.HasDesktop:
+	case DesktopElsewhere(x):
+		return "Added " + name + " for Claude Code. Claude Desktop is on another account, so its login wasn't saved: sign Desktop in to this account and pick Add again."
+	default:
+		return "Added " + name + " for Claude Code. To add another, log in to Claude Code with it, then pick Add again."
 	}
-	return "Added " + AccountName(x) + ". To add another, log in to Claude Code with it, then pick Add again."
+	return "Added " + name + ". To add another, log in to Claude Code with it, then pick Add again."
 }
 
 // MenuTitle is the menu bar text: the active account and its 5h usage, "baton" when none is active,
@@ -173,13 +245,11 @@ func ChatLabel(c chats.Conversation) string {
 }
 
 // HandoffSource is the account whose chats the menu offers: the one offered after the last Desktop switch,
-// else the other account whose Desktop snapshot was saved most recently.
+// unless Desktop is back on it or it was removed since, else the other account whose Desktop snapshot was saved
+// most recently.
 func (a *App) HandoffSource() (state.AccountKey, bool) {
 	if !a.chatHandoffOn() {
 		return state.AccountKey{}, false
-	}
-	if k, ok := a.HandoffOffer(); ok {
-		return k, true
 	}
 	accts, err := a.Store.Accounts()
 	if err != nil {
@@ -188,6 +258,10 @@ func (a *App) HandoffSource() (state.AccountKey, bool) {
 	st, err := a.Store.State()
 	if err != nil {
 		return state.AccountKey{}, false
+	}
+	if k, ok := a.HandoffOffer(); ok && (st.ActiveDesktop == nil || k.AccountUUID != st.ActiveDesktop.AccountUUID) &&
+		slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key == k }) {
+		return k, true
 	}
 	var best state.AccountKey
 	var newest time.Time

@@ -122,6 +122,24 @@ func TestDoctorSignedOutOrMissingDesktopDoesNotFail(t *testing.T) {
 	}
 }
 
+// Without Claude Desktop there is no cookie key either: that must not fail a healthy Claude Code setup.
+func TestDoctorCookieKeyNeverFails(t *testing.T) {
+	env := healthyDesktop(t, "24")
+	if c := find(t, Run(env), "Desktop cookie key"); c.OK || !c.Warn || !strings.Contains(c.Detail, "chat handoff") {
+		t.Fatalf("no key: %+v", c)
+	}
+	env.KC.Set("Claude Safe Storage", "Claude", []byte("x"))
+	if c := find(t, Run(env), "Desktop cookie key"); !c.OK {
+		t.Fatalf("key: %+v", c)
+	}
+	env.DesktopDir = filepath.Join(t.TempDir(), "nope")
+	for _, c := range Run(env) {
+		if strings.HasPrefix(c.Name, "Desktop") && !c.OK && !c.Warn || c.Name == "Desktop cookie key" {
+			t.Fatalf("no Desktop: %+v", c)
+		}
+	}
+}
+
 func TestDoctorFlagsUnknownCookieVersion(t *testing.T) {
 	c := find(t, Desktop(healthyDesktop(t, "24")), "Desktop cookie format")
 	if !c.OK {
@@ -169,6 +187,7 @@ func TestDoctorUsageRateLimitedIsWarning(t *testing.T) {
 	cj := filepath.Join(t.TempDir(), ".claude.json")
 	os.WriteFile(cj, []byte(`{"oauthAccount":{"accountUuid":"a","organizationUuid":"o"}}`), 0o600)
 	t.Setenv("BATON_CLAUDE_JSON", cj)
+	t.Setenv("BATON_HOME", t.TempDir()) // ReadLive looks up saved accounts there
 	exp := strconv.FormatInt(time.Now().Add(time.Hour).UnixMilli(), 10)
 	env.KC.Set("Claude Code-credentials", os.Getenv("USER"), []byte(`{"claudeAiOauth":{"accessToken":"at","refreshToken":"rt","expiresAt":`+exp+`}}`))
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(429) }))
@@ -206,6 +225,7 @@ func TestDoctorNamesALoginMismatch(t *testing.T) {
 	cj := filepath.Join(t.TempDir(), ".claude.json")
 	os.WriteFile(cj, []byte(`{"oauthAccount":{"accountUuid":"a","organizationUuid":"o"}}`), 0o600)
 	t.Setenv("BATON_CLAUDE_JSON", cj)
+	t.Setenv("BATON_HOME", t.TempDir()) // ReadLive looks up saved accounts there
 	env.KC.Set("Claude Code-credentials", os.Getenv("USER"), []byte(`{"claudeAiOauth":{"accessToken":"at","refreshToken":"rt","expiresAt":1,"accountUuid":"b"}}`))
 	if c := codeLogin(env); c.OK || !c.Warn || !strings.Contains(c.Detail, "different accounts") {
 		t.Fatalf("login check: %+v", c)
