@@ -802,3 +802,31 @@ func TestAddKeepsANewerSavedLogin(t *testing.T) {
 		t.Fatalf("left in the Keychain: %v", ks)
 	}
 }
+
+// failBlobKC can't write Claude Code's own credential; baton's items are fine.
+type failBlobKC struct{ *keychain.Fake }
+
+func (k failBlobKC) Set(service, account string, data []byte) error {
+	if service != "baton" {
+		return errors.New("keychain write failed")
+	}
+	return k.Fake.Set(service, account, data)
+}
+
+// Claude Code's login names no account and looks older than the saved one, so a switch keeps it as a spare. When that
+// switch fails before anything moved, the next one must not call it interrupted.
+func TestFailedSwitchWithASpareCanBeRepeated(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.kc.Set("baton", acctA+":"+orgA+":code", []byte(credsJSON("newer", hour().Add(time.Hour))))
+	e.a.KC = failBlobKC{e.kc}
+	if err := e.a.SwitchCode(context.Background(), keyB); err == nil || errors.Is(err, codeauth.ErrSwapInterrupted) {
+		t.Fatalf("err = %v, want a plain failure", err)
+	}
+	if _, unfinished := codeauth.SwapTarget(); unfinished || !slices.Equal(e.spares(t, keyA), []string{acctA}) {
+		t.Fatalf("unfinished %v, spares %q", unfinished, e.spares(t, keyA))
+	}
+	e.a.KC = e.kc
+	if err := e.a.SwitchCode(context.Background(), keyB); err != nil || e.liveRT(t) != "rt-B" {
+		t.Fatalf("Claude Code has %s, %v", e.liveRT(t), err)
+	}
+}
