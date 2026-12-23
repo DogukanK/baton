@@ -645,6 +645,8 @@ func TestForeignDesktopLoginNoQuitWithoutForce(t *testing.T) {
 }
 
 func TestDesktopSwitchLockHeld(t *testing.T) {
+	defer func(d time.Duration) { desktopLockWait = d }(desktopLockWait)
+	desktopLockWait = 100 * time.Millisecond
 	e := newSwitchEnv(t)
 	e.pendingB(t)
 	unlock, ok, err := e.a.Store.TryLock("desktop.lock")
@@ -662,6 +664,23 @@ func TestDesktopSwitchLockHeld(t *testing.T) {
 	unlock()
 	if switched, _, err := e.a.TryDesktop(context.Background(), true); !switched || err != nil {
 		t.Fatalf("after unlock: %v %v", switched, err)
+	}
+}
+
+// A daemon tick that is only checking Desktop holds the lock for a moment: "switch now" must not give up on that.
+func TestForcedDesktopSwitchOutlastsATick(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	unlock, ok, err := e.a.Store.TryLock("desktop.lock")
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if switched, _, err := e.a.TryDesktop(context.Background(), false); switched || err != nil {
+		t.Fatalf("not forced: %v %v", switched, err)
+	}
+	time.AfterFunc(200*time.Millisecond, unlock)
+	if switched, reason, err := e.a.TryDesktop(context.Background(), true); !switched || err != nil {
+		t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
 	}
 }
 
@@ -1108,5 +1127,140 @@ func TestDesktopWaitsSavedByAWrongClockAreOver(t *testing.T) {
 	}
 	if st := e.state(t); st.NoticeSince.IsZero() || st.NoticeSince.After(time.Now()) {
 		t.Fatalf("notice still dated %v", st.NoticeSince)
+	}
+}
+
+// With Desktop's folder deleted there is no Desktop to switch: nothing stays pending and nothing is reported as failed.
+func TestDesktopFolderGone(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	e.a.updateState(func(s *state.State) { s.RelaunchDesktop, s.DesktopHalfRestored = true, true })
+	e.dt.running = false
+	os.RemoveAll(paths.DesktopDir())
+	e.notes = nil
+	for range 2 { // what was pending goes; a later switch adds nothing
+		if switched, reason, err := e.a.TryDesktop(context.Background(), false); switched || reason != "" || err != nil {
+			t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
+		}
+		if st := e.state(t); st.PendingDesktop != nil || st.RelaunchDesktop || st.DesktopHalfRestored {
+			t.Fatalf("state = %+v", st)
+		}
+		if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+			t.Fatal(err)
+		}
+		if st := e.state(t); st.PendingDesktop != nil {
+			t.Fatalf("a Desktop switch is pending: %+v", st)
+		}
+	}
+	// not even one to an account Desktop wasn't on
+	if err := e.a.SwitchCode(context.Background(), keyB); err != nil {
+		t.Fatal(err)
+	}
+	if st := e.state(t); st.PendingDesktop != nil {
+		t.Fatalf("a Desktop switch to B is pending: %+v", st)
+	}
+	if len(e.notes) != 0 || e.dt.launches != 0 {
+		t.Fatalf("launches %d, notes %q", e.dt.launches, e.notes)
+	}
+	// installed again, it follows as usual
+	os.MkdirAll(paths.DesktopDir(), 0o700)
+	e.desktopLogin(t, acctA)
+	e.pendingB(t)
+	if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
+	}
+	e.wantDesktopOn(t, keyB, 0)
+}
+
+// The notice is given again when Desktop's account got room back and runs out a second time.
+func TestDesktopNoticeAgainAfterAReset(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.a.notice = 2 * time.Minute
+	e.autoPendingB(t)
+	try := func(want string) {
+		t.Helper()
+		if switched, reason, err := e.a.TryDesktop(context.Background(), false); switched || err != nil || !strings.HasPrefix(reason, want) {
+			t.Fatalf("TryDesktop = %v %q %v, want %q", switched, reason, err, want)
+		}
+	}
+	try("switching at ")
+	e.a.updateState(func(s *state.State) { s.NoticeSince = time.Now().Add(-26 * time.Hour) }) // yesterday
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 5}}})
+	e.a.idle = func() (time.Duration, error) { return 0, nil } // the reset counts while the user is at it, too
+	try("you're active")
+	e.a.idle = func() (time.Duration, error) { return time.Hour, nil }
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 100}}})
+	e.notes, e.a.notified = nil, nil
+	try("switching at ")
+	if len(e.notes) != 1 || !strings.Contains(e.notes[0], "in about 2 minutes") {
+		t.Fatalf("notes = %q", e.notes)
+	}
+}
+
+// hookDesktop runs a func once, the first time Desktop is looked at (atLook) or while it quits (atQuit).
+type hookDesktop struct {
+	*fakeDesktop
+	atLook, atQuit func()
+}
+
+func (h *hookDesktop) Running() (bool, error) {
+	if f := h.atLook; f != nil {
+		h.atLook = nil
+		f()
+	}
+	return h.fakeDesktop.Running()
+}
+
+func (h *hookDesktop) Quit(d time.Duration) error {
+	if f := h.atQuit; f != nil {
+		h.atQuit = nil
+		f()
+	}
+	return h.fakeDesktop.Quit(d)
+}
+
+// A Desktop switch the user takes back while it is starting, or while Desktop quits, doesn't go through any more.
+func TestSwitchBackWhileDesktopSwitchStarts(t *testing.T) {
+	for name, c := range map[string]struct {
+		running, atQuit, remove bool
+		quits, launches         int
+	}{
+		"before the quit":            {running: true},
+		"Desktop closed":             {},
+		"during the quit":            {running: true, atQuit: true, quits: 1, launches: 1},
+		"during the quit, B removed": {running: true, atQuit: true, remove: true, quits: 1, launches: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newSwitchEnv(t)
+			e.pendingB(t)
+			e.dt.running = c.running
+			h := &hookDesktop{fakeDesktop: e.dt}
+			back := func() {
+				if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+					t.Error(err)
+				}
+				if c.remove {
+					if err := e.a.Remove("home"); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			if c.atQuit {
+				h.atQuit = back
+			} else {
+				h.atLook = back
+			}
+			e.a.Desktop = h
+			if switched, _, err := e.a.TryDesktop(context.Background(), true); switched || err != nil {
+				t.Fatalf("TryDesktop = %v %v", switched, err)
+			}
+			if _, _, err := e.a.TryDesktop(context.Background(), false); err != nil { // the next tick
+				t.Fatal(err)
+			}
+			if *e.state(t).ActiveCode != keyA || e.dt.quits != c.quits || e.dt.running != c.running {
+				t.Fatalf("quits %d, running %v, state %+v", e.dt.quits, e.dt.running, e.state(t))
+			}
+			e.wantDesktopOn(t, keyA, c.launches)
+		})
 	}
 }

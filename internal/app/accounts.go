@@ -94,7 +94,7 @@ func (a *App) Add(ctx context.Context) (state.Account, error) {
 			return state.Account{}, fmt.Errorf("backup: %w", err)
 		}
 	}
-	if err := codeauth.SaveTo(a.KC, live.Key, live.Creds); err != nil {
+	if err := codeauth.Replace(a.KC, live.Key, live.Creds); err != nil {
 		return state.Account{}, err
 	}
 	clearUnsaved(live.Key) // the Keychain now holds this account's newest login

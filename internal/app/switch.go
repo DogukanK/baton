@@ -91,6 +91,7 @@ var errMovedMeanwhile = errors.New("Claude Code was switched meanwhile")
 // where auto saw it, and its Desktop switch waits for Desktop's account to run out.
 func (a *App) switchCode(ctx context.Context, to state.AccountKey, auto *autoFrom) error {
 	a.learnLogin(ctx, true)
+	a.settleSpares(ctx, to)
 	unlock, err := a.Store.Lock()
 	if err != nil {
 		return err
@@ -223,6 +224,8 @@ func desktopFollows(st *state.State, accts []state.Account, target state.Account
 		half := st.DesktopHalfRestored                                      // also when the restore got done and baton died: TryDesktop finishes the switch
 		used := st.ActiveDesktop != nil || cur != "" || cerr != nil || half // unreadable config: let TryDesktop report it
 		switch {
+		case noDesktop(): // deleted since: a switch could only fail, again and again
+			st.ClearPending()
 		// Desktop's login is per account, not per org, so Desktop on to's account is already there. Not when a
 		// switch is under way or failed: Desktop is quit, or its login is half-restored and is put back first.
 		case st.ActiveDesktop != nil && st.ActiveDesktop.AccountUUID == to.AccountUUID && !st.RelaunchDesktop && !half:
@@ -237,6 +240,13 @@ func desktopFollows(st *state.State, accts []state.Account, target state.Account
 			st.ClearPending()
 		}
 	}
+}
+
+// noDesktop reports whether Desktop's folder is gone, as after deleting Desktop with all its data. A folder that is
+// there but can't be read is not that.
+func noDesktop() bool {
+	_, err := os.Stat(paths.DesktopDir())
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 // adoptDesktop sets st.ActiveDesktop to the saved account Desktop is really on, when the user signed it in by hand,
@@ -316,6 +326,9 @@ func (a *App) FollowCodeLogin(ctx context.Context) {
 	a.followLogin(false)
 }
 
+// desktopLockWait is how long a forced Desktop switch waits for desktop.lock. Tests shorten it.
+var desktopLockWait = 5 * time.Second
+
 // TryDesktop moves Claude Desktop to the pending account if the restart rule allows it now (force skips the rule,
 // the backoff, the notice, a postpone and the version gate). Desktop's files are only touched while it is quit,
 // and it is never relaunched half-restored. While a doctor check pauses Desktop switching, the reason says so
@@ -332,6 +345,11 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		return a.nothingToSwitch(st, force)
 	}
 	unlock, ok, err := a.Store.TryLock("desktop.lock")
+	// The daemon holds the lock on every tick, mostly just to find that it has to wait. A forced switch outlasts that.
+	for deadline := time.Now().Add(desktopLockWait); force && err == nil && !ok && ctx.Err() == nil && time.Now().Before(deadline); {
+		time.Sleep(50 * time.Millisecond)
+		unlock, ok, err = a.Store.TryLock("desktop.lock")
+	}
 	if err != nil {
 		return false, "", err
 	}
@@ -341,6 +359,16 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	defer unlock()
 	if st, err = a.Store.State(); err != nil {
 		return false, "", err
+	}
+	if noDesktop() { // whatever was pending, owed or half done went with it
+		err := a.updateState(func(s *state.State) {
+			s.ClearPending()
+			s.RelaunchDesktop, s.DesktopHalfRestored = false, false
+		})
+		if force {
+			reason = "Claude Desktop has no data on this Mac"
+		}
+		return false, reason, err
 	}
 	if st, err = a.checkHalfRestored(st); err != nil {
 		return false, "", err
@@ -425,6 +453,13 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 			return false, "", err
 		}
 		in := a.restartInputs(st)
+		// Desktop's account got room back: when it runs out again the user is told again, not held to an old notice.
+		if !in.CurrentLimited && !st.NoticeSince.IsZero() {
+			if err := a.updateState(func(s *state.State) { s.NoticeSince = time.Time{} }); err != nil {
+				return false, "", err
+			}
+			st.NoticeSince = time.Time{}
+		}
 		noNotice := in
 		noNotice.Notice = 0
 		ok, _ := engine.CanRestartDesktop(noNotice, set)
@@ -458,8 +493,12 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	if running {
 		// Remembered before quitting: a Desktop that quits after the timeout, or that a failed restore or a crash leaves
 		// quit, is reopened once the switch commits or goes away.
-		if err := a.updateState(func(s *state.State) { s.RelaunchDesktop = true }); err != nil {
+		still, err := a.ifPending(target, func(s *state.State) { s.RelaunchDesktop = true })
+		if err != nil {
 			return wait("couldn't save baton's state", err)
+		}
+		if !still {
+			return false, changedMeanwhile, nil
 		}
 		a.notify("Switching Claude Desktop to " + a.displayName(target))
 		if err := a.Desktop.Quit(desktopQuitTimeout); err != nil {
@@ -520,9 +559,14 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		}
 	}
 
-	// Saved before the first file changes, so a crash is covered too, with the account Desktop is leaving.
-	if err := a.updateState(func(s *state.State) { s.DesktopHalfRestored, s.ActiveDesktop = true, prev }); err != nil {
+	// Saved before the first file changes, so a crash is covered too, with the account Desktop is leaving. From here on
+	// a switch back stays pending instead of taking this one away.
+	still, err := a.ifPending(target, func(s *state.State) { s.DesktopHalfRestored, s.ActiveDesktop = true, prev })
+	if err != nil {
 		return abort("couldn't save baton's state", err)
+	}
+	if !still {
+		return false, changedMeanwhile, relaunch()
 	}
 	if _, err := desktop.Restore(target.AccountUUID); err != nil {
 		if _, err = desktop.Restore(target.AccountUUID); err != nil {
@@ -543,6 +587,21 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		a.OfferHandoff(*prev)
 	}
 	return true, "", err
+}
+
+// changedMeanwhile is TryDesktop's reason when the switch it was making was taken back or got another target. The next
+// tick goes by what is pending then.
+const changedMeanwhile = "the switch was changed meanwhile"
+
+// ifPending is updateState, but changes nothing and returns false when the pending Desktop switch no longer goes to
+// target: the user can switch elsewhere while Desktop quits or its login is being saved, and may have removed target.
+func (a *App) ifPending(target state.AccountKey, f func(s *state.State)) (still bool, err error) {
+	err = a.updateState(func(s *state.State) {
+		if still = s.PendingDesktop != nil && *s.PendingDesktop == target; still {
+			f(s)
+		}
+	})
+	return still, err
 }
 
 // shareSessions merges the Code tab sessions of every saved account. Desktop must be quit.

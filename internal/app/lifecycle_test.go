@@ -9,6 +9,10 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/DogukanK/baton/internal/codeauth"
+	"github.com/DogukanK/baton/internal/keychain"
+	"github.com/DogukanK/baton/internal/state"
 )
 
 // mainThreadFrontend is the menu bar as systray does it on macOS: Refresh waits for the main thread, which only
@@ -166,5 +170,57 @@ func TestQuitLogsAFailureOfTheWorkItWaitsFor(t *testing.T) {
 	}
 	if strings.Contains(log, "Zed") {
 		t.Fatalf("log names the account:\n%s", log)
+	}
+}
+
+// A quit during the poll must not be followed by a switch that hadn't started yet.
+func TestQuitDuringPollStartsNoSwitch(t *testing.T) {
+	e := newSwitchEnv(t)
+	started := make(chan struct{}, 9)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Authorization"), "at-"+acctA) {
+			started <- struct{}{}
+			<-r.Context().Done()
+			return
+		}
+		w.WriteHeader(500)
+	}))
+	defer srv.Close()
+	e.a.Client.HTTP, e.a.Client.APIBase = srv.Client(), srv.URL
+	reset := time.Now().Add(time.Hour)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{
+		keyA: {Limited: true, FiveHour: &state.Window{Pct: 100, ResetsAt: reset}, FetchedAt: time.Now().Add(-4 * time.Minute)},
+		keyB: {FiveHour: &state.Window{Pct: 10, ResetsAt: reset}, FetchedAt: time.Now()}})
+	e.autoSwitch(t)
+	fe := newMainThreadFrontend()
+	ret := runDaemon(e.a, fe)
+	<-started
+	close(fe.quit)
+	if err := <-ret; err != nil {
+		t.Fatal(err)
+	}
+	if st := e.state(t); *st.ActiveCode != keyA || e.dt.quits != 0 || len(e.notes) != 0 {
+		t.Fatalf("Code on %v, Desktop quit %d times, notes %q", *st.ActiveCode, e.dt.quits, e.notes)
+	}
+	if u := e.usage(t)[keyA]; u.Err != "" {
+		t.Fatalf("the cancelled poll was saved as an error: %q", u.Err)
+	}
+}
+
+// A quit during the Claude Code switch lets that finish, but doesn't restart Desktop after it.
+func TestQuitDuringSwitchLeavesDesktopPending(t *testing.T) {
+	e := newSwitchEnv(t)
+	(&fakeAPI{usage: map[string]int{"at-" + acctA: 100, "at-B": 10}}).serve(t, e)
+	e.autoSwitch(t)
+	ctx, quit := context.WithCancel(context.Background())
+	e.a.swap = func(kc keychain.Keychain, from, to state.AccountKey, acct map[string]any) error {
+		quit()
+		return codeauth.Swap(kc, from, to, acct)
+	}
+	if err := e.a.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st := e.state(t); *st.ActiveCode != keyB || st.PendingDesktop == nil || e.dt.quits != 0 {
+		t.Fatalf("Desktop quit %d times, state %+v", e.dt.quits, st)
 	}
 }

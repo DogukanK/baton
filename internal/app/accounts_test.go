@@ -45,6 +45,7 @@ func newEnv(t *testing.T) *env {
 	t.Setenv("BATON_DESKTOP_DIR", filepath.Join(e.dir, "Claude"))
 	// keep the installed Claude Desktop's version out of the tests: an unreadable plist holds nothing back
 	t.Setenv("BATON_DESKTOP_PLIST", filepath.Join(e.dir, "Claude.app", "Contents", "Info.plist"))
+	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "") // set when the tests run inside a Claude session
 	t.Setenv("USER", "tester")
 	os.MkdirAll(filepath.Join(e.dir, ".claude"), 0o700)
 	os.MkdirAll(paths.DesktopDir(), 0o700)

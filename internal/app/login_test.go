@@ -2,14 +2,18 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -595,4 +599,338 @@ func TestImportAndDoctorAskWhoseTheLoginIs(t *testing.T) {
 	if st := e.state(t); *st.ActiveCode != keyB || e.configAcct() != acctB || e.savedRT(t, keyB) != "rt-B9" {
 		t.Errorf("after the import: %+v, ~/.claude.json on %s", st.ActiveCode, e.configAcct())
 	}
+}
+
+// tokenServer refreshes the logins in alive ("X" for rt-X) into X+ and rejects the others; with status set it answers
+// that instead. Usage and profile requests fail.
+type tokenServer struct {
+	mu     sync.Mutex
+	alive  map[string]bool
+	status int
+	asked  []string // the logins it was asked to refresh
+}
+
+func (s *tokenServer) serve(t *testing.T, e *switchEnv) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.WriteHeader(500)
+			return
+		}
+		var q struct {
+			RT string `json:"refresh_token"`
+		}
+		json.NewDecoder(r.Body).Decode(&q)
+		name := strings.TrimPrefix(q.RT, "rt-")
+		s.asked = append(s.asked, name)
+		switch {
+		case s.status != 0:
+			w.WriteHeader(s.status)
+		case !s.alive[name]:
+			w.WriteHeader(400)
+			w.Write([]byte(`{"error":"invalid_grant"}`))
+		default:
+			delete(s.alive, name)
+			s.alive[name+"+"] = true
+			fmt.Fprintf(w, `{"access_token":"at-%s+","expires_in":28800,"refresh_token":"rt-%s+"}`, name, name)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	e.a.Client.HTTP, e.a.Client.APIBase, e.a.Client.TokenURL = srv.Client(), srv.URL, srv.URL
+}
+
+func (e *switchEnv) spares(t *testing.T, k state.AccountKey) (names []string) {
+	t.Helper()
+	cs, err := codeauth.Spares(e.kc, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cs {
+		names = append(names, strings.TrimPrefix(c.RefreshToken, "rt-"))
+	}
+	return names
+}
+
+func (e *switchEnv) liveRT(t *testing.T) string {
+	t.Helper()
+	live, err := codeauth.ReadLive(e.kc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return live.Creds.RefreshToken
+}
+
+// baton refreshed B while the Mac's clock was ahead, so B's saved login claims to be newer than the one Claude Code got
+// for B since. Switching away and back must end on the login that works, however far ahead the saved time still is, and
+// whether the daemon polls in between or not.
+func TestLoginSavedWhileTheClockWasAhead(t *testing.T) {
+	for _, ids := range []bool{true, false} {
+		for name, left := range map[string]time.Duration{"right after": 32 * time.Hour, "8 hours later": 24 * time.Hour, "clock 3 hours ahead": 11 * time.Hour} {
+			for _, polled := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s ids=%v polled=%v", name, ids, polled), func(t *testing.T) {
+					e := newSwitchEnv(t)
+					api := &tokenServer{alive: map[string]bool{"B9": true}}
+					api.serve(t, e)
+					e.kc.Set("baton", acctB+":"+orgB+":code", []byte(credsJSON("B", time.Now().Add(left))))
+					if err := e.a.SwitchCode(context.Background(), keyB); err != nil {
+						t.Fatal(err)
+					}
+					e.swapBlob("B9", keyB, ids)
+					e.a.Tick(context.Background())
+					if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+						t.Fatal(err)
+					}
+					if polled {
+						e.skew += usageEvery
+						e.a.Tick(context.Background())
+						if got, spares := e.savedRT(t, keyB), e.spares(t, keyB); got != "rt-B9+" || len(spares) != 0 {
+							t.Fatalf("saved %s, spares %q after a poll", got, spares)
+						}
+					}
+					if err := e.a.SwitchCode(context.Background(), keyB); err != nil {
+						t.Fatal(err)
+					}
+					if got := e.liveRT(t); got != "rt-B9+" {
+						t.Fatalf("Claude Code got %s, want the login that works; the server saw %q", got, api.asked)
+					}
+				})
+			}
+		}
+	}
+}
+
+// Two logins and no way to tell which works yet: both stay.
+func TestSparesStayUntilOneWorks(t *testing.T) {
+	setup := func(t *testing.T, api *tokenServer) *switchEnv {
+		e := newSwitchEnv(t)
+		api.serve(t, e)
+		e.kc.Set("baton", acctB+":"+orgB+":code", []byte(credsJSON("new", hour().Add(time.Hour))))
+		old, _ := codeauthCreds(credsJSON("old", hour()))
+		for range 2 { // the same login twice is one spare
+			if err := codeauth.Keep(e.kc, keyB, old); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := e.spares(t, keyB); e.savedRT(t, keyB) != "rt-new" || !slices.Equal(got, []string{"old"}) {
+			t.Fatalf("spares %q", got)
+		}
+		return e
+	}
+	t.Run("the server fails", func(t *testing.T) {
+		e := setup(t, &tokenServer{status: 500})
+		if err := e.a.SwitchCode(context.Background(), keyB); err != nil { // offline, a switch still goes ahead
+			t.Fatal(err)
+		}
+		if got := e.spares(t, keyB); e.liveRT(t) != "rt-new" || !slices.Equal(got, []string{"old"}) {
+			t.Fatalf("live %s, spares %q", e.liveRT(t), got)
+		}
+		// that says nothing about the saved login, which must not look broken in the meantime
+		e = setup(t, &tokenServer{status: 500})
+		if tok, err := e.a.freshToken(context.Background(), keyB, true); tok != "at-new" || err != nil {
+			t.Fatalf("%q %v", tok, err)
+		}
+	})
+	t.Run("the server rejects all", func(t *testing.T) {
+		e := setup(t, &tokenServer{})
+		if _, err := e.a.freshToken(context.Background(), keyB, true); !errors.Is(err, oauth.ErrRefreshDead) {
+			t.Fatal(err)
+		}
+		if got := e.spares(t, keyB); e.savedRT(t, keyB) != "rt-new" || !slices.Equal(got, []string{"old"}) {
+			t.Fatalf("saved %s, spares %q", e.savedRT(t, keyB), got)
+		}
+	})
+	t.Run("the saved one works", func(t *testing.T) {
+		api := &tokenServer{alive: map[string]bool{"new": true, "old": true}}
+		e := setup(t, api)
+		if tok, err := e.a.freshToken(context.Background(), keyB, true); tok != "at-new+" || err != nil {
+			t.Fatalf("%q %v", tok, err)
+		}
+		if got := e.spares(t, keyB); len(got) != 0 || e.savedRT(t, keyB) != "rt-new+" || !slices.Equal(api.asked, []string{"new"}) {
+			t.Fatalf("saved %s, spares %q, asked %q", e.savedRT(t, keyB), got, api.asked)
+		}
+		if _, err := e.a.freshToken(context.Background(), keyB, true); err != nil || len(api.asked) != 1 {
+			t.Fatalf("refreshed again: %q %v", api.asked, err)
+		}
+	})
+	t.Run("the working one can't be saved", func(t *testing.T) {
+		api := &tokenServer{alive: map[string]bool{"old": true}}
+		e := setup(t, api)
+		kc := &flakyKC{Fake: e.kc}
+		kc.fails.Store(1)
+		e.a.KC = kc
+		if tok, err := e.a.freshToken(context.Background(), keyB, true); tok != "at-old+" || err != nil {
+			t.Fatalf("%q %v", tok, err)
+		}
+		if tok, err := e.a.freshToken(context.Background(), keyB, true); err != nil || tok != "at-old++" || e.savedRT(t, keyB) != "rt-old++" || len(e.spares(t, keyB)) != 0 {
+			t.Fatalf("%q %v, saved %s, spares %q", tok, err, e.savedRT(t, keyB), e.spares(t, keyB))
+		}
+	})
+	t.Run("Claude Code holds one", func(t *testing.T) { // refreshing it would log Claude Code out
+		api := &tokenServer{alive: map[string]bool{"old": true}}
+		e := setup(t, api)
+		e.swapBlob("old", keyB, false)
+		if _, err := e.a.freshToken(context.Background(), keyB, true); err != nil || len(api.asked) != 0 {
+			t.Fatalf("asked %q, %v", api.asked, err)
+		}
+	})
+}
+
+// A refresh made with the right clock that couldn't be saved is the only working login; the saved one is dated ahead.
+func TestUnsavedLoginBeatsOneDatedAhead(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.kc.Set("baton", acctB+":"+orgB+":code", []byte(credsJSON("ahead", time.Now().Add(32*time.Hour))))
+	e.pending(t, keyB, "B2", hour())
+	if err := e.a.saveUnsaved(keyB); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.spares(t, keyB); e.savedRT(t, keyB) != "rt-B2" || !slices.Equal(got, []string{"ahead"}) {
+		t.Fatalf("saved %s, spares %q", e.savedRT(t, keyB), got)
+	}
+}
+
+// baton add saves the login the user is on, but doesn't throw away a saved one that says it is newer. Removing the
+// account deletes both.
+func TestAddKeepsANewerSavedLogin(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.kc.Set("baton", acctA+":"+orgA+":code", []byte(credsJSON("newer", hour().Add(time.Hour))))
+	if _, err := e.a.Add(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.spares(t, keyA); e.savedRT(t, keyA) != "rt-"+acctA || !slices.Equal(got, []string{"newer"}) {
+		t.Fatalf("saved %s, spares %q", e.savedRT(t, keyA), got)
+	}
+	e.a.updateState(func(s *state.State) { s.ActiveCode, s.ActiveDesktop = &keyB, &keyB })
+	if err := e.a.Remove("work"); err != nil {
+		t.Fatal(err)
+	}
+	if ks := e.kc.Keys(); slices.ContainsFunc(ks, func(k [2]string) bool { return strings.HasPrefix(k[1], acctA) }) {
+		t.Fatalf("left in the Keychain: %v", ks)
+	}
+}
+
+// failBlobKC can't write Claude Code's own credential; baton's items are fine.
+type failBlobKC struct{ *keychain.Fake }
+
+func (k failBlobKC) Set(service, account string, data []byte) error {
+	if service != "baton" {
+		return errors.New("keychain write failed")
+	}
+	return k.Fake.Set(service, account, data)
+}
+
+// Claude Code's login names no account and looks older than the saved one, so a switch keeps it as a spare. When that
+// switch fails before anything moved, the next one must not call it interrupted.
+func TestFailedSwitchWithASpareCanBeRepeated(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.kc.Set("baton", acctA+":"+orgA+":code", []byte(credsJSON("newer", hour().Add(time.Hour))))
+	e.a.KC = failBlobKC{e.kc}
+	if err := e.a.SwitchCode(context.Background(), keyB); err == nil || errors.Is(err, codeauth.ErrSwapInterrupted) {
+		t.Fatalf("err = %v, want a plain failure", err)
+	}
+	if _, unfinished := codeauth.SwapTarget(); unfinished || !slices.Equal(e.spares(t, keyA), []string{acctA}) {
+		t.Fatalf("unfinished %v, spares %q", unfinished, e.spares(t, keyA))
+	}
+	e.a.KC = e.kc
+	if err := e.a.SwitchCode(context.Background(), keyB); err != nil || e.liveRT(t) != "rt-B" {
+		t.Fatalf("Claude Code has %s, %v", e.liveRT(t), err)
+	}
+}
+
+// The refreshed login baton couldn't save is the only one that works, but the saved one claims a later expiry: a switch
+// asks the server before it installs either.
+func TestSwitchChecksAnUnsavedLogin(t *testing.T) {
+	e := newSwitchEnv(t)
+	api := &tokenServer{alive: map[string]bool{"B2": true}}
+	api.serve(t, e)
+	e.kc.Set("baton", acctB+":"+orgB+":code", []byte(credsJSON("rotated", time.Now().Add(11*time.Hour))))
+	e.pending(t, keyB, "B2", time.Now().Add(8*time.Hour))
+	markUnsaved(keyB)
+	if err := e.a.SwitchCode(context.Background(), keyB); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.spares(t, keyB); e.liveRT(t) != "rt-B2+" || len(got) != 0 || !slices.Equal(api.asked, []string{"rotated", "B2"}) {
+		t.Fatalf("Claude Code has %s, spares %q, asked %q", e.liveRT(t), got, api.asked)
+	}
+}
+
+// An account removed while its refreshed login was unsaved doesn't get that login back from a click in the old menu.
+func TestSwitchToARemovedAccountSavesNothing(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pending(t, keyB, "B2", hour())
+	if err := e.a.Remove("home"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.a.SwitchCode(context.Background(), keyB); err == nil {
+		t.Fatal("switched to a removed account")
+	}
+	if _, err := codeauth.Load(e.kc, keyB); !errors.Is(err, keychain.ErrNotFound) {
+		t.Fatalf("B's login is back: %v", err)
+	}
+}
+
+// An account marked "needs to sign in again" isn't refreshed, but its saved login is still tried while it is valid, also
+// next to a spare: a reading that comes back clears the mark.
+func TestSparesDontHideAValidLogin(t *testing.T) {
+	for _, c := range []struct {
+		left time.Duration
+		want string
+	}{{8 * time.Hour, "at-saved"}, {-time.Minute, ""}} {
+		e := newSwitchEnv(t)
+		api := &tokenServer{alive: map[string]bool{"saved": true}}
+		api.serve(t, e)
+		e.kc.Set("baton", acctB+":"+orgB+":code", []byte(credsJSON("saved", time.Now().Add(c.left))))
+		old, _ := codeauthCreds(credsJSON("old", time.Now().Add(c.left-time.Hour)))
+		if err := codeauth.Keep(e.kc, keyB, old); err != nil {
+			t.Fatal(err)
+		}
+		tok, err := e.a.freshToken(context.Background(), keyB, false)
+		if tok != c.want || errors.Is(err, errSignInAgain) != (c.want == "") || len(api.asked) != 0 || len(e.spares(t, keyB)) != 1 {
+			t.Errorf("%v left: %q %v, asked %q", c.left, tok, err, api.asked)
+		}
+	}
+}
+
+type printKC struct{ *keychain.Fake }
+
+func (k printKC) Set(service, account string, b []byte) error {
+	if strings.Contains(string(b), "rt-rotated") {
+		fmt.Println("SAVED")
+	}
+	return k.Fake.Set(service, account, b)
+}
+
+// Ctrl-C on `baton switch` while it checks a spare login must wait until the login the server just replaced is saved.
+// The test runs itself as the process that gets the signal.
+func TestCtrlCDoesNotLoseARefreshedLogin(t *testing.T) {
+	const child = "BATON_TEST_CTRL_C"
+	if os.Getenv(child) == "" {
+		c := exec.Command(os.Args[0], "-test.run", "^TestCtrlCDoesNotLoseARefreshedLogin$")
+		c.Env = append(os.Environ(), child+"=1")
+		out, err := c.CombinedOutput()
+		if s := string(out); !strings.Contains(s, "SAVED") || strings.Contains(s, "SWITCHED") {
+			t.Fatalf("want the login saved, then the signal: %v\n%s", err, s)
+		}
+		return
+	}
+	e := newSwitchEnv(t)
+	e.a.KC = printKC{e.kc}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		syscall.Kill(os.Getpid(), syscall.SIGINT)
+		time.Sleep(200 * time.Millisecond)
+		w.Write([]byte(`{"access_token":"at-r","expires_in":28800,"refresh_token":"rt-rotated"}`))
+	}))
+	e.a.Client.HTTP, e.a.Client.APIBase, e.a.Client.TokenURL = srv.Client(), srv.URL, srv.URL
+	old, _ := codeauthCreds(credsJSON("old", time.Now().Add(time.Minute)))
+	if err := codeauth.Keep(e.kc, keyB, old); err != nil {
+		t.Fatal(err)
+	}
+	e.a.settleSpares(context.Background(), keyB)
+	time.Sleep(5 * time.Second) // the signal, sent again after the save, ends the process here
+	fmt.Println("SWITCHED")
 }

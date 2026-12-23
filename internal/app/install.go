@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -24,6 +25,12 @@ import (
 const (
 	agentLabel = "dev.baton"
 	launchctl  = "/bin/launchctl"
+
+	// exitTimeout is how long launchd waits after SIGTERM before it kills baton. Its own default is 5 s, but quitting
+	// waits for a switch that is under way: Desktop alone gets 30 s to quit, before its login files are copied. Killed
+	// there, Desktop would stay closed on half a login until baton runs again. install.sh and scripts/install.sh wait
+	// a little longer than this for the old baton to end. macOS allows no more than a minute.
+	exitTimeout = time.Minute
 )
 
 // runCmd runs an external command and returns its stdout. The child gets its own process group, so a Ctrl-C
@@ -55,12 +62,19 @@ func (a *App) agentLoaded(label string) bool {
 	return err == nil
 }
 
+// bootoutRunning is launchctl bootout's exit code (macOS's EINPROGRESS) when the agent was told to stop but takes a
+// while to end.
+const bootoutRunning = 36
+
 // bootout stops a loaded LaunchAgent, falling back to the old unload; one that isn't loaded is already stopped.
+// The process may still be finishing what it is doing when this returns.
 func (a *App) bootout(label, plist string) error {
 	if !a.agentLoaded(label) {
 		return nil
 	}
-	if _, err := a.runCmd(launchctl, "bootout", guiDomain()+"/"+label); err == nil {
+	_, err := a.runCmd(launchctl, "bootout", guiDomain()+"/"+label)
+	var ee interface{ ExitCode() int }
+	if err == nil || (errors.As(err, &ee) && ee.ExitCode() == bootoutRunning) {
 		return nil
 	}
 	if _, err := a.runCmd(launchctl, "unload", plist); err != nil {
@@ -89,6 +103,41 @@ func unstableBinary(exe string) bool {
 	return false
 }
 
+// agentPlist is baton's LaunchAgent for exe.
+func agentPlist(exe string) ([]byte, error) {
+	t, err := template.New("plist").Parse(packaging.PlistTemplate)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	err = t.Execute(&buf, struct {
+		Label, Exe, Log string
+		ExitTimeOut     int
+	}{agentLabel, exe, LogPath(), int(exitTimeout.Seconds())})
+	return buf.Bytes(), err
+}
+
+var exitTimeOutKey = regexp.MustCompile(`\t<key>ExitTimeOut</key>\n\t<integer>\d+</integer>\n`)
+
+// refreshAgent gives a LaunchAgent that an older baton wrote, without an exit timeout, the current one. An update
+// replaces only the app, so nothing else would. launchd reads the file at the next login. A file that isn't exactly
+// what baton wrote for exe is left alone.
+func (a *App) refreshAgent(exe string) error {
+	p := filepath.Join(a.agentsDir(), agentLabel+".plist")
+	have, err := os.ReadFile(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	want, err := agentPlist(exe)
+	if err != nil || !bytes.Equal(have, exitTimeOutKey.ReplaceAll(want, nil)) {
+		return err
+	}
+	return fsx.WriteFileAtomic(p, want, 0o644)
+}
+
 // Install writes baton's LaunchAgent for exe (the resolved path of the running binary) and loads it.
 func (a *App) Install(exe string) error {
 	if strings.HasPrefix(exe, "/Volumes/") {
@@ -97,23 +146,22 @@ func (a *App) Install(exe string) error {
 	if unstableBinary(exe) {
 		return errors.New("this baton binary is in a temporary folder and will disappear. Install from the app bundle or a stable path (like /usr/local/bin), then run baton install again.")
 	}
-	t, err := template.New("plist").Parse(packaging.PlistTemplate)
+	plist, err := agentPlist(exe)
 	if err != nil {
-		return err
-	}
-	var buf bytes.Buffer
-	if err := t.Execute(&buf, struct{ Label, Exe, Log string }{agentLabel, exe, LogPath()}); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(a.agentsDir(), 0o755); err != nil {
 		return err
 	}
 	p := filepath.Join(a.agentsDir(), agentLabel+".plist")
-	if err := fsx.WriteFileAtomic(p, buf.Bytes(), 0o644); err != nil {
+	if err := fsx.WriteFileAtomic(p, plist, 0o644); err != nil {
 		return err
 	}
-	if err := a.bootout(agentLabel, p); err != nil { // a reinstall replaces the loaded copy
-		return err
+	if a.agentLoaded(agentLabel) { // a reinstall replaces the loaded copy
+		if err := a.bootout(agentLabel, p); err != nil {
+			return err
+		}
+		a.waitDaemonGone()
 	}
 	// launchd may still be tearing down a copy just booted out: retry for about 5 s
 	for range 12 {
@@ -129,8 +177,22 @@ func (a *App) Install(exe string) error {
 	return nil
 }
 
-// purgeWait is how long a purge waits for a stopped daemon to finish what it is doing. launchd kills it after 20 s.
-var purgeWait = 25 * time.Second
+// purgeWait is how long a purge or a reinstall waits for a stopped daemon to finish what it is doing: until after
+// launchd has killed it.
+var purgeWait = exitTimeout + 5*time.Second
+
+// waitDaemonGone waits until no daemon runs. A new one started before that would find daemon.lock taken and end. One
+// that outlasts purgeWait wasn't launchd's.
+func (a *App) waitDaemonGone() {
+	for deadline := time.Now().Add(purgeWait); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		if unlock, ok, err := a.Store.TryLock("daemon.lock"); err != nil {
+			return
+		} else if ok {
+			unlock()
+			return
+		}
+	}
+}
 
 // lockForPurge waits until no daemon runs and nothing else is changing accounts, and keeps it that way until unlock:
 // a poll or switch still under way would save a login in the Keychain after the purge.
