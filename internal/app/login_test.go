@@ -830,3 +830,35 @@ func TestFailedSwitchWithASpareCanBeRepeated(t *testing.T) {
 		t.Fatalf("Claude Code has %s, %v", e.liveRT(t), err)
 	}
 }
+
+// The refreshed login baton couldn't save is the only one that works, but the saved one claims a later expiry: a switch
+// asks the server before it installs either.
+func TestSwitchChecksAnUnsavedLogin(t *testing.T) {
+	e := newSwitchEnv(t)
+	api := &tokenServer{alive: map[string]bool{"B2": true}}
+	api.serve(t, e)
+	e.kc.Set("baton", acctB+":"+orgB+":code", []byte(credsJSON("rotated", time.Now().Add(11*time.Hour))))
+	e.pending(t, keyB, "B2", time.Now().Add(8*time.Hour))
+	markUnsaved(keyB)
+	if err := e.a.SwitchCode(context.Background(), keyB); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.spares(t, keyB); e.liveRT(t) != "rt-B2+" || len(got) != 0 || !slices.Equal(api.asked, []string{"rotated", "B2"}) {
+		t.Fatalf("Claude Code has %s, spares %q, asked %q", e.liveRT(t), got, api.asked)
+	}
+}
+
+// An account removed while its refreshed login was unsaved doesn't get that login back from a click in the old menu.
+func TestSwitchToARemovedAccountSavesNothing(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pending(t, keyB, "B2", hour())
+	if err := e.a.Remove("home"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.a.SwitchCode(context.Background(), keyB); err == nil {
+		t.Fatal("switched to a removed account")
+	}
+	if _, err := codeauth.Load(e.kc, keyB); !errors.Is(err, keychain.ErrNotFound) {
+		t.Fatalf("B's login is back: %v", err)
+	}
+}
