@@ -1,14 +1,18 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/DogukanK/baton/internal/app"
 	"github.com/DogukanK/baton/internal/desktop"
 	"github.com/DogukanK/baton/internal/keychain"
+	"github.com/DogukanK/baton/internal/oauth"
 	"github.com/DogukanK/baton/internal/paths"
 	"github.com/DogukanK/baton/internal/state"
 )
@@ -78,7 +82,9 @@ func TestBareNowOnlyMovesDesktop(t *testing.T) {
 	kc.Set("Claude Code-credentials", "tester", []byte(login))
 	os.WriteFile(paths.ClaudeJSON(), []byte(`{"oauthAccount":{"accountUuid":"cccccccc-0000-0000-0000-000000000003","organizationUuid":"org-c"}}`), 0o600)
 
-	x := app.NewForTest(st, kc, nil)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	x := app.NewForTest(st, kc, &oauth.Client{HTTP: srv.Client(), APIBase: srv.URL, TokenURL: srv.URL})
 	x.Desktop = closedDesktop{}
 	if err := switchCmd(x, []string{"--now"}, false); err != nil {
 		t.Fatal(err)
@@ -88,5 +94,11 @@ func TestBareNowOnlyMovesDesktop(t *testing.T) {
 	}
 	if got, _ := kc.Get("Claude Code-credentials", "tester"); string(got) != login {
 		t.Fatal("Claude Code's login changed")
+	}
+
+	// logged out, Claude Code is not "already on" the account baton's state names
+	kc.Delete("Claude Code-credentials", "tester")
+	if err := switchCmd(x, []string{"2"}, false); err == nil || !strings.Contains(err.Error(), "isn't logged in") {
+		t.Fatalf("switch while logged out: %v", err)
 	}
 }

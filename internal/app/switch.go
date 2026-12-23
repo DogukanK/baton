@@ -274,7 +274,9 @@ func (a *App) followDesktop() {
 // Claude Code is really on. A login that belongs to no saved account is an error: replacing it would lose it. When the
 // login can't be read, st stays as it is and Swap reports why. The caller holds the store lock and saves st.
 func (a *App) adoptCodeLogin(st *state.State, accts []state.Account) error {
-	if codeauth.Recover(a.KC) != nil {
+	if err := codeauth.Recover(a.KC); errors.Is(err, codeauth.ErrSwapInterrupted) { // also when st already names the target
+		return errors.Join(errSwapped, err)
+	} else if err != nil {
 		return nil
 	}
 	live, err := a.readLive()
@@ -299,8 +301,11 @@ func (a *App) adoptCodeLogin(st *state.State, accts []state.Account) error {
 }
 
 // FollowCodeLogin makes baton's state name the account Claude Code is on now, as each daemon tick does, for commands
-// that start from that account and may run without a daemon.
-func (a *App) FollowCodeLogin() { a.followLive() }
+// that start from that account and may run without a daemon. Like a switch it doesn't wait for a second look.
+func (a *App) FollowCodeLogin(ctx context.Context) {
+	a.learnLogin(ctx, true)
+	a.followLogin(false)
+}
 
 // TryDesktop moves Claude Desktop to the pending account if the restart rule allows it now (force skips the rule,
 // the backoff, the notice, a postpone and the version gate). Desktop's files are only touched while it is quit,

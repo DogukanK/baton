@@ -170,6 +170,9 @@ func run(args []string, jsonOut bool) error {
 			return emit(s)
 		}
 		fmt.Printf("Claude Code:    %s\nClaude Desktop: %s\n", orNone(s.ActiveCode), orNone(s.ActiveDesktop))
+		if s.CodeNote != "" {
+			fmt.Println(s.CodeNote)
+		}
 		if s.PendingReason != "" {
 			fmt.Println("Pending:", s.PendingReason)
 		}
@@ -475,7 +478,8 @@ func switchCmd(a *app.App, rest []string, jsonOut bool) error {
 			query = s
 		}
 	}
-	a.FollowCodeLogin() // a /login since the last switch, with no daemon to notice it
+	ctx := context.Background()
+	a.FollowCodeLogin(ctx) // a /login since the last switch, with no daemon to notice it
 	st, err := a.Store.State()
 	if err != nil {
 		return err
@@ -501,7 +505,6 @@ func switchCmd(a *app.App, rest []string, jsonOut bool) error {
 	if !jsonOut {
 		a.Notify = func(text string) { fmt.Println(text) }
 	}
-	ctx := context.Background()
 	if !finish {
 		if err := a.SwitchCode(ctx, to); err != nil {
 			return err
@@ -510,6 +513,10 @@ func switchCmd(a *app.App, rest []string, jsonOut bool) error {
 	moved := true
 	if after, err := a.Store.State(); err == nil {
 		moved = !after.LastSwitch.Equal(st.LastSwitch)
+	}
+	var codeErr error
+	if !finish && !moved { // baton's state said Claude Code is there already: only say so when it is true
+		codeErr = a.CheckCode(to)
 	}
 	switched, reason, err := a.TryDesktop(ctx, now)
 	if jsonOut {
@@ -520,10 +527,10 @@ func switchCmd(a *app.App, rest []string, jsonOut bool) error {
 		if jerr := emit(map[string]any{"to": a.AccountName(to), "desktopSwitched": switched, "desktopPending": after.PendingDesktop != nil, "desktopReason": reason}); jerr != nil {
 			return jerr
 		}
-		return err
+		return errors.Join(codeErr, err)
 	}
 	switch {
-	case finish:
+	case finish, codeErr != nil:
 	case !moved:
 		fmt.Printf("Claude Code is already on %s.\n", a.AccountName(to))
 	default:
@@ -542,7 +549,7 @@ func switchCmd(a *app.App, rest []string, jsonOut bool) error {
 	default:
 		fmt.Printf("Claude Desktop will follow: %s. Run baton switch --now to restart it now.\n", reason)
 	}
-	return err
+	return errors.Join(codeErr, err)
 }
 
 func orNone(s string) string {
