@@ -135,7 +135,7 @@ Desktop's Chat tab history lives on Anthropic's servers, per account. Turn on **
 | Account order | order added | `baton order backup main` puts backup first |
 | Auto-switch | on | **Auto-switch** in the menu, or `baton config autoswitch off`. Manual switching always works |
 | Chat handoff | off | **Settings > Chat handoff (unofficial)**, or `baton config handoff on` |
-| Keep open sessions going | on | **Settings > Keep open sessions going**, or `baton config sessions off`. [What it does](#keep-open-sessions-going) |
+| Keep open sessions going | off; baton asks once | **Settings > Keep open sessions going**, or `baton config sessions on`. [What it does](#keep-open-sessions-going) |
 | Auto-continue | off | **Settings > Continue after a switch**, or `baton config autocontinue on`. Needs the [`--resume` hook](#auto-continue-optional) |
 | Automatic updates | off | **Settings > Install updates automatically**, or `baton config autoupdate on` |
 | Account in auto-switch | all | account row > **Disable from auto-switch**, or `baton disable <account>` |
@@ -184,17 +184,17 @@ Use the full path from `which baton` if Claude Code doesn't find `baton`. `baton
 
 ### Keep open sessions going
 
-Since version 2.1.339 Claude Code stops an open session after a switch with "This session belongs to another account" and waits for your answer. baton turns that question off, so open sessions go on by themselves: once you have saved a second account, it adds this to `~/.claude/settings.json` and tells you.
+Since version 2.1.339 Claude Code stops an open session after a switch with "This session belongs to another account" and waits for your answer. baton can turn that question off, so open sessions go on by themselves. It asks you once, when you have saved a second account. If you say yes, it adds this to `~/.claude/settings.json`:
 
 ```json
 { "env": { "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1" } }
 ```
 
-It applies to sessions started afterwards. Claude Code asks because going on shares the conversation with the account you switched to. If your accounts must not see each other's work, turn off **Settings > Keep open sessions going**, or run `baton config sessions off`; both take the line out again. baton adds the line only once and leaves a value you set yourself alone. `baton doctor` tells you when the question is on.
+It applies to sessions started afterwards. Claude Code asks because going on shares the conversation with the account you switched to. If your accounts must not see each other's work, say no. Change your answer with **Settings > Keep open sessions going**, or `baton config sessions on` and `off`; turning it off takes the line out again. If you have set the value yourself, baton doesn't ask. `baton doctor` tells you when the question is on.
 
 ### Auto-continue (optional)
 
-Off by default. With it on, a terminal session stopped by a limit goes on by itself once baton has switched, so you don't have to send it a message. It needs [Keep open sessions going](#keep-open-sessions-going), which is on by default. Turn it on with **Settings > Continue after a switch**, or:
+Off by default. With it on, a terminal session stopped by a limit goes on by itself once baton has switched, so you don't have to send it a message. It needs [Keep open sessions going](#keep-open-sessions-going) as well. Turn it on with **Settings > Continue after a switch**, or:
 
 ```sh
 baton config autocontinue on

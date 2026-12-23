@@ -1,10 +1,12 @@
 package app
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/DogukanK/baton/internal/doctor"
 	"github.com/DogukanK/baton/internal/paths"
@@ -60,45 +62,91 @@ func TestKeepSessionsEditsOneSpot(t *testing.T) {
 	}
 }
 
-// The daemon adds the setting once, tells the user, and leaves what the user did to it afterwards alone.
-func TestKeepSessionsAddsItOnce(t *testing.T) {
+// ask runs the daemon's check with a user who answers on, and reports whether the dialog came up.
+func (e *switchEnv) ask(t *testing.T, on, ok bool) (asked bool) {
+	t.Helper()
+	e.a.keepAsked = false // as after a restart
+	e.a.AskKeepSessions = func(context.Context) (bool, bool) { asked = true; return on, ok }
+	synctest.Test(t, func(t *testing.T) {
+		if err := e.a.askKeepSessions(t.Context(), func() {}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+	})
+	return asked
+}
+
+func (e *switchEnv) keeps(t *testing.T) bool {
+	t.Helper()
+	set, err := e.a.Store.Settings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return set.KeepSessions
+}
+
+// The daemon asks once there are two accounts, until it has an answer, and changes nothing before a yes.
+func TestKeepSessionsAsksOnce(t *testing.T) {
 	e := newSwitchEnv(t)
 	claudeSettings(t, `{"a":1}`)
 	accts, _ := e.a.Store.Accounts()
-	keep := func() {
-		t.Helper()
-		if err := e.a.keepSessions(); err != nil {
-			t.Fatal(err)
-		}
-	}
 	e.a.Store.SaveAccounts(accts[:1])
-	if keep(); claudeSettings(t) != `{"a":1}` {
-		t.Fatal("added with one account")
+	if e.ask(t, true, true) {
+		t.Fatal("asked with one account")
 	}
 	e.a.Store.SaveAccounts(accts)
-	n := len(e.notes)
-	if keep(); !strings.Contains(claudeSettings(t), dialogLine) || len(e.notes) != n+1 || !e.state(t).SessionsKept {
-		t.Fatalf("%s, notes %q", claudeSettings(t), e.notes)
+	if !e.ask(t, false, false) || claudeSettings(t) != `{"a":1}` || e.keeps(t) || e.state(t).SessionsAsked {
+		t.Fatalf("no answer: %s", claudeSettings(t))
+	}
+	if !e.ask(t, true, true) || !strings.Contains(claudeSettings(t), dialogLine) || !e.keeps(t) || !e.state(t).SessionsKept {
+		t.Fatalf("yes: %s", claudeSettings(t))
 	}
 	if fi, _ := os.Stat(filepath.Join(paths.ClaudeHome(), "settings.json")); fi.Mode().Perm() != 0o640 {
 		t.Errorf("mode %v", fi.Mode())
 	}
 	claudeSettings(t, `{"a":2}`) // taken out by hand
-	if keep(); claudeSettings(t) != `{"a":2}` {
-		t.Fatal("put back")
+	if e.ask(t, true, true) || claudeSettings(t) != `{"a":2}` {
+		t.Fatal("asked again or put back")
+	}
+}
+
+func TestKeepSessionsNo(t *testing.T) {
+	e := newSwitchEnv(t)
+	claudeSettings(t, `{"a":1}`)
+	if !e.ask(t, false, true) || claudeSettings(t) != `{"a":1}` || e.keeps(t) {
+		t.Fatalf("no: %s", claudeSettings(t))
+	}
+	if e.ask(t, true, true) {
+		t.Fatal("asked again after a no")
+	}
+}
+
+// A choice made in the menu while the dialog is open wins over its answer.
+func TestKeepSessionsMenuBeatsTheDialog(t *testing.T) {
+	e := newSwitchEnv(t)
+	claudeSettings(t, `{}`)
+	if err := e.a.SetKeepSessions(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.a.setKeepSessions(true, true); err != nil || claudeSettings(t) != `{}` || e.keeps(t) {
+		t.Fatalf("%v %s", err, claudeSettings(t))
 	}
 }
 
 func TestKeepSessionsLeavesTheUsersChoice(t *testing.T) {
+	for v, on := range map[string]bool{"0": false, "1": true} {
+		e := newSwitchEnv(t)
+		own := `{"env":{"` + doctor.AccountDialogEnv + `":"` + v + `"}}`
+		claudeSettings(t, own)
+		if e.ask(t, !on, true) || claudeSettings(t) != own || e.keeps(t) != on || e.state(t).SessionsKept {
+			t.Fatalf("%s: %s", v, claudeSettings(t))
+		}
+		if err := e.a.undoKeepSessions(); err != nil || claudeSettings(t) != own {
+			t.Fatalf("uninstall: %v %s", err, claudeSettings(t))
+		}
+	}
 	e := newSwitchEnv(t)
-	own := `{"env":{"` + doctor.AccountDialogEnv + `":"0"}}`
-	claudeSettings(t, own)
-	if err := e.a.keepSessions(); err != nil || claudeSettings(t) != own || e.state(t).SessionsKept {
-		t.Fatalf("%v %s", err, claudeSettings(t))
-	}
-	if err := e.a.undoKeepSessions(); err != nil || claudeSettings(t) != own {
-		t.Fatalf("uninstall: %v %s", err, claudeSettings(t))
-	}
+	claudeSettings(t, `{"env":{"`+doctor.AccountDialogEnv+`":"0"}}`)
 	// asked for in the menu, it wins
 	if err := e.a.SetKeepSessions(true); err != nil || !strings.Contains(claudeSettings(t), dialogLine) {
 		t.Fatalf("on: %v %s", err, claudeSettings(t))
@@ -106,14 +154,11 @@ func TestKeepSessionsLeavesTheUsersChoice(t *testing.T) {
 	if err := e.a.SetKeepSessions(false); err != nil || strings.Contains(claudeSettings(t), doctor.AccountDialogEnv) {
 		t.Fatalf("off: %v %s", err, claudeSettings(t))
 	}
-	if err := e.a.keepSessions(); err != nil || strings.Contains(claudeSettings(t), doctor.AccountDialogEnv) {
-		t.Fatalf("added while off: %v %s", err, claudeSettings(t))
-	}
 	claudeSettings(t, `{broken`)
 	if err := e.a.SetKeepSessions(true); err == nil || claudeSettings(t) != `{broken` {
 		t.Fatalf("broken file: %v %s", err, claudeSettings(t))
 	}
-	if set, _ := e.a.Store.Settings(); set.KeepSessions {
+	if e.keeps(t) {
 		t.Error("shown as on although it isn't")
 	}
 }
@@ -121,19 +166,20 @@ func TestKeepSessionsLeavesTheUsersChoice(t *testing.T) {
 func TestUninstallTakesTheSettingOut(t *testing.T) {
 	e := newSwitchEnv(t)
 	claudeSettings(t, `{"env":{"A":"1"}}`)
-	if err := e.a.keepSessions(); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.a.undoKeepSessions(); err != nil || claudeSettings(t) != `{"env":{"A":"1"}}` || e.state(t).SessionsKept {
+	e.ask(t, true, true)
+	if err := e.a.undoKeepSessions(); err != nil || claudeSettings(t) != `{"env":{"A":"1"}}` || e.state(t).SessionsKept || e.keeps(t) {
 		t.Fatalf("%v %s", err, claudeSettings(t))
+	}
+	if !e.ask(t, false, true) {
+		t.Error("a new install doesn't ask")
 	}
 }
 
-// A settings.json from an older baton doesn't name it: on.
-func TestKeepSessionsIsOnAfterAnUpgrade(t *testing.T) {
+// A settings.json from an older baton doesn't name it: off.
+func TestKeepSessionsIsOffAfterAnUpgrade(t *testing.T) {
 	e := newSwitchEnv(t)
 	os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte(`{"thresholdPct":80,"hysteresisPct":10,"cooldown":"5m","pollEvery":"1m","inputIdle":"1m","strategy":"best"}`), 0o600)
-	if set, err := e.a.Store.Settings(); err != nil || !set.KeepSessions || set.ThresholdPct != 80 {
+	if set, err := e.a.Store.Settings(); err != nil || set.KeepSessions || set.ThresholdPct != 80 {
 		t.Fatalf("%+v %v", set, err)
 	}
 }
