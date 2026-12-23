@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 
@@ -259,6 +260,106 @@ func Load(kc keychain.Keychain, key state.AccountKey) (oauth.Creds, error) {
 	return credsFromRaw(b)
 }
 
+// maxLifetime is more than a Claude Code login ever says it has left. A later expiry was written while the Mac's clock
+// was ahead, and says nothing about which of two logins is newer.
+const maxLifetime = 24 * time.Hour
+
+func misdated(c oauth.Creds) bool { return c.ExpiresAt > time.Now().Add(maxLifetime).UnixMilli() }
+
+// Newer reports whether saved is newer than c, as far as their expiry times tell.
+func Newer(saved, c oauth.Creds) bool { return saved.ExpiresAt > c.ExpiresAt && !misdated(saved) }
+
+// Keep files c, a login of key's that turned up outside baton's item. Usually it replaces the saved one. If the saved
+// one looks newer that one stays, since Claude Code can put an old login back from its cache. Expiry times can be
+// wrong, though, and the refresh token that gets dropped may be the only live one, so when they disagree with the
+// order the logins turned up in, the login that isn't saved is kept as a spare (Spares).
+func Keep(kc keychain.Keychain, key state.AccountKey, c oauth.Creds) error {
+	saved, ok, err := loadSaved(kc, key)
+	switch {
+	case err != nil:
+		return err
+	case !ok || !Newer(saved, c):
+		return Replace(kc, key, c)
+	case saved.RefreshToken == c.RefreshToken:
+		return nil
+	}
+	return addSpare(kc, key, c)
+}
+
+// Replace saves c as key's login, and keeps the one it replaces as a spare when that may be the newer one.
+func Replace(kc keychain.Keychain, key state.AccountKey, c oauth.Creds) error {
+	saved, ok, err := loadSaved(kc, key)
+	if err != nil {
+		return err
+	}
+	if ok && saved.RefreshToken != c.RefreshToken && (saved.ExpiresAt > c.ExpiresAt || misdated(c)) {
+		if err := addSpare(kc, key, saved); err != nil {
+			return err
+		}
+	}
+	return SaveTo(kc, key, c)
+}
+
+// loadSaved is Load; ok is false when nothing usable is saved. An error means the Keychain couldn't be read.
+func loadSaved(kc keychain.Keychain, key state.AccountKey) (c oauth.Creds, ok bool, err error) {
+	b, err := kc.Get(batonService, batonAccount(key))
+	if errors.Is(err, keychain.ErrNotFound) {
+		return c, false, nil
+	}
+	if err != nil {
+		return c, false, err
+	}
+	c, perr := credsFromRaw(b)
+	return c, perr == nil, nil
+}
+
+func spareAccount(key state.AccountKey) string { return batonAccount(key) + "-spare" }
+
+// Spares returns key's logins that Keep and Replace set aside, oldest first. The next refresh of key finds out which
+// login works and calls DropSpares.
+func Spares(kc keychain.Keychain, key state.AccountKey) ([]oauth.Creds, error) {
+	b, err := kc.Get(batonService, spareAccount(key))
+	if errors.Is(err, keychain.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var raws []json.RawMessage
+	json.Unmarshal(b, &raws) // baton's own item: unreadable means there is nothing to use
+	var cs []oauth.Creds
+	for _, r := range raws {
+		if c, err := credsFromRaw(r); err == nil {
+			cs = append(cs, c)
+		}
+	}
+	return cs, nil
+}
+
+func addSpare(kc keychain.Keychain, key state.AccountKey, c oauth.Creds) error {
+	cs, err := Spares(kc, key)
+	if err != nil {
+		return err
+	}
+	cs = append(slices.DeleteFunc(cs, func(x oauth.Creds) bool { return x.RefreshToken == c.RefreshToken }), c)
+	raws := make([]json.RawMessage, len(cs))
+	for i, x := range cs {
+		if raws[i], err = rawOf(x); err != nil {
+			return err
+		}
+	}
+	b, err := encode(raws, false)
+	if err != nil {
+		return err
+	}
+	return kc.Set(batonService, spareAccount(key), b)
+}
+
+// DropSpares deletes key's spare logins, once a login of key's was just shown to work and is saved.
+func DropSpares(kc keychain.Keychain, key state.AccountKey) error {
+	return ForgetItem(kc, spareAccount(key))
+}
+
 // ErrSwapInterrupted: a journal names a swap that died mid-way and the live credential matches and names neither side.
 var ErrSwapInterrupted = errors.New("codeauth: interrupted swap needs attention")
 
@@ -367,8 +468,14 @@ func recoverLocked(kc keychain.Keychain) error {
 		if named == k { // still true after Claude Code refreshed the token, which then matches no saved one
 			return true
 		}
-		c, err := Load(kc, k)
-		return err == nil && c.RefreshToken == live.RefreshToken && c.AccessToken == live.AccessToken
+		same := func(c oauth.Creds) bool {
+			return c.RefreshToken == live.RefreshToken && c.AccessToken == live.AccessToken
+		}
+		if c, err := Load(kc, k); err == nil && same(c) {
+			return true
+		}
+		spares, err := Spares(kc, k) // Swap saved the live login there if it looked older
+		return err == nil && slices.ContainsFunc(spares, same)
 	}
 	switch {
 	case is(j.To):
@@ -454,11 +561,8 @@ func Swap(kc keychain.Keychain, from, to state.AccountKey, toAccount map[string]
 	if live.Key != from {
 		return ErrForeignLogin
 	}
-	// Not over a newer saved login: Claude Code can have put an old one back from its cache.
-	if saved, err := Load(kc, from); err != nil || saved.ExpiresAt <= live.Creds.ExpiresAt {
-		if err := SaveTo(kc, from, live.Creds); err != nil {
-			return fmt.Errorf("swap: save current login: %w", err)
-		}
+	if err := Keep(kc, from, live.Creds); err != nil {
+		return fmt.Errorf("swap: save current login: %w", err)
 	}
 
 	service, origBlob, blob, err := readBlob(kc)
@@ -616,8 +720,11 @@ func BackupLive(kc keychain.Keychain, account string) error {
 	return kc.Set(batonService, account, raw)
 }
 
-// Forget deletes key's saved credential; an absent item is fine.
+// Forget deletes key's saved credential and its spares; absent items are fine.
 func Forget(kc keychain.Keychain, key state.AccountKey) error {
+	if err := DropSpares(kc, key); err != nil {
+		return err
+	}
 	return ForgetItem(kc, batonAccount(key))
 }
 

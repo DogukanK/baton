@@ -30,22 +30,26 @@ Everything lives in `~/.baton/` (mode 0700). Secrets live in the Keychain, never
 - `settings.json`: threshold, poll interval, idle time, and chat handoff, auto-continue and auto-update on or off
 - `desktop/<account uuid>/`: that account's saved Desktop login
 - `backups/`: the first `baton add` saves Claude Code's login in the Keychain as `backup:<time>` and copies Desktop's login to `backups/<time>/desktop`. A Desktop login baton can't file under an account is copied to `backups/<time>-unsaved-<account uuid>` before a switch replaces it; those copies are kept 30 days
-- Keychain, service `baton`, account `<account uuid>:<org uuid>:code`: that account's Claude Code token
+- Keychain, service `baton`, account `<account uuid>:<org uuid>:code`: that account's Claude Code token. `<same>-spare` holds other logins of that account while baton can't tell which one works
 
 An account is the pair of account id and org id, because limits are per subscription and one login can sit in several orgs.
 
 ## A switch
 
-1. **Decide.** The daemon ticks every minute. It reads each enabled account's usage every 3 minutes, and the active account's every tick once it is at 80%. If the active account crosses the threshold (default 95%), the engine picks the account with the most room. A cooldown and a hysteresis margin stop it from flapping; at a real limit the margin is dropped. A refused or failed reading keeps its last numbers until the window's reset time, because usage only grows inside a window. `baton hook`, run by Claude Code's `StopFailure` hook, marks the active account full the moment a turn stops on a limit.
+1. **Decide.** The daemon ticks every minute. It reads each enabled account's usage every 3 minutes, and the active account's every tick once it is at 80%. If the active account crosses the threshold (default 95%), the engine picks the account with the most room. A cooldown and a hysteresis margin stop it from flapping; at a real limit the margin is dropped. A refused or failed reading keeps its last numbers until the window's reset time, because usage only grows inside a window. `baton hook`, run by Claude Code's `StopFailure` hook, marks the account full the moment a turn stops on a limit: Desktop's account for a session in Desktop's Code tab, else Claude Code's. It tells the two apart by the session's entry in `~/.claude/sessions`, or by `CLAUDE_CODE_ENTRYPOINT`; neither is documented, so a session it can't place counts as Claude Code's.
 2. **Code, right away.** Under Claude Code's own lock, baton saves the live token back to the account it belongs to, writes the target's token into Claude Code's Keychain item, and updates `~/.claude.json`. Running Claude Code sessions pick it up within about 30 s, the time Claude Code caches its login; `baton hook --resume` waits that long before it wakes a session.
 3. **Desktop, when it's safe.** Desktop has to restart to change accounts, so the switch waits until no Code tab session is busy, Desktop is in the background or you haven't touched the keyboard or mouse for a minute, the current Desktop account is actually out of room and the next one is not, and the advance notice has passed. A switch you start yourself skips the out-of-room conditions. You can postpone it or force it from the menu.
 4. **Desktop swap.** baton quits Desktop, saves its login files to the old account's snapshot, restores the target's snapshot, merges Code tab sessions so both accounts see all of them, and relaunches. If the restore fails or baton is killed during it, Desktop stays closed until a retry has put a whole login in place: the target's, or the old one when the switch has gone away. If you open Desktop yourself before that, the retry waits like any switch, but not for the out-of-room conditions.
+
+Quitting waits for a switch that is under way and starts no new one. The LaunchAgent's `ExitTimeOut` gives it a minute for that, the most macOS allows, since launchd would otherwise kill baton after 5 s. An update doesn't reinstall the LaunchAgent, so the daemon adds the key to a file an older baton wrote; launchd reads it at the next login.
 
 Every write goes to a temp file and is renamed into place. The first time baton changes a login it backs up what was there.
 
 ### Whose login is it
 
 A saved login must never be overwritten with another account's, so baton checks who Claude Code's Keychain login belongs to before it saves it anywhere. The ids in the login decide. Some Claude Code versions write none; baton then looks for the saved account with the same refresh token, and asks the profile endpoint whose it is when Claude Code has replaced that token. If the answer is an account baton has no login for while `~/.claude.json` names a saved one, it refuses to switch until you log in again. If `~/.claude.json` names a different account, an older Claude Code process wrote its old state back. baton then goes by the Keychain login, puts `~/.claude.json` in step with it, and follows Claude Code to that account. The daemon does this once the mismatch has lasted a tick, `baton switch` right away.
+
+An old login can also come back for the same account, so baton doesn't replace a saved login with one that expires sooner. Expiry times are wrong when the Mac's clock was, and then the login that looks older can be the only one whose refresh token still works. So when Claude Code's login looks older than the saved one, baton keeps both, the second as a spare. The next poll of that account once Claude Code has left it, or a switch back before that, refreshes the saved one, then the spares, and saves the first the server accepts; only then are the spares deleted.
 
 ## Chat handoff
 

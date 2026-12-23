@@ -23,8 +23,28 @@ func TestLiveStatusIgnoresDeadPids(t *testing.T) {
 }
 
 func TestDesktopBusyCountsWaiting(t *testing.T) {
-	if !DesktopBusy([]LiveSession{{1, "claude-desktop", "waiting"}}) || DesktopBusy([]LiveSession{{1, "cli", "busy"}, {2, "claude-desktop", "idle"}}) {
+	if !DesktopBusy([]LiveSession{{PID: 1, Entrypoint: "claude-desktop", Status: "waiting"}}) || DesktopBusy([]LiveSession{{PID: 1, Entrypoint: "cli", Status: "busy"}, {PID: 2, Entrypoint: "claude-desktop", Status: "idle"}}) {
 		t.Fatal("wrong")
+	}
+}
+
+func TestInDesktop(t *testing.T) {
+	live := []LiveSession{{ID: "d", Entrypoint: "claude-desktop"}, {ID: "t", Entrypoint: "cli"}, {ID: "both", Entrypoint: "cli"},
+		{ID: "both", Entrypoint: "claude-desktop"}, {ID: "none"}, {Entrypoint: "claude-desktop"}}
+	for _, c := range []struct {
+		id, env string
+		want    bool
+	}{
+		{"d", "", true}, {"d", "cli", true},
+		{"t", "", false}, {"t", "claude-desktop", false}, // a terminal session started from a Code tab inherits its environment
+		{"both", "", false}, {"both", "claude-desktop", true},
+		{"none", "", false}, {"none", "claude-desktop", true},
+		{"gone", "", false}, {"gone", "cli", false}, {"gone", "claude-desktop", true},
+		{"", "", false}, {"", "claude-desktop", true},
+	} {
+		if got := InDesktop(live, c.id, c.env); got != c.want {
+			t.Errorf("InDesktop(%q, %q) = %v", c.id, c.env, got)
+		}
 	}
 }
 

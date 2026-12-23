@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DogukanK/baton/internal/oauth"
 	"github.com/DogukanK/baton/internal/paths"
 	"github.com/DogukanK/baton/internal/state"
 )
@@ -639,6 +640,23 @@ func TestLoopPollsDuringAnUpdate(t *testing.T) {
 	}
 	if e.installed(t) != "old" || len(e.launch) != 0 || e.state(t).UpdateFailedVersion != "" {
 		t.Fatalf("after quitting: installed %q, launches %q", e.installed(t), e.launch)
+	}
+}
+
+// Polls go on during the download, so one can refresh a login the Keychain then refuses: the restart must wait for it.
+func TestUpdateWaitsForALoginRefreshedDuringTheDownload(t *testing.T) {
+	e := autoUpdateEnv(t)
+	e.a.Store.SaveAccounts([]state.Account{{Slot: 1, Key: keyB, HasCode: true}})
+	kc := &flakyKC{Fake: e.kc}
+	e.a.KC = kc
+	e.during = func() {
+		e.a.mu.Lock()
+		e.a.unsaved = map[state.AccountKey]oauth.Creds{keyB: {AccessToken: "at-B2", RefreshToken: "rt-B2", ExpiresAt: hour().UnixMilli()}}
+		e.a.mu.Unlock()
+		kc.fails.Store(1)
+	}
+	if err := e.a.InstallUpdate(e.ctx); err != errUpdateUnsaved || e.installed(t) != "old" || len(e.launch) != 0 {
+		t.Fatalf("err %v, installed %q, launches %q", err, e.installed(t), e.launch)
 	}
 }
 
