@@ -303,6 +303,9 @@ func (m *Menu) switchTo(ctx context.Context, k state.AccountKey) error {
 		if err := m.a.SwitchCode(ctx, k); err != nil {
 			return err
 		}
+		if m.ctx.Err() != nil { // baton quit meanwhile; the Desktop switch stays pending for the next start
+			return nil
+		}
 		_, _, err := m.a.TryDesktop(ctx, false)
 		return err
 	})
