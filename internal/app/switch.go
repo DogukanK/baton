@@ -326,6 +326,9 @@ func (a *App) FollowCodeLogin(ctx context.Context) {
 	a.followLogin(false)
 }
 
+// desktopLockWait is how long a forced Desktop switch waits for desktop.lock. Tests shorten it.
+var desktopLockWait = 5 * time.Second
+
 // TryDesktop moves Claude Desktop to the pending account if the restart rule allows it now (force skips the rule,
 // the backoff, the notice, a postpone and the version gate). Desktop's files are only touched while it is quit,
 // and it is never relaunched half-restored. While a doctor check pauses Desktop switching, the reason says so
@@ -342,6 +345,11 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		return a.nothingToSwitch(st, force)
 	}
 	unlock, ok, err := a.Store.TryLock("desktop.lock")
+	// The daemon holds the lock on every tick, mostly just to find that it has to wait. A forced switch outlasts that.
+	for deadline := time.Now().Add(desktopLockWait); force && err == nil && !ok && ctx.Err() == nil && time.Now().Before(deadline); {
+		time.Sleep(50 * time.Millisecond)
+		unlock, ok, err = a.Store.TryLock("desktop.lock")
+	}
 	if err != nil {
 		return false, "", err
 	}

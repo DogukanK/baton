@@ -645,6 +645,8 @@ func TestForeignDesktopLoginNoQuitWithoutForce(t *testing.T) {
 }
 
 func TestDesktopSwitchLockHeld(t *testing.T) {
+	defer func(d time.Duration) { desktopLockWait = d }(desktopLockWait)
+	desktopLockWait = 100 * time.Millisecond
 	e := newSwitchEnv(t)
 	e.pendingB(t)
 	unlock, ok, err := e.a.Store.TryLock("desktop.lock")
@@ -662,6 +664,23 @@ func TestDesktopSwitchLockHeld(t *testing.T) {
 	unlock()
 	if switched, _, err := e.a.TryDesktop(context.Background(), true); !switched || err != nil {
 		t.Fatalf("after unlock: %v %v", switched, err)
+	}
+}
+
+// A daemon tick that is only checking Desktop holds the lock for a moment: "switch now" must not give up on that.
+func TestForcedDesktopSwitchOutlastsATick(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	unlock, ok, err := e.a.Store.TryLock("desktop.lock")
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if switched, _, err := e.a.TryDesktop(context.Background(), false); switched || err != nil {
+		t.Fatalf("not forced: %v %v", switched, err)
+	}
+	time.AfterFunc(200*time.Millisecond, unlock)
+	if switched, reason, err := e.a.TryDesktop(context.Background(), true); !switched || err != nil {
+		t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
 	}
 }
 
