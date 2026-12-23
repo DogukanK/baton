@@ -862,3 +862,25 @@ func TestSwitchToARemovedAccountSavesNothing(t *testing.T) {
 		t.Fatalf("B's login is back: %v", err)
 	}
 }
+
+// An account marked "needs to sign in again" isn't refreshed, but its saved login is still tried while it is valid, also
+// next to a spare: a reading that comes back clears the mark.
+func TestSparesDontHideAValidLogin(t *testing.T) {
+	for _, c := range []struct {
+		left time.Duration
+		want string
+	}{{8 * time.Hour, "at-saved"}, {-time.Minute, ""}} {
+		e := newSwitchEnv(t)
+		api := &tokenServer{alive: map[string]bool{"saved": true}}
+		api.serve(t, e)
+		e.kc.Set("baton", acctB+":"+orgB+":code", []byte(credsJSON("saved", time.Now().Add(c.left))))
+		old, _ := codeauthCreds(credsJSON("old", time.Now().Add(c.left-time.Hour)))
+		if err := codeauth.Keep(e.kc, keyB, old); err != nil {
+			t.Fatal(err)
+		}
+		tok, err := e.a.freshToken(context.Background(), keyB, false)
+		if tok != c.want || errors.Is(err, errSignInAgain) != (c.want == "") || len(api.asked) != 0 || len(e.spares(t, keyB)) != 1 {
+			t.Errorf("%v left: %q %v, asked %q", c.left, tok, err, api.asked)
+		}
+	}
+}
