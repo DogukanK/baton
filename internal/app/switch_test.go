@@ -1133,6 +1133,13 @@ func TestDesktopFolderGone(t *testing.T) {
 			t.Fatalf("a Desktop switch is pending: %+v", st)
 		}
 	}
+	// not even one to an account Desktop wasn't on
+	if err := e.a.SwitchCode(context.Background(), keyB); err != nil {
+		t.Fatal(err)
+	}
+	if st := e.state(t); st.PendingDesktop != nil {
+		t.Fatalf("a Desktop switch to B is pending: %+v", st)
+	}
 	if len(e.notes) != 0 || e.dt.launches != 0 {
 		t.Fatalf("launches %d, notes %q", e.dt.launches, e.notes)
 	}
