@@ -173,6 +173,9 @@ func run(args []string, jsonOut bool) error {
 		if s.PendingReason != "" {
 			fmt.Println("Pending:", s.PendingReason)
 		}
+		if s.DesktopPaused != "" {
+			fmt.Println(s.DesktopPaused)
+		}
 		if s.Update != "" {
 			fmt.Printf("Update:         baton %s is available (auto-update %s)\n", s.Update, onOff(s.AutoUpdate))
 		} else {
@@ -472,14 +475,16 @@ func switchCmd(a *app.App, rest []string, jsonOut bool) error {
 			query = s
 		}
 	}
+	a.FollowCodeLogin() // a /login since the last switch, with no daemon to notice it
 	st, err := a.Store.State()
 	if err != nil {
 		return err
 	}
 	var to state.AccountKey
+	finish := query == "" && now && st.PendingDesktop != nil // only the waiting Desktop switch: Claude Code stays put
 	switch {
-	case query == "" && now && st.PendingDesktop != nil && st.ActiveCode != nil:
-		to = *st.ActiveCode // bare --now finishes the pending Desktop switch
+	case finish:
+		to = *st.PendingDesktop
 	case query == "":
 		k, err := a.BestTarget()
 		if err != nil {
@@ -497,8 +502,14 @@ func switchCmd(a *app.App, rest []string, jsonOut bool) error {
 		a.Notify = func(text string) { fmt.Println(text) }
 	}
 	ctx := context.Background()
-	if err := a.SwitchCode(ctx, to); err != nil {
-		return err
+	if !finish {
+		if err := a.SwitchCode(ctx, to); err != nil {
+			return err
+		}
+	}
+	moved := true
+	if after, err := a.Store.State(); err == nil {
+		moved = !after.LastSwitch.Equal(st.LastSwitch)
 	}
 	switched, reason, err := a.TryDesktop(ctx, now)
 	if jsonOut {
@@ -511,9 +522,11 @@ func switchCmd(a *app.App, rest []string, jsonOut bool) error {
 		}
 		return err
 	}
-	if st.ActiveCode != nil && *st.ActiveCode == to {
+	switch {
+	case finish:
+	case !moved:
 		fmt.Printf("Claude Code is already on %s.\n", a.AccountName(to))
-	} else {
+	default:
 		fmt.Printf("Claude Code switched to %s.\n", a.AccountName(to))
 	}
 	reason = strings.TrimSuffix(reason, ".")
@@ -521,6 +534,9 @@ func switchCmd(a *app.App, rest []string, jsonOut bool) error {
 	case switched:
 		fmt.Println("Claude Desktop switched.")
 	case reason == "":
+		if finish && err == nil {
+			fmt.Printf("Claude Desktop is already on %s.\n", a.AccountName(to))
+		}
 	case now:
 		fmt.Printf("Claude Desktop didn't switch: %s.\n", reason)
 	default:

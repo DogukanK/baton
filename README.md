@@ -104,7 +104,7 @@ Only when all of these hold:
 
 - no Code tab session in Desktop is busy or waiting for you,
 - Desktop isn't the app in front, or you haven't touched the keyboard or mouse for 60 seconds,
-- the account Desktop is on has actually run out (only for an automatic switch: when you pick an account, Desktop doesn't wait for this),
+- the account Desktop is on has actually run out and the one it would move to hasn't (only for an automatic switch: when you pick an account, Desktop doesn't wait for this),
 - 2 minutes have passed since baton told you the switch is coming.
 
 Until then the menu shows **Desktop switch waiting** and why. **Switch Desktop now** restarts it anyway, **Postpone Desktop switch 30 minutes** holds it back. Desktop reopens in the background, so it never takes focus.
@@ -146,7 +146,7 @@ Desktop's Chat tab history lives on Anthropic's servers, per account. Turn on **
 | Command | What it does |
 |---|---|
 | `baton list` | accounts with 5-hour and 7-day usage and reset times |
-| `baton status` | which account Code and Desktop are on, any waiting switch, and any update |
+| `baton status` | which account Code and Desktop are on, any waiting switch or why Desktop switching is paused, and any update |
 | `baton switch [n\|email\|alias]` | switch now. With no account it picks the one with the most room. `--now` restarts Desktop right away |
 | `baton add` / `remove` / `alias` | manage saved accounts |
 | `baton disable` / `enable` | leave an account out of auto-switch |
