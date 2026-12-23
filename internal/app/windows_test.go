@@ -34,12 +34,12 @@ func TestLabelsWithoutAFiveHourWindow(t *testing.T) {
 // A window whose number is missing from the answer keeps its last one; the rest of the answer counts.
 func TestAMissingNumberKeepsTheLastOne(t *testing.T) {
 	e := newSwitchEnv(t)
-	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 40}, SevenDay: &state.Window{Pct: 60}}})
-	if _, err := e.a.saveReadings([]pollResult{{key: keyA, usage: state.Usage{FiveHour: &state.Window{Pct: 100}, SevenDayUnknown: true}}}, time.Now()); err != nil {
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 40}, SevenDay: &state.Window{Pct: 100}}})
+	if _, err := e.a.saveReadings([]pollResult{{key: keyA, usage: state.Usage{FiveHour: &state.Window{Pct: 10}, SevenDayUnknown: true}}}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	us, _ := e.a.Store.Usage()
-	if u := us[keyA]; u.FiveHour.Pct != 100 || u.SevenDay == nil || u.SevenDay.Pct != 60 {
+	if u := us[keyA]; u.FiveHour.Pct != 10 || u.SevenDay == nil || u.SevenDay.Pct != 100 || !u.Limited {
 		t.Fatalf("%+v", u)
 	}
 }
