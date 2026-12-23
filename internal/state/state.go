@@ -76,11 +76,12 @@ type State struct {
 	ActiveDesktop         *AccountKey `json:"activeDesktop,omitempty"`
 	PendingDesktop        *AccountKey `json:"pendingDesktop,omitempty"`
 	PendingReason         string      `json:"pendingReason,omitempty"`
-	PendingSince          time.Time   `json:"pendingSince"`              // when PendingDesktop was set: the notice period runs from here
-	PostponedUntil        time.Time   `json:"postponedUntil"`            // the user postponed the pending Desktop switch until then
-	PendingManual         bool        `json:"pendingManual,omitempty"`   // the user asked for the pending switch: Desktop needn't wait for its account to run out
-	NoticeSince           time.Time   `json:"noticeSince"`               // when the user was told Desktop would restart: the notice runs from here
-	RelaunchDesktop       bool        `json:"relaunchDesktop,omitempty"` // baton quit Desktop for a switch and owes it a relaunch
+	PendingSince          time.Time   `json:"pendingSince"`                  // when PendingDesktop was set: the notice period runs from here
+	PostponedUntil        time.Time   `json:"postponedUntil"`                // the user postponed the pending Desktop switch until then
+	PendingManual         bool        `json:"pendingManual,omitempty"`       // the user asked for the pending switch: Desktop needn't wait for its account to run out
+	NoticeSince           time.Time   `json:"noticeSince"`                   // when the user was told Desktop would restart: the notice runs from here
+	RelaunchDesktop       bool        `json:"relaunchDesktop,omitempty"`     // baton quit Desktop for a switch and owes it a relaunch
+	DesktopHalfRestored   bool        `json:"desktopHalfRestored,omitempty"` // a restore of Desktop's login began and didn't finish: never start Desktop on it
 	LastSwitch            time.Time   `json:"lastSwitch"`
 	DesktopBackoffUntil   time.Time   `json:"desktopBackoffUntil"`
 	AutoSwitch            bool        `json:"autoSwitch"`

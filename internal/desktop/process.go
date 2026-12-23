@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -22,7 +23,7 @@ type Process interface {
 
 // sysProcess drives the real app; run and sleep are swapped in tests so the real app is never touched.
 type sysProcess struct {
-	run   func(name string, args ...string) error
+	run   func(ctx context.Context, name string, args ...string) error
 	sleep func(time.Duration)
 }
 
@@ -30,13 +31,15 @@ const termAfter = 3 * time.Second // how long the AppleScript quit gets before S
 
 func SystemProcess() Process {
 	return sysProcess{
-		run:   func(name string, args ...string) error { return exec.Command(name, args...).Run() },
+		run: func(ctx context.Context, name string, args ...string) error {
+			return exec.CommandContext(ctx, name, args...).Run()
+		},
 		sleep: time.Sleep,
 	}
 }
 
 func (p sysProcess) Running() (bool, error) {
-	err := p.run("/usr/bin/pgrep", "-U", strconv.Itoa(os.Getuid()), "-x", "Claude") // exact name: any install location, not helpers
+	err := p.run(context.Background(), "/usr/bin/pgrep", "-U", strconv.Itoa(os.Getuid()), "-x", "Claude") // exact name: any install location, not helpers
 	var ee interface{ ExitCode() int }
 	switch {
 	case err == nil:
@@ -53,9 +56,13 @@ func (p sysProcess) Quit(timeout time.Duration) error {
 		return err // never send quit to an app that is not running
 	}
 	// Desktop may answer the Apple Event with -128 (user canceled) when Code sessions are open; SIGTERM then quits it gracefully.
-	osErr := p.run("/usr/bin/osascript", "-e", `quit app "Claude"`)
+	// osascript waits for Desktop's answer (a dialog) or for macOS's permission prompt, so it is cut off after termAfter.
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), min(termAfter, timeout))
+	osErr := p.run(ctx, "/usr/bin/osascript", "-e", `quit app "Claude"`)
+	cancel()
 	termed := false
-	for waited := time.Duration(0); ; waited += time.Second {
+	for waited := time.Since(start).Truncate(time.Second); ; waited += time.Second {
 		if running, err = p.Running(); err != nil {
 			return err
 		}
@@ -66,7 +73,7 @@ func (p sysProcess) Quit(timeout time.Duration) error {
 		if !termed && (osErr != nil || waited >= termAfter) {
 			termed = true
 			// same exact-name, current-uid match as Running(): main process only, never helpers or other users; plain TERM, never KILL
-			p.run("/usr/bin/pkill", "-TERM", "-U", strconv.Itoa(os.Getuid()), "-x", "Claude")
+			p.run(context.Background(), "/usr/bin/pkill", "-TERM", "-U", strconv.Itoa(os.Getuid()), "-x", "Claude")
 		}
 		if waited >= timeout {
 			return ErrQuitRefused
@@ -76,7 +83,9 @@ func (p sysProcess) Quit(timeout time.Duration) error {
 }
 
 // Launch opens Desktop in the background (-g), so a switch never takes focus from what you are doing.
-func (p sysProcess) Launch() error { return p.run("/usr/bin/open", "-g", "-a", "Claude") }
+func (p sysProcess) Launch() error {
+	return p.run(context.Background(), "/usr/bin/open", "-g", "-a", "Claude")
+}
 
 // Frontmost reports whether Claude Desktop is the app in front. lsappinfo needs no Accessibility permission.
 func Frontmost() (bool, error) {
@@ -92,5 +101,5 @@ func Frontmost() (bool, error) {
 }
 
 func (p sysProcess) Activate() error {
-	return p.run("/usr/bin/osascript", "-e", `tell application "Claude" to activate`)
+	return p.run(context.Background(), "/usr/bin/osascript", "-e", `tell application "Claude" to activate`)
 }

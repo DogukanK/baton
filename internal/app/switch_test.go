@@ -197,6 +197,37 @@ func TestDesktopQuitRefusedLeavesFilesAndBacksOff(t *testing.T) {
 	}
 }
 
+// Desktop quits only after baton's timeout (its dialog was answered late): the retry still reopens it. One that never
+// quit and that the user closed later, after a retry saw it running, stays closed.
+func TestDesktopThatQuitsLateIsReopened(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	e.dt.quitErr = desktop.ErrQuitRefused
+	e.a.TryDesktop(context.Background(), false)
+	e.dt.running, e.dt.quitErr = false, nil // it quits now
+	e.a.updateState(func(s *state.State) { s.DesktopBackoffUntil = time.Time{} })
+	if switched, _, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("TryDesktop = %v %v", switched, err)
+	}
+	if e.dt.launches != 1 || e.state(t).RelaunchDesktop {
+		t.Fatalf("launches = %d, state = %+v", e.dt.launches, e.state(t))
+	}
+
+	e = newSwitchEnv(t)
+	e.pendingB(t)
+	e.dt.quitErr = desktop.ErrQuitRefused
+	e.a.TryDesktop(context.Background(), false)
+	e.a.updateState(func(s *state.State) { s.DesktopBackoffUntil = time.Time{} })
+	e.a.idle = func() (time.Duration, error) { return 0, nil } // still running, and in use
+	if switched, reason, _ := e.a.TryDesktop(context.Background(), false); switched || reason != "you're active" {
+		t.Fatalf("TryDesktop = %v %q", switched, reason)
+	}
+	e.dt.running = false // the user closes it
+	if switched, _, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil || e.dt.launches != 0 {
+		t.Fatalf("TryDesktop = %v %v, launches %d", switched, err, e.dt.launches)
+	}
+}
+
 func TestDesktopNotRunningSwapsWithoutLaunch(t *testing.T) {
 	e := newSwitchEnv(t)
 	e.dt.running = false
@@ -336,6 +367,205 @@ func TestDesktopRelaunchedWhenSwitchAbandoned(t *testing.T) {
 	}
 }
 
+// breakRestoreB makes a restore of B's Desktop login fail after Cookies was swapped; the returned func repairs it.
+func (e *switchEnv) breakRestoreB(t *testing.T) (repair func()) {
+	t.Helper()
+	p := filepath.Join(paths.Home(), "desktop", acctB, "IndexedDB")
+	if err := os.Mkdir(p, 0); err != nil {
+		t.Fatal(err)
+	}
+	repair = func() { os.Chmod(p, 0o700) }
+	t.Cleanup(repair)
+	return repair
+}
+
+// halfRestored leaves Desktop's files half on B: its config names no account and its cookies are B's.
+func (e *switchEnv) halfRestored(t *testing.T) (repair func()) {
+	t.Helper()
+	repair = e.breakRestoreB(t)
+	e.pendingB(t)
+	if switched, _, err := e.a.TryDesktop(context.Background(), false); switched || err == nil {
+		t.Fatalf("restore should fail: %v %v", switched, err)
+	}
+	if cur, _ := desktop.CurrentAccountUUID(); cur != "" || !e.state(t).DesktopHalfRestored || e.dt.launches != 0 {
+		t.Fatalf("not half-restored: cur %q, launches %d, state %+v", cur, e.dt.launches, e.state(t))
+	}
+	return repair
+}
+
+func (e *switchEnv) endBackoff() {
+	e.a.updateState(func(s *state.State) { s.DesktopBackoffUntil = time.Time{} })
+}
+
+// wantDesktopOn checks that Desktop's files are uuid's whole login and that state agrees.
+func (e *switchEnv) wantDesktopOn(t *testing.T, k state.AccountKey, launches int) {
+	t.Helper()
+	cur, signedIn, _ := desktop.LoginState(paths.DesktopDir())
+	st := e.state(t)
+	if cur != k.AccountUUID || !signedIn || readFile(t, filepath.Join(paths.DesktopDir(), "Cookies")) != "cookies-"+k.AccountUUID {
+		t.Fatalf("Desktop on %q (signed in %v), want %s", cur, signedIn, k.AccountUUID)
+	}
+	if *st.ActiveDesktop != k || st.PendingDesktop != nil || st.DesktopHalfRestored || st.RelaunchDesktop || e.dt.launches != launches {
+		t.Fatalf("launches %d, want %d; state = %+v", e.dt.launches, launches, st)
+	}
+}
+
+// Switching back after a failed restore puts the old login back, whether or not Desktop was running.
+func TestSwitchBackAfterHalfRestorePutsTheLoginBack(t *testing.T) {
+	for _, running := range []bool{true, false} {
+		e := newSwitchEnv(t)
+		e.dt.running = running
+		e.halfRestored(t)
+		if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+			t.Fatal(err)
+		}
+		if switched, reason, err := e.a.TryDesktop(context.Background(), true); !switched || err != nil {
+			t.Fatalf("running %v: TryDesktop = %v %q %v", running, switched, reason, err)
+		}
+		launches := 0
+		if running {
+			launches = 1
+		}
+		e.wantDesktopOn(t, keyA, launches)
+	}
+}
+
+// The pending switch goes away while Desktop is half-restored (its account was removed): Desktop is not started on
+// that, and gets its old login back.
+func TestHalfRestoredDesktopIsRepairedWithNothingPending(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.halfRestored(t)
+	e.a.updateState(func(s *state.State) { s.ClearPending(); s.DesktopDisabled = true })
+	st := e.state(t)
+	if _, _, err := e.a.nothingToSwitch(st, false); err != nil || e.dt.launches != 0 {
+		t.Fatalf("started half-restored while paused: launches %d, %v", e.dt.launches, err)
+	}
+	e.endBackoff()
+	if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
+	}
+	e.wantDesktopOn(t, keyA, 1)
+}
+
+// baton died in the middle of a restore, with Desktop not running before: the next try finishes it.
+func TestCrashDuringRestoreIsFinished(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.dt.running = false
+	repair := e.halfRestored(t)
+	repair()
+	e.a.updateState(func(s *state.State) { s.ClearPending(); s.DesktopBackoffUntil = time.Time{}; s.ActiveDesktop = &keyB })
+	if switched, _, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("TryDesktop = %v %v", switched, err)
+	}
+	e.wantDesktopOn(t, keyB, 0)
+}
+
+// baton died after a restore finished but before it was recorded: the next try, or the user switching again, still
+// shares the Code tab sessions before Desktop opens.
+func TestCrashAfterRestoreStillSharesSessions(t *testing.T) {
+	for _, tc := range []struct{ relaunch, again bool }{{true, false}, {false, false}, {false, true}} {
+		e := newSwitchEnv(t)
+		e.dt.running = false
+		e.pendingB(t)
+		dir := filepath.Join(paths.DesktopDir(), "claude-code-sessions")
+		os.MkdirAll(filepath.Join(dir, acctA, orgA), 0o700)
+		os.WriteFile(filepath.Join(dir, acctA, orgA, "local_1.json"), []byte(`{"lastActivityAt":1}`), 0o600)
+		e.a.updateState(func(s *state.State) { s.RelaunchDesktop, s.DesktopHalfRestored = tc.relaunch, true })
+		if _, err := desktop.Restore(acctB); err != nil {
+			t.Fatal(err)
+		}
+		if tc.again {
+			e.pendingB(t)
+		}
+		if _, reason, err := e.a.TryDesktop(context.Background(), false); reason != "" || err != nil {
+			t.Fatalf("%+v: TryDesktop = %q %v", tc, reason, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, acctB, orgB, "local_1.json")); err != nil {
+			t.Fatalf("%+v: A's session is missing on B: %v", tc, err)
+		}
+		launches := 0
+		if tc.relaunch {
+			launches = 1
+		}
+		e.wantDesktopOn(t, keyB, launches)
+	}
+}
+
+// The user opened Desktop on a half-restored login: it is on no account, so the repair doesn't wait for one to fill
+// up or for the other to have room, but still for the user to be idle.
+func TestHalfRestoredRepairSkipsTheLimits(t *testing.T) {
+	full := state.Usage{FiveHour: &state.Window{Pct: 100, ResetsAt: time.Now().Add(time.Hour)}, Limited: true}
+	for _, us := range []map[state.AccountKey]state.Usage{
+		{keyA: {FiveHour: &state.Window{Pct: 5}}},
+		{keyA: full, keyB: full},
+	} {
+		e := newSwitchEnv(t)
+		e.autoPendingB(t)
+		e.halfRestored(t)()
+		e.a.updateState(func(s *state.State) { s.PendingManual, s.DesktopBackoffUntil = false, time.Time{} }) // as auto-switch left it
+		e.a.Store.SaveUsage(us)
+		e.dt.running = true
+		e.a.idle = func() (time.Duration, error) { return 0, nil }
+		if switched, reason, _ := e.a.TryDesktop(context.Background(), false); switched || reason != "you're active" {
+			t.Fatalf("active: TryDesktop = %v %q", switched, reason)
+		}
+		e.a.idle = func() (time.Duration, error) { return time.Hour, nil }
+		if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+			t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
+		}
+		e.wantDesktopOn(t, keyB, 1)
+	}
+}
+
+// Retries of a failing restore don't pile up copies of the half-restored login, and one that can't even make a copy
+// (a full disk) never starts Desktop on it.
+func TestFailingRestoreRetries(t *testing.T) {
+	e := newSwitchEnv(t)
+	repair := e.halfRestored(t)
+	for range 3 {
+		e.endBackoff()
+		if switched, _, err := e.a.TryDesktop(context.Background(), false); switched || err == nil {
+			t.Fatalf("TryDesktop = %v %v", switched, err)
+		}
+	}
+	if got, _ := filepath.Glob(filepath.Join(paths.Home(), "backups", "*")); len(got) != 0 {
+		t.Fatalf("backups = %v", got)
+	}
+	// the user opened Desktop meanwhile: whatever it holds now is copied first, and that fails
+	e.dt.running = true
+	os.WriteFile(filepath.Join(paths.Home(), "backups"), nil, 0o600)
+	e.endBackoff()
+	launches := e.dt.launches
+	if switched, _, err := e.a.TryDesktop(context.Background(), true); switched || err == nil || e.dt.launches != launches {
+		t.Fatalf("TryDesktop = %v %v, launches %d", switched, err, e.dt.launches)
+	}
+	os.Remove(filepath.Join(paths.Home(), "backups"))
+	repair()
+	e.endBackoff()
+	if switched, _, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("TryDesktop = %v %v", switched, err)
+	}
+	e.wantDesktopOn(t, keyB, 1)
+	if got := readFile(t, filepath.Join(paths.Home(), "desktop", acctA, "Cookies")); got != "cookies-"+acctA {
+		t.Fatalf("A's snapshot = %q", got)
+	}
+}
+
+// A step that fails before Desktop's files are touched reopens Desktop once and backs off.
+func TestDesktopSaveFailureBacksOff(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	os.Chmod(filepath.Join(paths.DesktopDir(), "Cookies"), 0)
+	for range 2 {
+		if switched, _, _ := e.a.TryDesktop(context.Background(), false); switched {
+			t.Fatal("switched without saving the old login")
+		}
+	}
+	if e.dt.quits != 1 || e.dt.launches != 1 {
+		t.Fatalf("quits %d, launches %d", e.dt.quits, e.dt.launches)
+	}
+}
+
 func TestSwitchCodeNoDesktopPendingWhenDisabled(t *testing.T) {
 	e := newSwitchEnv(t)
 	st := e.state(t)
@@ -347,6 +577,30 @@ func TestSwitchCodeNoDesktopPendingWhenDisabled(t *testing.T) {
 	}
 	if switched, _, err := e.a.TryDesktop(context.Background(), true); switched || err != nil || e.dt.quits != 0 {
 		t.Fatal("Desktop touched while disabled")
+	}
+}
+
+// A switch elsewhere while Desktop switching is paused drops the older pending one: it would otherwise move Desktop to
+// an account the user has left, days later.
+func TestSwitchWhilePausedDropsAnOlderPendingSwitch(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	e.a.updateState(func(s *state.State) { s.DesktopDisabled, s.DesktopDisabledReason = true, "Desktop config" })
+	if err := e.a.SwitchCode(context.Background(), keyB); err != nil { // the same target stays pending
+		t.Fatal(err)
+	}
+	if st := e.state(t); st.PendingDesktop == nil {
+		t.Fatal("pending switch to the same account dropped")
+	}
+	if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+		t.Fatal(err)
+	}
+	before := desktopFiles(t)
+	if switched, _, err := e.a.TryDesktop(context.Background(), false); switched || err != nil || e.dt.quits != 0 || desktopFiles(t) != before { // the checks pass again
+		t.Fatalf("Desktop moved: %v %v quits=%d", switched, err, e.dt.quits)
+	}
+	if st := e.state(t); st.PendingDesktop != nil || *st.ActiveCode != keyA || *st.ActiveDesktop != keyA {
+		t.Fatalf("state = %+v", st)
 	}
 }
 
@@ -465,24 +719,67 @@ func TestDesktopAdoptsManagedHandLogin(t *testing.T) {
 		t.Fatalf("SwitchCode did not adopt: %+v", st)
 	}
 
-	// TryDesktop: ActiveDesktop A, but Desktop was signed in to B by hand -> saved under B, not A.
+	// TryDesktop: ActiveDesktop A, but Desktop was signed in to B by hand -> it is there already: no restart, and
+	// nothing is filed under A.
 	e = newSwitchEnv(t)
 	e.pendingB(t)
 	e.desktopLogin(t, acctB)
 	os.WriteFile(filepath.Join(paths.DesktopDir(), "Cookies"), []byte("cookies-hand"), 0o600)
 	switched, _, err := e.a.TryDesktop(context.Background(), false)
-	if err != nil || !switched {
-		t.Fatalf("TryDesktop = %v %v", switched, err)
+	if err != nil || switched || e.dt.quits != 0 {
+		t.Fatalf("TryDesktop = %v %v, quits %d", switched, err, e.dt.quits)
 	}
 	if desktop.HasSnapshot(acctA) {
 		t.Fatal("B's login was filed under A")
 	}
-	if got := readFile(t, filepath.Join(paths.Home(), "desktop", acctB, "Cookies")); got != "cookies-hand" {
-		t.Fatalf("B snapshot = %q", got)
+	if got := readFile(t, filepath.Join(paths.DesktopDir(), "Cookies")); got != "cookies-hand" {
+		t.Fatalf("live Cookies = %q", got)
 	}
 	if st := e.state(t); *st.ActiveDesktop != keyB || st.PendingDesktop != nil {
 		t.Fatalf("state = %+v", st)
 	}
+}
+
+// The user signs both apps in to B by hand: baton follows both, and a switch to A moves both and keeps B's new login.
+func TestSwitchAfterSigningInToBothByHand(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.kc.Set("baton", acctA+":"+orgA+":code", []byte(credsJSON("at-A", hour())))
+	if err := desktop.Save(acctA); err != nil {
+		t.Fatal(err)
+	}
+	e.login(t, acctB, orgB, hour())
+	e.desktopLogin(t, acctB)
+	os.WriteFile(filepath.Join(paths.DesktopDir(), "Cookies"), []byte("cookies-hand"), 0o600)
+	e.a.followDesktop()
+	if st := e.state(t); *st.ActiveDesktop != keyB {
+		t.Fatalf("ActiveDesktop = %v", st.ActiveDesktop)
+	}
+	e.a.updateState(func(s *state.State) { s.ActiveDesktop = &keyA }) // no tick ran: the switch must see it itself
+	if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+		t.Fatal(err)
+	}
+	if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
+	}
+	e.wantDesktopOn(t, keyA, 1)
+	if got := readFile(t, filepath.Join(paths.Home(), "desktop", acctB, "Cookies")); got != "cookies-hand" {
+		t.Fatalf("B's snapshot = %q", got)
+	}
+}
+
+// A signed-out Desktop that still names its last account is on no account: the switch goes ahead.
+func TestSignedOutDesktopIsNotFollowed(t *testing.T) {
+	e := newSwitchEnv(t)
+	os.WriteFile(filepath.Join(paths.DesktopDir(), "config.json"), []byte(`{"lastKnownAccountUuid":"`+acctB+`"}`), 0o600)
+	e.a.followDesktop()
+	if st := e.state(t); *st.ActiveDesktop != keyA {
+		t.Fatalf("ActiveDesktop = %v", st.ActiveDesktop)
+	}
+	e.pendingB(t)
+	if switched, _, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("TryDesktop = %v %v", switched, err)
+	}
+	e.wantDesktopOn(t, keyB, 1)
 }
 
 // autoPendingB is pendingB done by auto-switch rather than the user.
@@ -514,6 +811,32 @@ func TestDesktopRestartsOnlyWhenLimited(t *testing.T) {
 	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 100, ResetsAt: time.Now().Add(time.Hour)}, Limited: true, Err: "HTTP 429"}})
 	if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
 		t.Fatalf("limited: TryDesktop = %v %q %v", switched, reason, err)
+	}
+}
+
+// An automatic switch doesn't restart Desktop onto an account that is full as well; one the user asked for does.
+func TestAutoDesktopSwitchWaitsWhileTheTargetIsFull(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.a.notice = 2 * time.Minute
+	e.autoPendingB(t)
+	full := state.Usage{FiveHour: &state.Window{Pct: 100, ResetsAt: time.Now().Add(time.Hour)}, Limited: true}
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: full, keyB: full})
+	if switched, reason, err := e.a.TryDesktop(context.Background(), false); switched || err != nil || reason != "the other account is out of room too" || e.dt.quits != 0 || len(e.notes) != 0 {
+		t.Fatalf("TryDesktop = %v %q %v, quits %d, notes %q", switched, reason, err, e.dt.quits, e.notes)
+	}
+	e.a.notice = 0
+	reset := full
+	reset.FiveHour = &state.Window{Pct: 100, ResetsAt: time.Now().Add(-time.Minute)}
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: full, keyB: reset}) // B has room again
+	if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("after the reset: TryDesktop = %v %q %v", switched, reason, err)
+	}
+
+	e = newSwitchEnv(t)
+	e.pendingB(t)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: full, keyB: full})
+	if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("manual: TryDesktop = %v %q %v", switched, reason, err)
 	}
 }
 
@@ -675,6 +998,54 @@ func TestSwitchRefusesAnAccountTheDaemonHasNotSaved(t *testing.T) {
 	if err := e.a.SwitchCode(context.Background(), keyB); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// The user ran /login as another account in Claude Code and no daemon tick has noticed yet.
+func TestSwitchStartsFromTheAccountClaudeCodeIsOn(t *testing.T) {
+	setup := func(t *testing.T) *switchEnv {
+		e := newSwitchEnv(t)
+		e.kc.Set("baton", acctA+":"+orgA+":code", []byte(credsJSON("at-A", hour())))
+		return e
+	}
+	blob := func(e *switchEnv) string { b, _ := e.kc.Get("Claude Code-credentials", "tester"); return string(b) }
+
+	t.Run("back to the account baton remembers", func(t *testing.T) {
+		e := setup(t)
+		e.login(t, acctB, orgB, hour())
+		if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+			t.Fatal(err)
+		}
+		if st := e.state(t); *st.ActiveCode != keyA || st.LastSwitch.IsZero() || e.configAcct() != acctA || !strings.Contains(blob(e), "at-A") {
+			t.Fatalf("Claude Code not moved to A: %+v", st)
+		}
+		if c, err := codeauth.Load(e.kc, keyB); err != nil || c.AccessToken != "at-"+acctB {
+			t.Fatalf("B's new login not saved: %v", err)
+		}
+	})
+	t.Run("already there", func(t *testing.T) {
+		e := setup(t)
+		e.login(t, acctB, orgB, hour())
+		if err := e.a.SwitchCode(context.Background(), keyB); err != nil {
+			t.Fatal(err)
+		}
+		if st := e.state(t); *st.ActiveCode != keyB || !st.LastSwitch.IsZero() || !strings.Contains(blob(e), "at-"+acctB) {
+			t.Fatalf("state = %+v", st)
+		}
+	})
+	t.Run("not saved in baton", func(t *testing.T) {
+		e := setup(t)
+		e.login(t, "cccccccc-0000-0000-0000-000000000003", "org-c", hour())
+		before := blob(e)
+		for _, to := range []state.AccountKey{keyA, keyB} {
+			err := e.a.SwitchCode(context.Background(), to)
+			if !errors.Is(err, codeauth.ErrForeignLogin) || !strings.Contains(err.Error(), "Run baton add") {
+				t.Fatalf("SwitchCode = %v", err)
+			}
+		}
+		if blob(e) != before || *e.state(t).ActiveCode != keyA {
+			t.Fatal("an unsaved login was replaced")
+		}
+	})
 }
 
 func TestHoldUntested(t *testing.T) {
