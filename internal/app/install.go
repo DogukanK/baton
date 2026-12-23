@@ -217,7 +217,7 @@ func (a *App) lockForPurge() (unlock func(), err error) {
 }
 
 // Uninstall stops and removes the LaunchAgent. purge also deletes ~/.baton and baton's own Keychain items;
-// Claude Code's and Desktop's data are never touched.
+// Claude Code's and Desktop's data stay, except for the setting keepSessions added.
 func (a *App) Uninstall(purge bool) error {
 	p := filepath.Join(a.agentsDir(), agentLabel+".plist")
 	if err := a.bootout(agentLabel, p); err != nil {
@@ -225,6 +225,9 @@ func (a *App) Uninstall(purge bool) error {
 	}
 	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
+	}
+	if err := a.undoKeepSessions(); err != nil { // no reason to stop here: the setting works without baton too
+		a.logf("uninstall: keep open sessions going: %v", err)
 	}
 	if !purge {
 		return nil

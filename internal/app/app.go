@@ -42,6 +42,7 @@ type App struct {
 	learned        learnedLogin                     // what the server said about the last login learnLogin asked about
 	loginSeen      loginPair                        // the login mismatch the previous tick saw; zero when it saw none
 	loginFixes     map[loginPair][]time.Time        // the daemon's repairs of each login mismatch in the last hour
+	keepErr        string                           // the keepSessions error the loop last logged, so it logs a lasting one once
 	autoFailAt     time.Time                        // last failed auto-switch; only the poll goroutine touches it
 	fetch          map[state.AccountKey]fetchSched  // per-account usage schedule and 429 backoff
 	chatCache      map[state.AccountKey]chatCacheEntry

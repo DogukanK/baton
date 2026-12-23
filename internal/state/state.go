@@ -105,6 +105,7 @@ type State struct {
 	UpdateNotes           string      `json:"updateNotes,omitempty"`         // one line about UpdateVersion: its release name or first note
 	UpdateFailedVersion   string      `json:"updateFailedVersion,omitempty"` // a version auto-update failed to install: told once, retried daily
 	UpdateFailedAt        time.Time   `json:"updateFailedAt"`                // when auto-update last failed to install UpdateFailedVersion
+	SessionsKept          bool        `json:"sessionsKept,omitempty"`        // baton turned Claude Code's account question off: done once, undone by uninstall
 	RanVersion            string      `json:"ranVersion,omitempty"`          // the version the daemon last started as, to tell the user it was updated
 	// Resumed: Claude Code session id -> the LastSwitch `baton hook --resume` woke it for, so it wakes once per switch
 	Resumed map[string]time.Time `json:"resumed,omitempty"`
@@ -117,6 +118,7 @@ type Settings struct {
 	ChatHandoff                    bool // off by default: it reads claude.ai's undocumented API
 	AutoContinue                   bool // opt-in, off by default: `baton hook --resume` wakes a session stopped by a limit after a switch
 	AutoUpdate                     bool // off by default: the daemon installs a new release by itself
+	KeepSessions                   bool // on by default: Claude Code doesn't stop open sessions after a switch to ask about the account
 }
 
 // ClearPending drops the pending Desktop switch and everything that times it.
@@ -136,10 +138,11 @@ type settingsFile struct {
 	ChatHandoff   bool    `json:"chatHandoff"`
 	AutoContinue  bool    `json:"autoContinue"`
 	AutoUpdate    bool    `json:"autoUpdate"`
+	KeepSessions  bool    `json:"keepSessions"`
 }
 
 func defaultSettings() Settings {
-	return Settings{95, 10, 5 * time.Minute, 60 * time.Second, 60 * time.Second, "best", false, false, false}
+	return Settings{95, 10, 5 * time.Minute, 60 * time.Second, 60 * time.Second, "best", false, false, false, true}
 }
 
 type Store struct {
@@ -199,11 +202,11 @@ func (s *Store) SaveUsage(u map[AccountKey]Usage) error { return s.save("usage.j
 
 func (s *Store) Settings() (Settings, error) {
 	d := defaultSettings()
-	f := settingsFile{d.ThresholdPct, d.HysteresisPct, d.Cooldown.String(), d.PollEvery.String(), d.InputIdle.String(), d.Strategy, d.ChatHandoff, d.AutoContinue, d.AutoUpdate}
+	f := settingsFile{d.ThresholdPct, d.HysteresisPct, d.Cooldown.String(), d.PollEvery.String(), d.InputIdle.String(), d.Strategy, d.ChatHandoff, d.AutoContinue, d.AutoUpdate, d.KeepSessions}
 	if err := s.load("settings.json", &f); err != nil {
 		return d, err
 	}
-	out := Settings{ThresholdPct: f.ThresholdPct, HysteresisPct: f.HysteresisPct, Strategy: f.Strategy, ChatHandoff: f.ChatHandoff, AutoContinue: f.AutoContinue, AutoUpdate: f.AutoUpdate}
+	out := Settings{ThresholdPct: f.ThresholdPct, HysteresisPct: f.HysteresisPct, Strategy: f.Strategy, ChatHandoff: f.ChatHandoff, AutoContinue: f.AutoContinue, AutoUpdate: f.AutoUpdate, KeepSessions: f.KeepSessions}
 	for _, p := range []struct {
 		src string
 		dst *time.Duration
@@ -219,7 +222,7 @@ func (s *Store) Settings() (Settings, error) {
 
 func (s *Store) SaveSettings(v Settings) error {
 	return s.save("settings.json", settingsFile{v.ThresholdPct, v.HysteresisPct,
-		v.Cooldown.String(), v.PollEvery.String(), v.InputIdle.String(), v.Strategy, v.ChatHandoff, v.AutoContinue, v.AutoUpdate})
+		v.Cooldown.String(), v.PollEvery.String(), v.InputIdle.String(), v.Strategy, v.ChatHandoff, v.AutoContinue, v.AutoUpdate, v.KeepSessions})
 }
 
 // Find matches in five passes: slot number, then email (case-insensitive), then alias (exact), then "<email> #<number>", then the part of the
