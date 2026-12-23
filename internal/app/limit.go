@@ -6,6 +6,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/DogukanK/baton/internal/desktop"
 	"github.com/DogukanK/baton/internal/engine"
 	"github.com/DogukanK/baton/internal/paths"
 	"github.com/DogukanK/baton/internal/sessions"
@@ -55,6 +56,18 @@ func (a *App) LimitHit(now time.Time, inDesktop bool) (bool, error) {
 	k, where := st.ActiveCode, "Claude Code"
 	if inDesktop {
 		k, where = st.ActiveDesktop, "Claude Desktop"
+		// Signed in by hand to another account, state.json can still name the one before
+		if cur, in, err := desktop.LoginState(paths.DesktopDir()); err == nil && in && cur != "" && k != nil {
+			accts, err := a.Store.Accounts()
+			if err != nil {
+				return false, err
+			}
+			signedIn, ok := byUUID(accts, cur, k)
+			if !ok {
+				return false, nil // an account baton doesn't manage
+			}
+			k = &signedIn
+		}
 	}
 	// The grace is about Claude Code's switches: a Desktop session ends when Desktop changes accounts.
 	// Abs: a switch that finished while this waited for the lock is a little ahead of now and still counts; one dated

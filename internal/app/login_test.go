@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -724,6 +726,11 @@ func TestSparesStayUntilOneWorks(t *testing.T) {
 		if got := e.spares(t, keyB); e.liveRT(t) != "rt-new" || !slices.Equal(got, []string{"old"}) {
 			t.Fatalf("live %s, spares %q", e.liveRT(t), got)
 		}
+		// that says nothing about the saved login, which must not look broken in the meantime
+		e = setup(t, &tokenServer{status: 500})
+		if tok, err := e.a.freshToken(context.Background(), keyB, true); tok != "at-new" || err != nil {
+			t.Fatalf("%q %v", tok, err)
+		}
 	})
 	t.Run("the server rejects all", func(t *testing.T) {
 		e := setup(t, &tokenServer{})
@@ -883,4 +890,47 @@ func TestSparesDontHideAValidLogin(t *testing.T) {
 			t.Errorf("%v left: %q %v, asked %q", c.left, tok, err, api.asked)
 		}
 	}
+}
+
+type printKC struct{ *keychain.Fake }
+
+func (k printKC) Set(service, account string, b []byte) error {
+	if strings.Contains(string(b), "rt-rotated") {
+		fmt.Println("SAVED")
+	}
+	return k.Fake.Set(service, account, b)
+}
+
+// Ctrl-C on `baton switch` while it checks a spare login must wait until the login the server just replaced is saved.
+// The test runs itself as the process that gets the signal.
+func TestCtrlCDoesNotLoseARefreshedLogin(t *testing.T) {
+	const child = "BATON_TEST_CTRL_C"
+	if os.Getenv(child) == "" {
+		c := exec.Command(os.Args[0], "-test.run", "^TestCtrlCDoesNotLoseARefreshedLogin$")
+		c.Env = append(os.Environ(), child+"=1")
+		out, err := c.CombinedOutput()
+		if s := string(out); !strings.Contains(s, "SAVED") || strings.Contains(s, "SWITCHED") {
+			t.Fatalf("want the login saved, then the signal: %v\n%s", err, s)
+		}
+		return
+	}
+	e := newSwitchEnv(t)
+	e.a.KC = printKC{e.kc}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		syscall.Kill(os.Getpid(), syscall.SIGINT)
+		time.Sleep(200 * time.Millisecond)
+		w.Write([]byte(`{"access_token":"at-r","expires_in":28800,"refresh_token":"rt-rotated"}`))
+	}))
+	e.a.Client.HTTP, e.a.Client.APIBase, e.a.Client.TokenURL = srv.Client(), srv.URL, srv.URL
+	old, _ := codeauthCreds(credsJSON("old", time.Now().Add(time.Minute)))
+	if err := codeauth.Keep(e.kc, keyB, old); err != nil {
+		t.Fatal(err)
+	}
+	e.a.settleSpares(context.Background(), keyB)
+	time.Sleep(5 * time.Second) // the signal, sent again after the save, ends the process here
+	fmt.Println("SWITCHED")
 }
