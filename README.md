@@ -122,7 +122,7 @@ Until then the menu shows **Desktop switch waiting** and why. **Switch Desktop n
 <details>
 <summary><b>Chat handoff (optional, off by default)</b></summary>
 
-Desktop's Chat tab history lives on Anthropic's servers, per account. Turn on **Settings > Chat handoff (unofficial)** and the menu gets **Continue a chat from**, with the 15 latest chats of the account Desktop was on before. Pick one and baton copies it to the clipboard as a transcript and brings Desktop to the front. Start a new chat and paste. baton never sends anything and never creates a chat. Long chats are cut to about 150,000 characters: the first message and the newest turns.
+Desktop's Chat tab history lives on Anthropic's servers, per account. Turn on **Settings > Chat handoff (unofficial)** and the menu gets **Continue a chat from**, with the 15 latest chats of the account Desktop was on before. Pick one and baton copies it to the clipboard as a transcript and brings Desktop to the front. Start a new chat and paste. baton never sends anything and never creates a chat. Long chats are cut to about 150,000 characters: the first message and the newest turns. Each transcript is also saved in `~/.baton/handoff/`; baton deletes them after 30 days.
 </details>
 
 ## Settings

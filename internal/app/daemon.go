@@ -51,7 +51,8 @@ var (
 )
 
 // Frontend is the menu bar. Run owns the calling (main) goroutine until the user quits or ctx ends;
-// Refresh is called from the poll goroutine after each tick.
+// Refresh is called from the poll goroutine after each tick. On macOS it waits for the main thread, so nothing Run's
+// caller waits for may call it.
 type Frontend interface {
 	Run(ctx context.Context)
 	Refresh()
@@ -74,23 +75,58 @@ func (a *App) RunDaemon(ctx context.Context, fe Frontend) error {
 	if err := a.checkDesktop(); err != nil {
 		a.logf("desktop checks: %v", err)
 	}
-	if err := pruneUnsavedBackups(a.clock()); err != nil {
-		a.logf("prune old Desktop login backups: %v", err)
-	}
+	a.pruneOld()
 	ctx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		a.loop(ctx, fe.Refresh)
-	}()
+	a.busy.Lock()
+	a.quit = ctx
+	a.busy.Unlock()
+	go a.loop(ctx, fe.Refresh)
 	fe.Run(ctx)
 	cancel()
-	<-done // a switch in progress finishes before the process exits
-	if err := a.saveAllUnsaved(); err != nil {
+	// A switch in progress finishes before the process exits. Not the loop itself: its refresh waits for the main
+	// thread, which is here and no longer answers.
+	a.busy.Lock()
+	a.quitting = true
+	a.busy.Unlock()
+	if err := a.saveAllUnsaved(); err != nil { // after the last poll, which may have refreshed a login
 		a.logf("quit: %v", err)
 	}
 	a.logf("daemon stopped")
 	return nil
+}
+
+var errQuitting = errors.New("baton is quitting")
+
+// Work runs f, which Quit must not cut off halfway: RunDaemon returns only once f has. f must not touch the menu,
+// wait for the user or call Work again. Once baton is quitting, f doesn't run and Work returns an error.
+// An error from an f that baton quit under is logged here: the process may be gone before the caller could report it.
+func (a *App) Work(f func() error) error {
+	a.busy.RLock()
+	defer a.busy.RUnlock()
+	if a.quitting {
+		return errQuitting
+	}
+	err := f()
+	if err != nil && a.quit != nil && a.quit.Err() != nil {
+		a.logf("while quitting: %s", logText(err))
+	}
+	return err
+}
+
+// pruneOld deletes the login backups and chat transcripts that are over their 30 days, at most once a day: the daemon
+// can run for weeks.
+func (a *App) pruneOld() {
+	now := a.clock().Round(0) // wall time: the monotonic clock stands still while the Mac sleeps
+	if now.Sub(a.prunedAt) < 24*time.Hour {
+		return
+	}
+	a.prunedAt = now
+	if err := pruneUnsavedBackups(now); err != nil {
+		a.logf("prune old Desktop login backups: %v", err)
+	}
+	if err := pruneHandoffs(now); err != nil {
+		a.logf("prune old chat transcripts: %v", err)
+	}
 }
 
 // checkDesktop runs the doctor's Desktop checks at daemon start and before every Desktop switch: a failure
@@ -122,12 +158,15 @@ func (a *App) checkDesktop() error {
 func (a *App) loop(ctx context.Context, refresh func()) {
 	for {
 		a.ticking.Lock()
-		if err := a.Tick(ctx); err != nil && ctx.Err() == nil {
+		if err := a.Work(func() error { return a.Tick(ctx) }); err != nil && ctx.Err() == nil {
 			a.logf("tick: %v", err)
 		}
 		a.ticking.Unlock()
-		a.autoCheckUpdate(ctx)
-		a.autoInstallUpdate(ctx) // between ticks, so never mid-switch; a success restarts baton
+		if ctx.Err() == nil {
+			a.pruneOld()
+			a.autoCheckUpdate(ctx)
+			a.autoInstallUpdate(ctx) // between ticks, so never mid-switch; a success restarts baton
+		}
 		refresh()
 		select {
 		case <-ctx.Done():

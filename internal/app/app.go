@@ -2,6 +2,7 @@
 package app
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"sync"
@@ -25,10 +26,13 @@ type App struct {
 	Desktop desktop.Process
 
 	mu             sync.Mutex
-	ticking        sync.Mutex  // held by each daemon tick; ImportFromMenu holds it to pause the loop
-	updated        atomic.Bool // an update is in place but baton couldn't restart into it; auto-update stops
+	ticking        sync.Mutex   // held by each daemon tick; ImportFromMenu holds it to pause the loop. Taken before busy
+	busy           sync.RWMutex // read-held by Work; RunDaemon takes it to wait for all of it. Never nested
+	quitting       bool         // guarded by busy: the menu is gone, so Work starts nothing more
+	updated        atomic.Bool  // an update is in place but baton couldn't restart into it; auto-update stops
 	offer          *state.AccountKey
 	wantChats      bool                             // the next menu build fetches chats; set by WantChats and OfferHandoff
+	chatsLoading   bool                             // MenuChats' fetch is running
 	notified       map[string]time.Time             // last time each notification text was shown
 	logger         *log.Logger                      // set by LogToFile; nil means no log
 	unsaved        map[state.AccountKey]oauth.Creds // refreshed logins whose Keychain save failed; retried first
@@ -51,6 +55,9 @@ type App struct {
 	binDirs        []string                                                                              // test seam; nil means cliDirs' defaults
 	notice         time.Duration                                                                         // Desktop switch notice; New sets engine.DesktopNotice, tests leave 0
 	version        string                                                                                // the running build, like "v1.2.3"; "dev" never updates
+
+	quit     context.Context // guarded by busy: done once baton is quitting; nil outside the daemon
+	prunedAt time.Time       // last pruneOld; only RunDaemon, then the poll goroutine, touch it
 
 	updateTransport http.RoundTripper // test seam; nil means http.DefaultTransport
 	appPath         string            // test seam; "" means the bundle this process runs from

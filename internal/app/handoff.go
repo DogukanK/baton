@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
@@ -22,6 +23,7 @@ const (
 	handoffListSize = 15
 	handoffBudget   = 150_000
 	chatCacheTTL    = 2 * time.Minute
+	chatListTimeout = 10 * time.Second
 )
 
 const notifyDedup = 10 * time.Minute
@@ -125,6 +127,8 @@ func (a *App) fetchChats(ctx context.Context, from state.AccountKey) ([]chats.Co
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, chatListTimeout) // from here: a Keychain prompt may have taken a while
+	defer cancel()
 	return c.Recent(ctx, handoffListSize)
 }
 
@@ -168,10 +172,35 @@ func (a *App) Handoff(ctx context.Context, from state.AccountKey, uuid string) e
 	return nil
 }
 
-func pbcopy(text string) error {
+func pbcopy(text string) error { return pbcopyCmd(text).Run() }
+
+// pbcopyCmd names a UTF-8 locale: pbcopy reads its input in the locale's encoding, and launchd gives baton none.
+func pbcopyCmd(text string) *exec.Cmd {
 	cmd := exec.Command("/usr/bin/pbcopy")
+	cmd.Env = append(os.Environ(), "LC_ALL=en_US.UTF-8")
 	cmd.Stdin = strings.NewReader(text)
-	return cmd.Run()
+	return cmd
+}
+
+const handoffKeep = 30 * 24 * time.Hour
+
+// pruneHandoffs removes the transcripts Handoff wrote more than 30 days before now.
+func pruneHandoffs(now time.Time) error {
+	dir := filepath.Join(paths.Home(), "handoff")
+	ents, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, e := range ents {
+		if fi, err := e.Info(); err == nil && fi.Mode().IsRegular() && now.Sub(fi.ModTime()) > handoffKeep {
+			errs = append(errs, os.Remove(filepath.Join(dir, e.Name())))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // chatHandoffOn reports the chat handoff setting; unreadable settings count as off.
