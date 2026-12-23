@@ -175,6 +175,16 @@ func (a *App) loop(ctx context.Context, refresh func()) {
 		if err := a.Work(func() error { return a.Tick(ctx) }); err != nil && ctx.Err() == nil {
 			a.logf("tick: %v", err)
 		}
+		if err := a.Work(func() error { return a.askKeepSessions(ctx, refresh) }); ctx.Err() == nil {
+			msg := ""
+			if err != nil {
+				msg = err.Error()
+			}
+			if msg != "" && msg != a.keepErr {
+				a.logf("keep open sessions going: %s", msg)
+			}
+			a.keepErr = msg
+		}
 		a.ticking.Unlock()
 		if ctx.Err() == nil {
 			a.pruneOld()
