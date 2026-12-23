@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -85,6 +86,9 @@ func (a *App) RunDaemon(ctx context.Context, fe Frontend) error {
 	fe.Run(ctx)
 	cancel()
 	<-done // a switch in progress finishes before the process exits
+	if err := a.saveAllUnsaved(); err != nil {
+		a.logf("quit: %v", err)
+	}
 	a.logf("daemon stopped")
 	return nil
 }
@@ -171,13 +175,16 @@ func (a *App) Tick(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	now := a.clock()
+	now := a.clock().Round(0) // wall clock only: the monotonic one stands still while the Mac sleeps, and waits must not
 	results := make([]pollResult, len(accts))
 	sem := make(chan struct{}, pollConcurrency)
 	var wg sync.WaitGroup
 	for i, x := range accts {
 		active := st.ActiveCode != nil && *st.ActiveCode == x.Key
-		if (x.Disabled && !active) || !x.HasCode { // the active account is read even if disabled: it may need leaving
+		// The active account is read even if disabled: it may need leaving. So is the one Desktop is on while an
+		// automatic Desktop switch waits for it to run out.
+		leaving := st.PendingDesktop != nil && !st.PendingManual && st.ActiveDesktop != nil && *st.ActiveDesktop == x.Key
+		if (x.Disabled && !active && !leaving) || !x.HasCode {
 			continue
 		}
 		if !a.due(x.Key, us[x.Key], active, now) {
@@ -454,6 +461,9 @@ func (a *App) due(k state.AccountKey, u state.Usage, active bool, now time.Time)
 	if !ok {
 		f.at = u.FetchedAt
 	}
+	if now.Before(f.at) { // the clock moved back: these times say nothing any more
+		return true
+	}
 	every := usageEvery
 	if active && ((u.FiveHour != nil && u.FiveHour.Pct >= hotPct) || (u.SevenDay != nil && u.SevenDay.Pct >= hotPct)) {
 		every = hotEvery
@@ -648,6 +658,35 @@ func (a *App) saveUnsavedLocked(k state.AccountKey) error {
 	return nil
 }
 
+// saveAllUnsaved retries every pending save before this process ends and the logins it holds in memory are gone. An
+// account removed meanwhile is dropped, so its login doesn't come back.
+func (a *App) saveAllUnsaved() error {
+	a.mu.Lock()
+	keys := slices.Collect(maps.Keys(a.unsaved))
+	a.mu.Unlock()
+	if len(keys) == 0 {
+		return nil
+	}
+	unlock, err := a.Store.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	accts, err := a.Store.Accounts()
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, k := range keys {
+		if !slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key == k }) {
+			a.forgetUnsaved(k)
+		} else if err := a.saveUnsavedLocked(k); err != nil {
+			errs = append(errs, fmt.Errorf("account %s: %w", k.AccountUUID, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func (a *App) forgetUnsaved(keys ...state.AccountKey) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -672,7 +711,8 @@ func hasUnsaved(k state.AccountKey) bool { _, err := os.Stat(unsavedMarker(k)); 
 
 // saveReadings merges poll results into usage and accounts under the store lock, re-reading both first so a
 // concurrent CLI change survives. A failed reading keeps the last numbers and FetchedAt (the last good
-// reading); a 429 does not even record the error while that reading is younger than staleAfter.
+// reading); a 429 does not even record the error while that reading is younger than staleAfter, unless it replaces
+// a login error: the login works again by then.
 // It returns the accounts that just became unhealthy.
 func (a *App) saveReadings(rs []pollResult, now time.Time) (sick []state.AccountKey, err error) {
 	unlock, err := a.Store.Lock()
@@ -697,15 +737,18 @@ func (a *App) saveReadings(rs []pollResult, now time.Time) (sick []state.Account
 		case r.keep:
 		case r.err != nil:
 			u := us[r.key]
-			if _, limited := errors.AsType[oauth.RateLimitedError](r.err); limited && now.Sub(u.FetchedAt) < staleAfter {
+			if _, limited := errors.AsType[oauth.RateLimitedError](r.err); limited && (u.Err == "" || u.ReadFailed) && now.Sub(u.FetchedAt) < staleAfter {
 				break
 			}
 			u.Err, u.ReadFailed = r.err.Error(), r.readErr
 			us[r.key] = u
 		default:
 			nu := r.usage
-			if old := us[r.key]; now.Before(old.HitUntil) {
-				nu.HitUntil = old.HitUntil // a fresh reading under 100% doesn't undo a limit Claude Code just hit
+			// A fresh reading under 100% doesn't undo a limit Claude Code just hit. A mark further ahead than LimitHit
+			// ever sets one was made while the clock was wrong. The clock is read here, not when the tick began, since
+			// the limit may have been hit in between.
+			if left := us[r.key].HitUntil.Sub(a.clock()); left > 0 && left <= staleAfter {
+				nu.HitUntil = us[r.key].HitUntil
 			}
 			us[r.key] = nu
 		}
