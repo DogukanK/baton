@@ -91,6 +91,7 @@ var errMovedMeanwhile = errors.New("Claude Code was switched meanwhile")
 // where auto saw it, and its Desktop switch waits for Desktop's account to run out.
 func (a *App) switchCode(ctx context.Context, to state.AccountKey, auto *autoFrom) error {
 	a.learnLogin(ctx, true)
+	a.settleSpares(ctx, to)
 	unlock, err := a.Store.Lock()
 	if err != nil {
 		return err

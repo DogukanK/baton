@@ -301,10 +301,10 @@ func (a *App) learnLogin(ctx context.Context, switching bool) {
 	if err != nil || !slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key == k }) || hasUnsaved(k) {
 		return
 	}
-	if saved, err := codeauth.Load(a.KC, k); err == nil && saved.ExpiresAt > c.ExpiresAt {
-		return // an old login put back: the saved one is newer
+	if saved, err := codeauth.Load(a.KC, k); err == nil && codeauth.Newer(saved, c) {
+		return // an old login put back: the saved one is newer. A switch away keeps both.
 	}
-	if err := codeauth.SaveTo(a.KC, k, c); err != nil { // the next tick tries again
+	if err := codeauth.Keep(a.KC, k, c); err != nil { // the next tick tries again
 		a.logf("account %s: save Claude Code's login: %v", k.AccountUUID, err)
 	}
 }
@@ -645,13 +645,30 @@ func (a *App) freshToken(ctx context.Context, k state.AccountKey, mayRefresh boo
 	return a.refreshToken(ctx, k, mayRefresh, false)
 }
 
+// settleSpares finds out which of k's logins works before a switch installs one, when baton holds more than one. If it
+// can't, the switch goes on with the saved one and the spares stay.
+func (a *App) settleSpares(ctx context.Context, k state.AccountKey) {
+	if spares, err := codeauth.Spares(a.KC, k); err != nil || len(spares) == 0 || hasUnsaved(k) {
+		return
+	}
+	if _, err := a.refreshToken(ctx, k, true, false); err != nil {
+		a.logf("account %s: check which of its logins works: %v", k.AccountUUID, err)
+	}
+}
+
 // refreshToken is freshToken; force refreshes a token that hasn't reached its expiry, for one the API rejected.
+// An account with spare logins (codeauth.Keep) is refreshed at once too, to find out which of them works: the saved
+// one goes first, and the first the server accepts is saved. While none is, all of them stay.
 func (a *App) refreshToken(ctx context.Context, k state.AccountKey, mayRefresh, force bool) (access string, err error) {
 	if err := a.saveUnsaved(k); err != nil {
 		return "", err // never refresh from the Keychain copy: its refresh token was already rotated away
 	}
 	cr, err := codeauth.Load(a.KC, k)
-	if err != nil || (!force && !oauth.NeedsRefresh(cr, a.clock())) {
+	if err != nil {
+		return "", err
+	}
+	spares, err := codeauth.Spares(a.KC, k)
+	if err != nil || (!force && len(spares) == 0 && !oauth.NeedsRefresh(cr, a.clock())) {
 		return cr.AccessToken, err
 	}
 	if !mayRefresh {
@@ -673,14 +690,20 @@ func (a *App) refreshToken(ctx context.Context, k state.AccountKey, mayRefresh, 
 	if cr, err = codeauth.Load(a.KC, k); err != nil { // a switch may have saved a newer one
 		return "", err
 	}
-	if !force && !oauth.NeedsRefresh(cr, a.clock()) {
+	if spares, err = codeauth.Spares(a.KC, k); err != nil {
+		return "", err
+	}
+	if !force && len(spares) == 0 && !oauth.NeedsRefresh(cr, a.clock()) {
 		return cr.AccessToken, nil
+	}
+	held := func(rt string) bool {
+		return rt != "" && (rt == cr.RefreshToken || slices.ContainsFunc(spares, func(c oauth.Creds) bool { return c.RefreshToken == rt }))
 	}
 	// Safety net for a stale ActiveCode: Claude Code live on k holds k's refresh token, so never rotate it.
 	// Logged out (no credential) is safe to refresh; any other read failure is not.
 	switch live, err := codeauth.ReadLive(a.KC); {
 	case errors.Is(err, keychain.ErrNotFound):
-	case live.Key == k, a.owner(live.Creds) == k, live.Creds.RefreshToken != "" && live.Creds.RefreshToken == cr.RefreshToken:
+	case live.Key == k, a.owner(live.Creds) == k, held(live.Creds.RefreshToken):
 		// The second test catches a switch cut off between the Keychain write and ~/.claude.json: the Keychain
 		// already holds k's token while ~/.claude.json still names the old account (ErrForeignLogin). The one before
 		// it, k's login that learnLogin couldn't save yet.
@@ -696,11 +719,21 @@ func (a *App) refreshToken(ctx context.Context, k state.AccountKey, mayRefresh, 
 	}
 	// Quitting must not drop a rotated token between the refresh and the save; the HTTP timeout still bounds this.
 	nc, err := a.Client.Refresh(context.WithoutCancel(ctx), cr)
+	for i := len(spares) - 1; i >= 0 && errors.Is(err, oauth.ErrRefreshDead) && ctx.Err() == nil; i-- {
+		if nc, err = a.Client.Refresh(context.WithoutCancel(ctx), spares[i]); err == nil {
+			a.logf("account %s: its saved login no longer works, a later one baton kept does", k.AccountUUID)
+		}
+	}
 	if err != nil {
 		return "", err
 	}
 	if err := codeauth.SaveTo(a.KC, k, nc); err == nil {
 		clearUnsaved(k) // a marker left by an earlier daemon is out of date now
+		if len(spares) > 0 {
+			if err := codeauth.DropSpares(a.KC, k); err != nil { // the next refresh tries again
+				a.logf("account %s: delete its spare logins: %v", k.AccountUUID, err)
+			}
+		}
 	} else {
 		a.mu.Lock()
 		if a.unsaved == nil {
@@ -731,7 +764,7 @@ func (a *App) saveUnsaved(k state.AccountKey) error {
 }
 
 // saveUnsavedLocked is saveUnsaved for callers holding the store lock. A Keychain item newer than the pending
-// login (a switch saved a later one) wins, and the pending login is dropped.
+// login (a switch saved a later one) wins, and the pending login becomes a spare.
 func (a *App) saveUnsavedLocked(k state.AccountKey) error {
 	a.mu.Lock()
 	cr, ok := a.unsaved[k]
@@ -739,12 +772,10 @@ func (a *App) saveUnsavedLocked(k state.AccountKey) error {
 	if !ok {
 		return nil
 	}
-	if cur, err := codeauth.Load(a.KC, k); err != nil || cur.ExpiresAt <= cr.ExpiresAt {
-		if err := codeauth.SaveTo(a.KC, k, cr); err != nil {
-			return fmt.Errorf("save refreshed login: %w", err)
-		}
-		a.logf("account %s: refreshed login saved", k.AccountUUID)
+	if err := codeauth.Keep(a.KC, k, cr); err != nil {
+		return fmt.Errorf("save refreshed login: %w", err)
 	}
+	a.logf("account %s: refreshed login saved", k.AccountUUID)
 	a.forgetUnsaved(k)
 	return nil
 }

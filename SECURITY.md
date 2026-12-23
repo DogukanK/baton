@@ -34,7 +34,7 @@ What's in scope, so you know where to look:
 
 | Data | Where it lives | Who can read it |
 |---|---|---|
-| Claude Code OAuth tokens, one per saved account | login Keychain, service `baton` | your user, through `/usr/bin/security` |
+| Claude Code OAuth tokens, one per saved account, and a second one while baton can't tell which still works | login Keychain, service `baton` | your user, through `/usr/bin/security` |
 | Claude Desktop login snapshots (cookies, local storage) | `~/.baton/desktop/<account>/`, mode 0700 | your user |
 | Backup of the Claude Code login taken on the first `baton add` | login Keychain, service `baton`, item `backup:<time>` | your user, through `/usr/bin/security` |
 | Backups of Claude Desktop's login (cookies, local storage): one on the first `baton add`, and one before baton replaces a Desktop login it has no snapshot of | `~/.baton/backups/<time>/desktop/` and `~/.baton/backups/<time>-unsaved-<account>/`. Unsaved ones are deleted after 30 days | your user |

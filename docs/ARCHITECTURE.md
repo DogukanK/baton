@@ -30,7 +30,7 @@ Everything lives in `~/.baton/` (mode 0700). Secrets live in the Keychain, never
 - `settings.json`: threshold, poll interval, idle time, and chat handoff, auto-continue and auto-update on or off
 - `desktop/<account uuid>/`: that account's saved Desktop login
 - `backups/`: the first `baton add` saves Claude Code's login in the Keychain as `backup:<time>` and copies Desktop's login to `backups/<time>/desktop`. A Desktop login baton can't file under an account is copied to `backups/<time>-unsaved-<account uuid>` before a switch replaces it; those copies are kept 30 days
-- Keychain, service `baton`, account `<account uuid>:<org uuid>:code`: that account's Claude Code token
+- Keychain, service `baton`, account `<account uuid>:<org uuid>:code`: that account's Claude Code token. `<same>-spare` holds other logins of that account while baton can't tell which one works
 
 An account is the pair of account id and org id, because limits are per subscription and one login can sit in several orgs.
 
@@ -46,6 +46,8 @@ Every write goes to a temp file and is renamed into place. The first time baton 
 ### Whose login is it
 
 A saved login must never be overwritten with another account's, so baton checks who Claude Code's Keychain login belongs to before it saves it anywhere. The ids in the login decide. Some Claude Code versions write none; baton then looks for the saved account with the same refresh token, and asks the profile endpoint whose it is when Claude Code has replaced that token. If the answer is an account baton has no login for while `~/.claude.json` names a saved one, it refuses to switch until you log in again. If `~/.claude.json` names a different account, an older Claude Code process wrote its old state back. baton then goes by the Keychain login, puts `~/.claude.json` in step with it, and follows Claude Code to that account. The daemon does this once the mismatch has lasted a tick, `baton switch` right away.
+
+An old login can also come back for the same account, so baton doesn't replace a saved login with one that expires sooner. Expiry times are wrong when the Mac's clock was, and then the login that looks older can be the only one whose refresh token still works. So when Claude Code's login looks older than the saved one, baton keeps both, the second as a spare. The next poll of that account once Claude Code has left it, or a switch back before that, refreshes the saved one, then the spares, and saves the first the server accepts; only then are the spares deleted.
 
 ## Chat handoff
 

@@ -186,7 +186,7 @@ func (a *App) newerInBaton(ctx context.Context) (state.Account, bool) {
 		return state.Account{}, false
 	}
 	saved, err := codeauth.Load(a.KC, live.Key)
-	return accts[i], err == nil && saved.ExpiresAt >= live.Creds.ExpiresAt
+	return accts[i], err == nil && (saved.ExpiresAt == live.Creds.ExpiresAt || codeauth.Newer(saved, live.Creds))
 }
 
 // keepAlias carries claude-swap's alias over when the baton account has none. It is cosmetic: an alias
