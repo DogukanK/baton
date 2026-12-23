@@ -39,10 +39,11 @@ const usage = `usage: baton [--json] <command>
   switch [n|email|alias] [--now]
                             move Code now and Desktop when safe (no account: the one with the most room;
                             --now: restart Desktop now)
-  config [threshold <20-100> | strategy best|order | autoswitch on|off | handoff on|off | autocontinue on|off | autoupdate on|off]
+  config [threshold <20-100> | strategy best|order | autoswitch on|off | handoff on|off | sessions on|off | autocontinue on|off | autoupdate on|off]
                             show settings; set the usage % at which auto-switch moves on, whether it
                             picks the account with the most room (best) or the next one in order (order),
-                            and turn auto-switch, chat handoff, auto-continue or auto-update on or off
+                            and turn auto-switch, chat handoff, keeping open sessions going,
+                            auto-continue or auto-update on or off
   order <account>...        renumber accounts: the ones named first, in that order
   daemon                    run the menu bar app and auto-switch loop
   doctor                    check that everything baton relies on looks right
@@ -112,10 +113,10 @@ func showConfig(a *app.App, jsonOut bool) error {
 		return err
 	}
 	if jsonOut {
-		return emit(map[string]any{"threshold": set.ThresholdPct, "strategy": set.Strategy, "autoSwitch": st.AutoSwitch, "chatHandoff": set.ChatHandoff, "autoContinue": set.AutoContinue, "autoUpdate": set.AutoUpdate})
+		return emit(map[string]any{"threshold": set.ThresholdPct, "strategy": set.Strategy, "autoSwitch": st.AutoSwitch, "chatHandoff": set.ChatHandoff, "keepSessions": set.KeepSessions, "autoContinue": set.AutoContinue, "autoUpdate": set.AutoUpdate})
 	}
-	fmt.Printf("threshold     %.0f%%\nstrategy      %s\nauto-switch   %s\nchat handoff  %s\nauto-continue %s\nauto-update   %s\n",
-		set.ThresholdPct, set.Strategy, onOff(st.AutoSwitch), onOff(set.ChatHandoff), onOff(set.AutoContinue), onOff(set.AutoUpdate))
+	fmt.Printf("threshold     %.0f%%\nstrategy      %s\nauto-switch   %s\nchat handoff  %s\nkeep sessions %s\nauto-continue %s\nauto-update   %s\n",
+		set.ThresholdPct, set.Strategy, onOff(st.AutoSwitch), onOff(set.ChatHandoff), onOff(set.KeepSessions), onOff(set.AutoContinue), onOff(set.AutoUpdate))
 	return nil
 }
 
@@ -214,7 +215,7 @@ func run(args []string, jsonOut bool) error {
 				fmt.Println("Auto-switch now picks the account with the most room.")
 			}
 			return nil
-		case len(rest) == 2 && (rest[0] == "autoswitch" || rest[0] == "handoff" || rest[0] == "autocontinue" || rest[0] == "autoupdate"):
+		case len(rest) == 2 && (rest[0] == "autoswitch" || rest[0] == "handoff" || rest[0] == "sessions" || rest[0] == "autocontinue" || rest[0] == "autoupdate"):
 			on, err := parseOnOff(rest[1])
 			if err != nil {
 				return err
@@ -224,6 +225,8 @@ func run(args []string, jsonOut bool) error {
 				err = a.SetAutoSwitch(on)
 			case "handoff":
 				err = a.SetChatHandoff(on)
+			case "sessions":
+				err = a.SetKeepSessions(on)
 			case "autoupdate":
 				err = a.SetAutoUpdate(on)
 			default:
@@ -235,7 +238,7 @@ func run(args []string, jsonOut bool) error {
 			if jsonOut {
 				return showConfig(a, true)
 			}
-			name := map[string]string{"autoswitch": "Auto-switch", "handoff": "Chat handoff", "autocontinue": "Auto-continue", "autoupdate": "Auto-update"}[rest[0]]
+			name := map[string]string{"autoswitch": "Auto-switch", "handoff": "Chat handoff", "sessions": "Keep open sessions going", "autocontinue": "Auto-continue", "autoupdate": "Auto-update"}[rest[0]]
 			fmt.Printf("%s is now %s.\n", name, onOff(on))
 			return nil
 		case len(rest) == 2 && rest[0] == "threshold":
@@ -252,7 +255,7 @@ func run(args []string, jsonOut bool) error {
 			fmt.Printf("Auto-switch now moves on at %.0f%%.\n", pct)
 			return nil
 		}
-		return usageErr("config takes: threshold <20-100>, strategy best|order, autoswitch on|off, handoff on|off, autocontinue on|off or autoupdate on|off")
+		return usageErr("config takes: threshold <20-100>, strategy best|order, autoswitch on|off, handoff on|off, sessions on|off, autocontinue on|off or autoupdate on|off")
 	case "switch":
 		a.LogToFile() // the switch and its hook scripts show up in baton.log
 		return switchCmd(a, rest, jsonOut)

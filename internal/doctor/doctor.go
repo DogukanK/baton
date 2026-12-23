@@ -226,11 +226,14 @@ func others(env Env) Check {
 	return Check{Name: "Other switchers", OK: true}
 }
 
+// AccountDialogEnv set to 1 turns off the question accountDialog looks for.
+const AccountDialogEnv = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+
 // accountDialog checks whether Claude Code's "This session belongs to another account" question is turned off. Claude
 // Code 2.1.339 and later stops an open session with it after every switch. Warn only: whether an account may see
 // the conversation the other one started is the user's choice.
 func accountDialog(env Env) Check {
-	const name = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+	const name = AccountDialogEnv
 	c := Check{Name: "Claude Code account question", Warn: true}
 	var set struct {
 		Env map[string]any `json:"env"`
@@ -250,7 +253,7 @@ func accountDialog(env Env) Check {
 	if v == "1" || v == "true" {
 		return Check{Name: c.Name, OK: true}
 	}
-	c.Detail = "after a switch Claude Code stops open sessions to ask about the other account; " + name + "=1 turns that off, see the README"
+	c.Detail = "after a switch Claude Code stops open sessions to ask about the other account; baton config sessions on turns that off"
 	return c
 }
 
