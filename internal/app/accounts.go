@@ -224,6 +224,12 @@ func shown(u state.Usage, now time.Time) state.Usage {
 			*w = &state.Window{Pct: 0, ResetsAt: (*w).ResetsAt}
 		}
 	}
+	u.Models = slices.Clone(u.Models)
+	for i, m := range u.Models {
+		if !m.ResetsAt.IsZero() && !m.ResetsAt.After(now) {
+			u.Models[i].Pct = 0
+		}
+	}
 	return u
 }
 
@@ -352,23 +358,47 @@ func FormatRow(r Row, now time.Time) string {
 	return line
 }
 
-// windowLabels renders u's 5h and 7d windows with f, joined by " · "; f returning "" skips a window.
+// windowLabels renders u's 5h and 7d windows, and those of models in use, with f, joined by " · "; f returning ""
+// skips a window.
 func windowLabels(u *state.Usage, f func(name string, w *state.Window) string) string {
 	if u == nil {
 		return ""
 	}
 	var ws []string
-	for _, w := range []struct {
-		name string
-		w    *state.Window
-	}{{"5h", u.FiveHour}, {"7d", u.SevenDay}} {
-		if w.w != nil {
-			if s := f(w.name, w.w); s != "" {
+	add := func(name string, w *state.Window) {
+		if w != nil {
+			if s := f(name, w); s != "" {
 				ws = append(ws, s)
 			}
 		}
 	}
+	add("5h", u.FiveHour)
+	add("7d", u.SevenDay)
+	for _, m := range u.Models {
+		if m.Pct > 0 || u.SevenDay == nil {
+			add(m.Name, &m.Window)
+		}
+	}
 	return strings.Join(ws, " · ")
+}
+
+// mainWindow is the one window shown where there is room for one: the 5h one, or for an account without it the 7d one,
+// else its fullest model's. w is nil when there is none.
+func mainWindow(u *state.Usage) (name string, w *state.Window) {
+	switch {
+	case u == nil:
+		return "", nil
+	case u.FiveHour != nil:
+		return "5h", u.FiveHour
+	case u.SevenDay != nil:
+		return "7d", u.SevenDay
+	}
+	for _, m := range u.Models {
+		if w == nil || m.Pct > w.Pct {
+			name, w = m.Name, &m.Window
+		}
+	}
+	return name, w
 }
 
 func countdown(d time.Duration) string {

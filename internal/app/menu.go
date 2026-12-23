@@ -135,7 +135,7 @@ func (a *App) AddedText(x state.Account) string {
 	return "Added " + name + ". To add another, log in to Claude Code with it, then pick Add again."
 }
 
-// MenuTitle is the menu bar text: the active account and its 5h usage, "baton" when none is active,
+// MenuTitle is the menu bar text: the active account and its 5h usage (see mainWindow), "baton" when none is active,
 // and "" when there are no accounts (the icon shows instead).
 func MenuTitle(rows []Row) string {
 	if len(rows) == 0 {
@@ -145,8 +145,12 @@ func MenuTitle(rows []Row) string {
 		if !r.Active {
 			continue
 		}
-		if r.Usage != nil && r.Usage.FiveHour != nil {
-			return RowName(r) + " " + pctLabel(r.Usage.FiveHour.Pct)
+		switch name, w := mainWindow(r.Usage); {
+		case w == nil:
+		case name == "5h":
+			return RowName(r) + " " + pctLabel(w.Pct)
+		default:
+			return RowName(r) + " " + name + " " + pctLabel(w.Pct)
 		}
 		return RowName(r)
 	}
@@ -171,8 +175,8 @@ func StatusLine(rows []Row) string {
 		if !r.Active {
 			continue
 		}
-		if r.Usage != nil && r.Usage.FiveHour != nil {
-			return "baton: " + RowName(r) + " 5h " + pctLabel(r.Usage.FiveHour.Pct)
+		if name, w := mainWindow(r.Usage); w != nil {
+			return "baton: " + RowName(r) + " " + name + " " + pctLabel(w.Pct)
 		}
 		return "baton: " + RowName(r)
 	}

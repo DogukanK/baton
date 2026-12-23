@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestUseStdinBoundary(t *testing.T) {
@@ -67,5 +69,19 @@ func TestLiveSystemSetRestoresOnBadWrite(t *testing.T) {
 	}
 	if _, err := kc.Get(svc, acct); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("bad new item left behind: %v", err)
+	}
+}
+
+// A Keychain prompt nobody answers must not hang baton.
+func TestSecurityTimesOut(t *testing.T) {
+	stub := filepath.Join(t.TempDir(), "security")
+	os.WriteFile(stub, []byte("#!/bin/sh\nexec sleep 30\n"), 0o700)
+	oldSec, oldLimit := security, limit
+	t.Cleanup(func() { security, limit = oldSec, oldLimit })
+	security, limit = stub, 200*time.Millisecond
+	start := time.Now()
+	_, err := System().Get("s", "a")
+	if err == nil || errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), errTimeout.Error()) || time.Since(start) > 10*time.Second {
+		t.Fatalf("%v after %v", err, time.Since(start))
 	}
 }

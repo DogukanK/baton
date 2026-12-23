@@ -93,7 +93,7 @@ macOS asks for Keychain access twice, for **Claude Code-credentials** and **Clau
 | **Running work** | sessions pick up the new account within about 30 s, once [Claude Code's question](#keep-open-sessions-going) is off | Code tab sessions are copied to every account |
 | **Chats** | `claude --resume` finds every session on any account | Chat history stays per account. Optional handoff copies a chat over |
 
-**When it switches.** Every 3 minutes baton reads each account's 5-hour and 7-day usage, and every minute for the active account once it is at 80%. When the active account reaches the switch point (95% by default), it moves to the account with the most room. If Claude Code hits a limit first, its `StopFailure` hook tells baton at once.
+**When it switches.** Every 3 minutes baton reads each account's 5-hour and 7-day usage, and every minute for the active account once it is at 80%. When the active account reaches the switch point (95% by default), it moves to the account with the most room. Accounts where a single model's weekly limit (like Fable's) is used up come last, but its number alone doesn't make baton leave an account: your other models still work there. If Claude Code hits a limit first, its `StopFailure` hook tells baton at once.
 
 **Before it switches,** at 10 points under the switch point, baton tells you where it will go. **When everything is full,** it tells you once, with the earliest reset time, and again when an account has room. A Claude Code session that stopped at the limit goes on when you send it any message. Turn on [auto-continue](#auto-continue-optional) and it goes on by itself once baton has switched.
 

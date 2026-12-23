@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/DogukanK/baton/internal/keychain"
+	"github.com/DogukanK/baton/internal/state"
 )
 
 func newClient(h http.Handler) (*Client, *httptest.Server) {
@@ -106,7 +107,7 @@ func TestNewDefaultsAndNilHTTP(t *testing.T) {
 	if c.TokenURL != DefaultTokenURL || c.APIBase != DefaultAPIBase || c.HTTP.Timeout != 30*time.Second {
 		t.Fatalf("%+v", c)
 	}
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{}`)) }))
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"five_hour":{"utilization":1}}`)) }))
 	defer s.Close()
 	if _, err := (&Client{APIBase: s.URL}).Usage(context.Background(), "t"); err != nil {
 		t.Fatal(err)
@@ -302,5 +303,44 @@ func TestRetryAfterIsCapped(t *testing.T) {
 		if got := retryAfter(v, now); got != want {
 			t.Errorf("retryAfter(%q) = %v, want %v", v, got, want)
 		}
+	}
+}
+
+func usageOf(t *testing.T, body string) (state.Usage, error) {
+	t.Helper()
+	c, s := newClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(body)) }))
+	defer s.Close()
+	return c.Usage(context.Background(), "t")
+}
+
+// An answer without numbers is a failed reading, never 0%; a window the account doesn't have is fine.
+func TestUsageWithoutNumbers(t *testing.T) {
+	for _, body := range []string{`{}`, `null`, `{"five_hour":null}`, `{"five_hour":{},"seven_day":{"utilization":null}}`} {
+		if u, err := usageOf(t, body); !errors.Is(err, errNoNumbers) {
+			t.Errorf("%s: %+v, %v", body, u, err)
+		}
+	}
+	if u, err := usageOf(t, `{"five_hour":null,"seven_day":null,"limits":[]}`); err != nil || u.FiveHour != nil || u.FiveHourUnknown {
+		t.Errorf("no limits at all: %+v, %v", u, err)
+	}
+	// one number missing doesn't hide the other
+	if u, err := usageOf(t, `{"five_hour":{"utilization":100},"seven_day":{"utilization":null}}`); err != nil || !u.Limited || !u.SevenDayUnknown || u.FiveHourUnknown {
+		t.Errorf("no 7d number: %+v, %v", u, err)
+	}
+	if u, err := usageOf(t, `{"five_hour":null,"seven_day":{"utilization":0}}`); err != nil || u.FiveHour != nil || u.SevenDay == nil {
+		t.Errorf("no 5h window: %+v, %v", u, err)
+	}
+}
+
+func TestUsageModelLimits(t *testing.T) {
+	u, err := usageOf(t, `{"five_hour":{"utilization":41},"seven_day":null,"limits":[
+		{"kind":"session","percent":41,"scope":null},
+		{"kind":"weekly_scoped","percent":100,"resets_at":"2026-12-06T10:00:00Z","scope":{"model":{"display_name":"Fable"}}},
+		{"kind":"weekly_scoped","percent":null,"scope":{"model":{"display_name":"X"}}}, 7, {"kind":"weekly_scoped","percent":"9","scope":[]}]}`)
+	if err != nil || len(u.Models) != 1 || u.Models[0].Name != "Fable" || u.Models[0].Pct != 100 || u.Models[0].ResetsAt.IsZero() || u.Limited {
+		t.Fatalf("%+v, %v", u, err)
+	}
+	if u, err := usageOf(t, `{"five_hour":{"utilization":4},"limits":{"changed":true}}`); err != nil || u.FiveHour.Pct != 4 {
+		t.Fatalf("unknown limits: %+v, %v", u, err)
 	}
 }

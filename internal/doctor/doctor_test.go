@@ -317,3 +317,15 @@ func TestClaudeHooks(t *testing.T) {
 		t.Fatalf("quoted path in settings.local.json: %+v", c)
 	}
 }
+
+func TestPlaintextLogin(t *testing.T) {
+	for body, ok := range map[string]bool{"": true, `{"mcpOAuth":{}}`: true, `{"claudeAiOauth":{"accessToken":"secret"}}`: false} {
+		env := Env{ClaudeHome: t.TempDir()}
+		if body != "" {
+			os.WriteFile(filepath.Join(env.ClaudeHome, ".credentials.json"), []byte(body), 0o600)
+		}
+		if c := plaintextLogin(env); c.OK != ok || c.Warn == ok || strings.Contains(c.Detail, "secret") {
+			t.Errorf("%q: %+v", body, c)
+		}
+	}
+}

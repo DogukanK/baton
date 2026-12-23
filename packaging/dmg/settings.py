@@ -19,4 +19,4 @@ show_pathbar = False
 show_sidebar = False
 default_view = "icon-view"
 icon_locations = {os.path.basename(app): (170, 190), "Applications": (490, 190)}
-hide_extensions = [os.path.basename(app)]
+# no hide_extensions: it puts Finder info on baton.app, which codesign --strict rejects
