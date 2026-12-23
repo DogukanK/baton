@@ -353,3 +353,32 @@ func TestDecideIgnoresALastSwitchFarAhead(t *testing.T) {
 		t.Fatal("switched inside cooldown")
 	}
 }
+
+// One model's full weekly limit puts an account last, whatever the strategy, but doesn't rule it out, and is no
+// reason to leave it.
+func TestAFullModelLimitComesLast(t *testing.T) {
+	now := time.Now()
+	full := func(reset time.Time) state.Usage {
+		u := use(1, 1, now.Add(time.Hour))
+		u.Models = []state.Model{{Name: "Fable", Window: state.Window{Pct: 100, ResetsAt: reset}}}
+		return u
+	}
+	accts := []state.Account{{Slot: 1, Key: kA}, {Slot: 2, Key: kB}, {Slot: 3, Key: kC}}
+	us := map[state.AccountKey]state.Usage{kA: use(99, 0, now.Add(time.Hour)), kB: full(now.Add(time.Hour)), kC: use(50, 50, now.Add(time.Hour))}
+	for _, s := range []string{StrategyBest, StrategyOrder} {
+		set := state.Settings{Strategy: s}
+		if k, ok := Next(accts, us, kA, 90, now, set); !ok || k != kC {
+			t.Errorf("%s: %v %v, want C", s, k, ok)
+		}
+		if k, ok := Next(accts[:2], us, kA, 90, now, set); !ok || k != kB {
+			t.Errorf("%s, no other: %v %v, want B", s, k, ok)
+		}
+		reset := map[state.AccountKey]state.Usage{kB: full(now.Add(-time.Minute)), kC: us[kC]}
+		if k, ok := Next(accts, reset, kA, 90, now, set); !ok || k != kB {
+			t.Errorf("%s, limit reset: %v %v, want B", s, k, ok)
+		}
+	}
+	if Exhausted(us[kB], state.Settings{ThresholdPct: 95}, now) {
+		t.Error("left for one model's limit")
+	}
+}

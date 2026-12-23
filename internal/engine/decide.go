@@ -3,6 +3,7 @@ package engine
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/DogukanK/baton/internal/state"
@@ -88,15 +89,38 @@ func target(a state.Account, u state.Usage, exclude state.AccountKey, limitPct f
 	return p, true
 }
 
+// modelFullPct is where a model's own weekly limit counts as used up. It doesn't follow the switch point, which is
+// about the whole account.
+const modelFullPct = 95
+
+// modelFull reports whether one model's weekly limit is used up, or nearly, at now. Other models still work.
+func modelFull(u state.Usage, now time.Time) bool {
+	return slices.ContainsFunc(u.Models, func(m state.Model) bool {
+		return m.Pct >= modelFullPct && (m.ResetsAt.IsZero() || !m.ResetsAt.Before(now))
+	})
+}
+
+// prefer runs pick over the accounts from the surest choice down: first those with room for every model, since only
+// using a model fills its limit, and within that good readings before old ones.
+func prefer(accts []state.Account, usage map[state.AccountKey]state.Usage, now time.Time, pick func(accts []state.Account, strict bool) (state.AccountKey, bool)) (state.AccountKey, bool) {
+	roomy := slices.DeleteFunc(slices.Clone(accts), func(a state.Account) bool { return modelFull(usage[a.Key], now) })
+	for _, from := range [][]state.Account{roomy, accts} {
+		for _, strict := range []bool{true, false} {
+			if k, ok := pick(from, strict); ok {
+				return k, true
+			}
+		}
+	}
+	return state.AccountKey{}, false
+}
+
 // Best picks the account target allows whose max(5h, 7d) at now is lowest; ties go to the earlier 5h reset. InOrder
 // picks by slot instead. Usage reads fail often (429s), so with no good reading to go by, an account whose last
-// numbers leave plenty of room is picked too.
+// numbers leave plenty of room is picked too. One with a model's weekly limit full is the last choice.
 func Best(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limitPct float64, now time.Time) (state.AccountKey, bool) {
-	k, ok := best(accts, usage, exclude, limitPct, now, true)
-	if !ok {
-		k, ok = best(accts, usage, exclude, limitPct, now, false)
-	}
-	return k, ok
+	return prefer(accts, usage, now, func(from []state.Account, strict bool) (state.AccountKey, bool) {
+		return best(from, usage, exclude, limitPct, now, strict)
+	})
 }
 
 func best(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limitPct float64, now time.Time, strict bool) (state.AccountKey, bool) {
@@ -127,11 +151,9 @@ func best(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude
 // and below limitPct, falling back like Best. It is the "order" strategy: use up accounts one after another, in the
 // order you set.
 func InOrder(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limitPct float64, now time.Time) (state.AccountKey, bool) {
-	k, ok := inOrder(accts, usage, exclude, limitPct, now, true)
-	if !ok {
-		k, ok = inOrder(accts, usage, exclude, limitPct, now, false)
-	}
-	return k, ok
+	return prefer(accts, usage, now, func(from []state.Account, strict bool) (state.AccountKey, bool) {
+		return inOrder(from, usage, exclude, limitPct, now, strict)
+	})
 }
 
 func inOrder(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limitPct float64, now time.Time, strict bool) (state.AccountKey, bool) {

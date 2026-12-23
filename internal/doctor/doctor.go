@@ -55,7 +55,7 @@ func Run(env Env) []Check {
 	if _, err := os.Stat(env.DesktopDir); !errors.Is(err, os.ErrNotExist) { // no Desktop, no cookie key: nothing to check
 		out = append(out, cookieKey(env))
 	}
-	return append(out, codeLogin(env), sessionsDir(env), ClaudeHooks(env), accountDialog(env), usage(env), loginItem(env), others(env))
+	return append(out, codeLogin(env), plaintextLogin(env), sessionsDir(env), ClaudeHooks(env), accountDialog(env), usage(env), loginItem(env), others(env))
 }
 
 // Desktop is the checks Desktop switching depends on: the daemon pauses Desktop switching while one fails.
@@ -150,6 +150,23 @@ func codeLogin(env Env) Check {
 			"baton puts ~/.claude.json right when the login is a saved account, otherwise run claude, then /login"}
 	}
 	return Check{Name: "Claude Code login", OK: true}
+}
+
+// plaintextLogin looks for a second Claude Code login, in the file Claude Code falls back to when it can't use the
+// Keychain. baton only switches the Keychain's, so a session reading the file would stay on that account.
+func plaintextLogin(env Env) Check {
+	c := Check{Name: "Claude Code login file", OK: true}
+	var f struct {
+		OAuth struct {
+			Access string `json:"accessToken"`
+		} `json:"claudeAiOauth"`
+	}
+	b, err := os.ReadFile(filepath.Join(env.ClaudeHome, ".credentials.json"))
+	if err != nil || json.Unmarshal(b, &f) != nil || f.OAuth.Access == "" { // it can also hold only other logins
+		return c
+	}
+	return Check{Name: c.Name, Warn: true, Detail: "~/.claude/.credentials.json holds a login too, which baton doesn't switch; " +
+		"if Claude Code stays on one account after a switch, move that file away"}
 }
 
 func sessionsDir(env Env) Check {
