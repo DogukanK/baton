@@ -51,13 +51,23 @@ type Window struct {
 	ResetsAt time.Time `json:"resetsAt"`
 }
 
+// Model is a weekly limit of one model, named as Claude shows it.
+type Model struct {
+	Name string `json:"name"`
+	Window
+}
+
 type Usage struct {
-	FiveHour  *Window   `json:"fiveHour,omitempty"`
-	SevenDay  *Window   `json:"sevenDay,omitempty"`
-	Limited   bool      `json:"limited"`
-	FetchedAt time.Time `json:"fetchedAt"`
-	HitUntil  time.Time `json:"hitUntil,omitempty"` // Claude Code reported a limit: full until then, whatever readings say
-	Err       string    `json:"err,omitempty"`
+	FiveHour *Window `json:"fiveHour,omitempty"`
+	SevenDay *Window `json:"sevenDay,omitempty"`
+	Models   []Model `json:"models,omitempty"` // weekly limits that count one model only
+	// The answer had this window without its number: the last known one still counts. Never saved
+	FiveHourUnknown bool      `json:"-"`
+	SevenDayUnknown bool      `json:"-"`
+	Limited         bool      `json:"limited"`
+	FetchedAt       time.Time `json:"fetchedAt"`
+	HitUntil        time.Time `json:"hitUntil,omitempty"` // Claude Code reported a limit: full until then, whatever readings say
+	Err             string    `json:"err,omitempty"`
 	// ReadFailed: Err came from the usage request itself (429, 5xx, offline) while the saved login worked, so the
 	// last numbers are only old, not untrustworthy
 	ReadFailed bool `json:"readFailed,omitempty"`

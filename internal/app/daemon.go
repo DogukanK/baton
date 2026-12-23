@@ -894,6 +894,13 @@ func (a *App) saveReadings(rs []pollResult, now time.Time) (sick []state.Account
 			us[r.key] = u
 		default:
 			nu := r.usage
+			if nu.FiveHourUnknown {
+				nu.FiveHour = us[r.key].FiveHour
+			}
+			if nu.SevenDayUnknown {
+				nu.SevenDay = us[r.key].SevenDay
+			}
+			nu.Limited = (nu.FiveHour != nil && nu.FiveHour.Pct >= 100) || (nu.SevenDay != nil && nu.SevenDay.Pct >= 100)
 			// A fresh reading under 100% doesn't undo a limit Claude Code just hit. A mark further ahead than LimitHit
 			// ever sets one was made while the clock was wrong. The clock is read here, not when the tick began, since
 			// the limit may have been hit in between.

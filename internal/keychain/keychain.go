@@ -3,11 +3,13 @@ package keychain
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 var ErrNotFound = errors.New("keychain item not found")
@@ -22,15 +24,29 @@ type system struct{}
 
 func System() Keychain { return system{} }
 
-// exec runs security, returning stdout; stderr is kept apart for classification only.
+// security is the tool, and limit how long one call may take: long enough to answer a Keychain prompt, but a prompt
+// nobody sees must not hold baton up for good. Vars for tests.
+var (
+	security = "/usr/bin/security"
+	limit    = 5 * time.Minute
+)
+
+var errTimeout = errors.New("no answer in time; a Keychain prompt may be waiting")
+
+// execSecurity runs security, returning stdout; stderr is kept apart for classification only.
 func execSecurity(stdin string, args ...string) (stdout, stderr []byte, err error) {
-	cmd := exec.Command("/usr/bin/security", args...)
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, security, args...)
+	cmd.WaitDelay = time.Second
 	var so, se bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &so, &se
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
-	err = cmd.Run()
+	if err = cmd.Run(); err != nil && ctx.Err() != nil {
+		err = errTimeout
+	}
 	return so.Bytes(), se.Bytes(), err
 }
 

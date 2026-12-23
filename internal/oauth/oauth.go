@@ -173,16 +173,27 @@ func (c *Client) Refresh(ctx context.Context, cr Creds) (Creds, error) {
 }
 
 type window struct {
-	Utilization float64 `json:"utilization"`
-	ResetsAt    string  `json:"resets_at"`
+	Utilization *float64 `json:"utilization"`
+	ResetsAt    string   `json:"resets_at"`
 }
 
-func (w *window) toState() *state.Window {
+// errNoNumbers: an answer without the numbers must not pass for 0%, or replace the last real reading.
+var errNoNumbers = errors.New("usage: the answer has no numbers")
+
+// toState returns nil for a window the account doesn't have; unknown means it has one, but the answer lacks its number.
+func (w *window) toState() (sw *state.Window, unknown bool) {
 	if w == nil {
-		return nil
+		return nil, false
 	}
-	t, _ := time.Parse(time.RFC3339, w.ResetsAt) // absent/bad -> zero time
-	return &state.Window{Pct: w.Utilization, ResetsAt: t}
+	if w.Utilization == nil {
+		return nil, true
+	}
+	return &state.Window{Pct: *w.Utilization, ResetsAt: resetTime(w.ResetsAt)}, false
+}
+
+func resetTime(s string) time.Time {
+	t, _ := time.Parse(time.RFC3339, s) // absent/bad -> zero time
+	return t
 }
 
 func (c *Client) Usage(ctx context.Context, access string) (state.Usage, error) {
@@ -193,13 +204,43 @@ func (c *Client) Usage(ctx context.Context, access string) (state.Usage, error) 
 	var raw struct {
 		FiveHour *window `json:"five_hour"`
 		SevenDay *window `json:"seven_day"`
+		Limits   any     `json:"limits"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return state.Usage{}, errors.New("usage: malformed response")
 	}
-	u := state.Usage{FiveHour: raw.FiveHour.toState(), SevenDay: raw.SevenDay.toState(), FetchedAt: time.Now()}
+	u := state.Usage{Models: modelLimits(raw.Limits), FetchedAt: time.Now()}
+	u.FiveHour, u.FiveHourUnknown = raw.FiveHour.toState()
+	u.SevenDay, u.SevenDayUnknown = raw.SevenDay.toState()
+	if u.FiveHour == nil && u.SevenDay == nil && len(u.Models) == 0 {
+		// An account without limits says so: both windows are there, as null
+		var keys map[string]json.RawMessage
+		_ = json.Unmarshal(b, &keys) // read above already
+		if string(keys["five_hour"]) != "null" || string(keys["seven_day"]) != "null" {
+			return state.Usage{}, errNoNumbers
+		}
+	}
 	u.Limited = (u.FiveHour != nil && u.FiveHour.Pct >= 100) || (u.SevenDay != nil && u.SevenDay.Pct >= 100)
 	return u, nil
+}
+
+// modelLimits picks the weekly limits of single models out of the answer's limits. What it doesn't know is skipped:
+// the main windows must stay readable when this newer part changes.
+func modelLimits(limits any) (out []state.Model) {
+	list, _ := limits.([]any)
+	for _, x := range list {
+		l, _ := x.(map[string]any)
+		scope, _ := l["scope"].(map[string]any)
+		model, _ := scope["model"].(map[string]any)
+		name, _ := model["display_name"].(string)
+		pct, ok := l["percent"].(float64)
+		if l["kind"] != "weekly_scoped" || name == "" || !ok {
+			continue
+		}
+		reset, _ := l["resets_at"].(string)
+		out = append(out, state.Model{Name: name, Window: state.Window{Pct: pct, ResetsAt: resetTime(reset)}})
+	}
+	return out
 }
 
 func (c *Client) Profile(ctx context.Context, access string) (email, accountUUID, orgUUID, orgName string, err error) {
