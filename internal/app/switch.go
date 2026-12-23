@@ -444,6 +444,13 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 			return false, "", err
 		}
 		in := a.restartInputs(st)
+		// Desktop's account got room back: when it runs out again the user is told again, not held to an old notice.
+		if !in.CurrentLimited && !st.NoticeSince.IsZero() {
+			if err := a.updateState(func(s *state.State) { s.NoticeSince = time.Time{} }); err != nil {
+				return false, "", err
+			}
+			st.NoticeSince = time.Time{}
+		}
 		noNotice := in
 		noNotice.Notice = 0
 		ok, _ := engine.CanRestartDesktop(noNotice, set)
