@@ -1088,3 +1088,25 @@ func TestBestTargetAgreesWithAutoSwitch(t *testing.T) {
 		t.Fatalf("BestTarget = %v %v", k, err)
 	}
 }
+
+// Times saved while the Mac's clock was a day ahead must not hold Desktop back until the clock gets there.
+func TestDesktopWaitsSavedByAWrongClockAreOver(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	tomorrow := time.Now().Add(24 * time.Hour)
+	e.a.updateState(func(s *state.State) { s.DesktopBackoffUntil, s.PostponedUntil = tomorrow, tomorrow })
+	if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
+	}
+
+	e = newSwitchEnv(t)
+	e.pendingB(t)
+	e.a.notice = 2 * time.Minute
+	e.a.updateState(func(s *state.State) { s.NoticeSince = tomorrow })
+	if _, _, err := e.a.TryDesktop(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if st := e.state(t); st.NoticeSince.IsZero() || st.NoticeSince.After(time.Now()) {
+		t.Fatalf("notice still dated %v", st.NoticeSince)
+	}
+}
