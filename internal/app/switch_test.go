@@ -1145,3 +1145,28 @@ func TestDesktopFolderGone(t *testing.T) {
 	}
 	e.wantDesktopOn(t, keyB, 0)
 }
+
+// The notice is given again when Desktop's account got room back and runs out a second time.
+func TestDesktopNoticeAgainAfterAReset(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.a.notice = 2 * time.Minute
+	e.autoPendingB(t)
+	try := func(want string) {
+		t.Helper()
+		if switched, reason, err := e.a.TryDesktop(context.Background(), false); switched || err != nil || !strings.HasPrefix(reason, want) {
+			t.Fatalf("TryDesktop = %v %q %v, want %q", switched, reason, err, want)
+		}
+	}
+	try("switching at ")
+	e.a.updateState(func(s *state.State) { s.NoticeSince = time.Now().Add(-26 * time.Hour) }) // yesterday
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 5}}})
+	e.a.idle = func() (time.Duration, error) { return 0, nil } // the reset counts while the user is at it, too
+	try("you're active")
+	e.a.idle = func() (time.Duration, error) { return time.Hour, nil }
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 100}}})
+	e.notes, e.a.notified = nil, nil
+	try("switching at ")
+	if len(e.notes) != 1 || !strings.Contains(e.notes[0], "in about 2 minutes") {
+		t.Fatalf("notes = %q", e.notes)
+	}
+}
