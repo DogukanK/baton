@@ -2,6 +2,7 @@
 package app
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"sync"
@@ -25,16 +26,20 @@ type App struct {
 	Desktop desktop.Process
 
 	mu             sync.Mutex
-	ticking        sync.Mutex  // held by each daemon tick; ImportFromMenu and InstallUpdate hold it to pause the loop
-	updating       sync.Mutex  // held by InstallUpdate: one update at a time
-	updated        atomic.Bool // an update is in place but this baton hasn't restarted into it; only the restart is left
+	ticking        sync.Mutex   // held by each daemon tick; ImportFromMenu and InstallUpdate hold it to pause the loop. Taken before busy
+	busy           sync.RWMutex // read-held by Work; RunDaemon takes it to wait for all of it. Never nested. Taken before the store lock
+	quitting       bool         // guarded by busy: the menu is gone, so Work starts nothing more
+	updating       sync.Mutex   // held by InstallUpdate: one update at a time
+	updated        atomic.Bool  // an update is in place but this baton hasn't restarted into it; only the restart is left
 	offer          *state.AccountKey
 	wantChats      bool                             // the next menu build fetches chats; set by WantChats and OfferHandoff
+	chatsLoading   bool                             // MenuChats' fetch is running
 	notified       map[string]time.Time             // last time each notification text was shown
 	logger         *log.Logger                      // set by LogToFile; nil means no log
 	unsaved        map[state.AccountKey]oauth.Creds // refreshed logins whose Keychain save failed; retried first
 	lastRecoverErr string                           // the interrupted-switch error followLive last logged, so it logs a stuck one once
 	lastLoginErr   string                           // the login-mismatch error followLive last logged, for the same reason
+	learned        learnedLogin                     // what the server said about the last login learnLogin asked about
 	loginSeen      loginPair                        // the login mismatch the previous tick saw; zero when it saw none
 	loginFixes     map[loginPair][]time.Time        // the daemon's repairs of each login mismatch in the last hour
 	autoFailAt     time.Time                        // last failed auto-switch; only the poll goroutine touches it
@@ -51,6 +56,9 @@ type App struct {
 	binDirs        []string                                                                              // test seam; nil means cliDirs' defaults
 	notice         time.Duration                                                                         // Desktop switch notice; New sets engine.DesktopNotice, tests leave 0
 	version        string                                                                                // the running build, like "v1.2.3"; "dev" never updates
+
+	quit     context.Context // guarded by busy: done once baton is quitting; nil outside the daemon
+	prunedAt time.Time       // last pruneOld; only RunDaemon, then the poll goroutine, touch it
 
 	updateTransport http.RoundTripper // test seam; nil means http.DefaultTransport
 	appPath         string            // test seam; "" means the bundle this process runs from

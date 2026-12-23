@@ -129,6 +129,31 @@ func (a *App) Install(exe string) error {
 	return nil
 }
 
+// purgeWait is how long a purge waits for a stopped daemon to finish what it is doing. launchd kills it after 20 s.
+var purgeWait = 25 * time.Second
+
+// lockForPurge waits until no daemon runs and nothing else is changing accounts, and keeps it that way until unlock:
+// a poll or switch still under way would save a login in the Keychain after the purge.
+func (a *App) lockForPurge() (unlock func(), err error) {
+	for deadline := time.Now().Add(purgeWait); ; time.Sleep(200 * time.Millisecond) {
+		daemon, ok, err := a.Store.TryLock("daemon.lock")
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			store, err := a.Store.Lock()
+			if err != nil {
+				daemon()
+				return nil, err
+			}
+			return func() { store(); daemon() }, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, errors.New("baton is still running, so nothing was deleted. Quit baton from the menu bar, then run this again.")
+		}
+	}
+}
+
 // Uninstall stops and removes the LaunchAgent. purge also deletes ~/.baton and baton's own Keychain items;
 // Claude Code's and Desktop's data are never touched.
 func (a *App) Uninstall(purge bool) error {
@@ -146,6 +171,11 @@ func (a *App) Uninstall(purge bool) error {
 	if _, err := os.Stat(filepath.Join(home, "state.json")); filepath.Base(home) != ".baton" && err != nil {
 		return fmt.Errorf("%s doesn't look like baton's folder, so it wasn't deleted", home)
 	}
+	unlock, err := a.lockForPurge()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	accts, err := a.Store.Accounts()
 	if err != nil {
 		return err
