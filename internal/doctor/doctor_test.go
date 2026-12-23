@@ -235,6 +235,30 @@ func TestDoctorNamesALoginMismatch(t *testing.T) {
 	}
 }
 
+func TestAccountDialog(t *testing.T) {
+	const name = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+	for _, c := range []struct {
+		settings, env string
+		ok            bool
+	}{
+		{"", "", false},
+		{"", "1", true},
+		{`{"env":{"` + name + `":"1"}}`, "", true},
+		{`{"env":{"` + name + `":"0"}}`, "1", false},
+		{`{"env":{"OTHER":"1"}}`, "", false},
+		{`{not json`, "1", false},
+	} {
+		env := Env{ClaudeHome: t.TempDir()}
+		t.Setenv(name, c.env)
+		if c.settings != "" {
+			os.WriteFile(filepath.Join(env.ClaudeHome, "settings.json"), []byte(c.settings), 0o600)
+		}
+		if got := accountDialog(env); got.OK != c.ok || got.Warn == c.ok {
+			t.Errorf("%q, env %q: %+v", c.settings, c.env, got)
+		}
+	}
+}
+
 func TestClaudeHooks(t *testing.T) {
 	env := Env{ClaudeHome: t.TempDir()}
 	write := func(hooks string) {
