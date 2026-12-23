@@ -5,9 +5,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +32,7 @@ func TestInstallWritesPlist(t *testing.T) {
 		"<string>" + exe + "</string>\n\t\t<string>daemon</string>",
 		"<key>RunAtLoad</key>\n\t<true/>",
 		"<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>",
+		"<key>ExitTimeOut</key>\n\t<integer>120</integer>",
 		"<key>StandardOutPath</key>\n\t<string>" + filepath.Join(paths.Home(), "baton.log") + "</string>",
 		"<key>StandardErrorPath</key>\n\t<string>" + filepath.Join(paths.Home(), "baton.log") + "</string>",
 	} {
@@ -138,5 +141,87 @@ func TestPurgeWaitsForTheDaemon(t *testing.T) {
 	}
 	if ks := e.kc.Keys(); slices.ContainsFunc(ks, func(k [2]string) bool { return k[0] == "baton" }) {
 		t.Fatalf("keychain after purge: %v", ks)
+	}
+}
+
+// Everything that waits for launchd to end baton must wait longer than launchd does, and launchd longer than a switch.
+func TestWaitsOutlastTheExitTimeout(t *testing.T) {
+	if purgeWait <= exitTimeout || exitTimeout < 3*desktopQuitTimeout {
+		t.Fatalf("purge waits %v, launchd %v, Desktop's quit %v", purgeWait, exitTimeout, desktopQuitTimeout)
+	}
+	for _, p := range []string{"../../install.sh", "../../scripts/install.sh"} {
+		m := regexp.MustCompile(`for _ in \{1\.\.(\d+)\}; do\n\t+launchctl print "\$domain/dev\.baton" [^\n]*\n\t+sleep 0\.2\n`).FindStringSubmatch(readFile(t, p))
+		if m == nil {
+			t.Fatalf("%s: no wait for the old baton", p)
+		}
+		if n, _ := strconv.Atoi(m[1]); time.Duration(n)*200*time.Millisecond <= exitTimeout {
+			t.Errorf("%s waits %s times 0.2 s, less than launchd", p, m[1])
+		}
+	}
+}
+
+// A new daemon started while the old one is still finishing a switch would end at once and stay gone.
+func TestReinstallWaitsForTheOldDaemon(t *testing.T) {
+	e := newEnv(t)
+	unlock, ok, err := e.a.Store.TryLock("daemon.lock")
+	if err != nil || !ok {
+		t.Fatal(err)
+	}
+	var gone atomic.Bool
+	early := false
+	e.a.run = func(_ string, args ...string) ([]byte, error) {
+		switch args[0] {
+		case "bootout":
+			go func() { time.Sleep(300 * time.Millisecond); gone.Store(true); unlock() }()
+			return nil, exitCode(bootoutRunning) // told to stop, still running
+		case "unload":
+			t.Error("fell back to unload for an agent that is stopping")
+		case "bootstrap":
+			early = !gone.Load()
+		}
+		return nil, nil
+	}
+	if err := e.a.Install("/usr/local/bin/baton"); err != nil || early {
+		t.Fatalf("err %v, started early %v", err, early)
+	}
+}
+
+type exitCode int
+
+func (c exitCode) Error() string { return "exit status " + strconv.Itoa(int(c)) }
+func (c exitCode) ExitCode() int { return int(c) }
+
+// An update replaces only the app, so the daemon brings an old LaunchAgent file up to date, but only its own.
+func TestRefreshAgent(t *testing.T) {
+	e := newEnv(t)
+	const exe = "/Applications/baton.app/Contents/MacOS/baton"
+	p := filepath.Join(e.dir, "Library", "LaunchAgents", "dev.baton.plist")
+	if err := e.a.refreshAgent(exe); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Fatal("wrote a LaunchAgent that wasn't installed")
+	}
+	want, err := agentPlist(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := strings.Replace(string(want), "\t<key>ExitTimeOut</key>\n\t<integer>120</integer>\n", "", 1)
+	if old == string(want) {
+		t.Fatal("no ExitTimeOut to leave out")
+	}
+	for name, c := range map[string]struct{ have, want string }{
+		"old":         {old, string(want)},
+		"current":     {string(want), string(want)},
+		"edited":      {strings.Replace(old, "daemon", "daemon --x", 1), strings.Replace(old, "daemon", "daemon --x", 1)},
+		"another exe": {strings.Replace(old, exe, "/opt/baton", 1), strings.Replace(old, exe, "/opt/baton", 1)},
+	} {
+		writeAll(t, map[string]string{p: c.have})
+		if err := e.a.refreshAgent(exe); err != nil {
+			t.Fatal(err)
+		}
+		if got := readFile(t, p); got != c.want {
+			t.Errorf("%s: now\n%s", name, got)
+		}
 	}
 }

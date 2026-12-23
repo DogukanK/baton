@@ -23,6 +23,15 @@ check_zip() {
 	fi
 }
 
+# wait_stopped waits until launchd has ended the baton it was told to stop. launchd gives it two minutes (ExitTimeOut in
+# its LaunchAgent) to finish a switch between accounts.
+wait_stopped() {
+	for _ in {1..625}; do
+		launchctl print "$domain/dev.baton" >/dev/null 2>&1 || return 0
+		sleep 0.2
+	done
+}
+
 # cleanup runs on every exit. If the install stopped halfway, it puts the old app back and starts the baton that was
 # running again, so a failed upgrade leaves things as they were.
 cleanup() {
@@ -33,6 +42,7 @@ cleanup() {
 	fi
 	rm -rf "$dest/baton.app.tmp" || true
 	[[ -n ${stopped:-} ]] || return 0
+	wait_stopped
 	for _ in {1..10}; do # launchd may still be ending the copy just stopped
 		if launchctl bootstrap "$domain" "$HOME/Library/LaunchAgents/dev.baton.plist" >/dev/null 2>&1; then
 			say "The install didn't finish. baton was started again." >&2
@@ -98,11 +108,9 @@ main() {
 	domain=gui/$(id -u)
 	if launchctl print "$domain/dev.baton" >/dev/null 2>&1; then
 		stopped=1
-		launchctl bootout "$domain/dev.baton" || true
-		for _ in {1..25}; do
-			launchctl print "$domain/dev.baton" >/dev/null 2>&1 || break
-			sleep 0.2
-		done
+		say "Stopping the running baton. If it is switching accounts, it finishes that first."
+		launchctl bootout "$domain/dev.baton" >/dev/null 2>&1 || true # it also fails when baton takes a while to end
+		wait_stopped
 	fi
 	[[ -e $dest/baton.app ]] && mv "$dest/baton.app" "$dest/baton.app.old"
 	mv "$dest/baton.app.tmp" "$dest/baton.app"

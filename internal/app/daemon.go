@@ -72,6 +72,14 @@ func (a *App) RunDaemon(ctx context.Context, fe Frontend) error {
 	a.LogToFile()
 	a.logf("daemon started")
 	a.noteUpdated()
+	if exe, err := os.Executable(); err == nil {
+		if exe, err = filepath.EvalSymlinks(exe); err == nil {
+			err = a.refreshAgent(exe)
+		}
+		if err != nil {
+			a.logf("update the LaunchAgent: %v", err)
+		}
+	}
 	if err := a.checkDesktop(); err != nil {
 		a.logf("desktop checks: %v", err)
 	}
