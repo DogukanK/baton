@@ -23,7 +23,9 @@ import (
 const (
 	desktopQuitTimeout = 30 * time.Second
 	desktopBackoff     = 10 * time.Minute
-	foreignDesktopMsg  = "Desktop is signed in to an account baton doesn't manage. Log in to Claude Code with that account too, then run baton add."
+	// DesktopPostpone is how long the menu's Postpone holds a Desktop switch back.
+	DesktopPostpone   = 30 * time.Minute
+	foreignDesktopMsg = "Desktop is signed in to an account baton doesn't manage. Log in to Claude Code with that account too, then run baton add."
 )
 
 var (
@@ -46,6 +48,13 @@ func (a *App) updateState(f func(st *state.State)) error {
 	}
 	f(&st)
 	return a.Store.SaveState(st)
+}
+
+// ahead reports whether a wait until t, of at most limit, still runs. One that ends later than that was saved while
+// the Mac's clock was wrong, and counts as over.
+func ahead(t, now time.Time, limit time.Duration) bool {
+	left := t.Sub(now)
+	return left > 0 && left <= limit
 }
 
 // byUUID finds the saved account for a Desktop login uuid, preferring prefer when it matches.
@@ -274,7 +283,9 @@ func (a *App) followDesktop() {
 // Claude Code is really on. A login that belongs to no saved account is an error: replacing it would lose it. When the
 // login can't be read, st stays as it is and Swap reports why. The caller holds the store lock and saves st.
 func (a *App) adoptCodeLogin(st *state.State, accts []state.Account) error {
-	if codeauth.Recover(a.KC) != nil {
+	if err := codeauth.Recover(a.KC); errors.Is(err, codeauth.ErrSwapInterrupted) { // also when st already names the target
+		return errors.Join(errSwapped, err)
+	} else if err != nil {
 		return nil
 	}
 	live, err := a.readLive()
@@ -299,8 +310,11 @@ func (a *App) adoptCodeLogin(st *state.State, accts []state.Account) error {
 }
 
 // FollowCodeLogin makes baton's state name the account Claude Code is on now, as each daemon tick does, for commands
-// that start from that account and may run without a daemon.
-func (a *App) FollowCodeLogin() { a.followLive() }
+// that start from that account and may run without a daemon. Like a switch it doesn't wait for a second look.
+func (a *App) FollowCodeLogin(ctx context.Context) {
+	a.learnLogin(ctx, true)
+	a.followLogin(false)
+}
 
 // TryDesktop moves Claude Desktop to the pending account if the restart rule allows it now (force skips the rule,
 // the backoff, the notice, a postpone and the version gate). Desktop's files are only touched while it is quit,
@@ -381,7 +395,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		if why := a.DesktopUntested(); why != "" && !st.DesktopHalfRestored { // a half-restored login itself makes checks warn
 			return wait(why, nil)
 		}
-		if time.Now().Before(st.DesktopBackoffUntil) { // also while Desktop is quit, so a failing step isn't retried every tick
+		if ahead(st.DesktopBackoffUntil, time.Now(), desktopBackoff) { // also while Desktop is quit, so a failing step isn't retried every tick
 			return wait("retrying at "+st.DesktopBackoffUntil.Local().Format("15:04"), nil)
 		}
 	}
@@ -423,8 +437,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		if ok && in.Notice > 0 {
 			// Only the notice is left. It runs from when the user is told, which can be long after Code switched
 			// (Desktop's account may fill up hours later): tell them now if this pending switch hasn't been.
-			if st.NoticeSince.IsZero() { // a new target clears it
-				now := time.Now()
+			if now := time.Now(); st.NoticeSince.IsZero() || st.NoticeSince.After(now) { // a new target clears it; ahead: the clock was wrong
 				if err := a.updateState(func(s *state.State) {
 					if s.PendingDesktop != nil && *s.PendingDesktop == target { // a switch elsewhere may have landed
 						s.NoticeSince = now
@@ -747,6 +760,9 @@ func (a *App) restartInputs(st state.State) engine.RestartInputs {
 		us, err := a.Store.Usage()
 		u := us[*st.ActiveDesktop]
 		in.CurrentLimited = err == nil && engine.Limited(u, in.Now)
+	}
+	if !ahead(in.PostponedUntil, in.Now, DesktopPostpone) {
+		in.PostponedUntil = time.Time{}
 	}
 	return in
 }

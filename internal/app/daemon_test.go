@@ -1309,7 +1309,7 @@ func TestUpdateWaitsForAnUnsavedLogin(t *testing.T) {
 	e.a.KC = kc
 	asked := 0
 	e.a.updateTransport = roundTrip(func(*http.Request) (*http.Response, error) { asked++; return nil, errors.New("offline") })
-	e.a.version = "v1.2.0"
+	e.a.version, e.a.appPath = "v1.2.0", filepath.Join(e.dir, "baton.app") // a place it can be replaced in
 	e.a.SetAutoUpdate(true)
 	e.a.updateState(func(s *state.State) { s.UpdateVersion = "1.3.0" })
 	saved := func() string { b, _ := e.kc.Get("baton", acctB+":"+orgB+":code"); return string(b) }

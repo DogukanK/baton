@@ -20,7 +20,8 @@ import (
 )
 
 var (
-	errExpired = errors.New("Your Claude Code login looks expired. Run any claude command once so it refreshes, then run baton add again.")
+	errLoggedOut = errors.New("Claude Code isn't logged in. Run claude, then /login, and try again.")
+	errExpired   = errors.New("Your Claude Code login looks expired. Run any claude command once so it refreshes, then run baton add again.")
 	// errLoginChanged: another login landed while Add asked whose the first one was.
 	errLoginChanged = errors.New("Claude Code's login changed while baton was saving it. Run baton add again.")
 	errSwapped      = errors.New("A previous switch was interrupted and baton can't tell which account Claude Code is on. Log in again with `claude /login`, then run `baton add`. (Details: ~/.baton/swap-journal.json)")
@@ -35,7 +36,7 @@ func (a *App) Add(ctx context.Context) (state.Account, error) {
 		return state.Account{}, interrupted
 	}
 	if errors.Is(err, keychain.ErrNotFound) {
-		return state.Account{}, errors.New("Claude Code isn't logged in. Run claude, then /login, and try again.")
+		return state.Account{}, errLoggedOut
 	}
 	if err != nil {
 		return state.Account{}, err
@@ -265,6 +266,7 @@ func (a *App) List() ([]Row, error) {
 // Status is the list plus where Code and Desktop currently are.
 type Status struct {
 	ActiveCode    string `json:"activeCode,omitempty"`
+	CodeNote      string `json:"codeNote,omitempty"` // why ActiveCode is empty although baton had an account there
 	ActiveDesktop string `json:"activeDesktop,omitempty"`
 	AutoSwitch    bool   `json:"autoSwitch"`
 	PendingReason string `json:"pendingReason,omitempty"`
@@ -287,8 +289,21 @@ func (a *App) Status() (Status, error) {
 	if st.DesktopDisabled { // like the menu: the pending switch can't happen, so say why
 		s.PendingReason, s.DesktopPaused = "", DesktopPausedLabel(st, "")
 	}
-	for _, r := range rows {
-		if st.ActiveCode != nil && r.Key == *st.ActiveCode {
+	on := st.ActiveCode
+	if on != nil { // without a daemon nothing has followed a /login or a logout since the last command
+		switch live, err := a.liveCode(); {
+		case errors.Is(err, keychain.ErrNotFound):
+			on, s.CodeNote = nil, "Claude Code isn't logged in."
+		case err == nil && !slices.ContainsFunc(rows, func(r Row) bool { return r.Key == live }):
+			on, s.CodeNote = nil, "Claude Code is logged in to an account that isn't saved in baton. Run baton add to save it."
+		case err == nil:
+			on = &live
+		}
+	}
+	for i := range rows {
+		r := &rows[i]
+		r.Active = on != nil && r.Key == *on
+		if r.Active {
 			s.ActiveCode = r.Email
 		}
 		if st.ActiveDesktop != nil && r.Key == *st.ActiveDesktop {

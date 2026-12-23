@@ -2,6 +2,7 @@ package app
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -52,18 +53,26 @@ type updateEnv struct {
 	body     string // release notes, already JSON-escaped
 	redirect string // where github.com sends the download
 	zip      []byte
+	minOS    string // the release's LSMinimumSystemVersion; "" leaves it out
+	macOS    string // sw_vers -productVersion
 	team     string // TeamIdentifier codesign reports
 	spctl    string // spctl's output
 	launch   [][]string
 	app      string // the installed app
+	ctx      context.Context
+	quit     func() // ends ctx, as launchd's SIGTERM or Quit baton does
+	stays    bool   // launchctl kickstart leaves this process alone: launchd runs another copy
+	during   func() // runs while the release file is being downloaded
 }
 
 // newUpdateEnv: baton v1.2.0 installed in a temp dir; a fake GitHub (every host dials the same test server)
 // whose latest release is v1.3.0 with a properly signed and notarized zip.
 func newUpdateEnv(t *testing.T) *updateEnv {
 	t.Helper()
-	e := &updateEnv{env: newEnv(t), tag: "v1.3.0", redirect: "https://objects.githubusercontent.com/blob", team: updateTeam,
+	e := &updateEnv{env: newEnv(t), tag: "v1.3.0", minOS: "13.0", macOS: "15.5", redirect: "https://objects.githubusercontent.com/blob", team: updateTeam,
 		spctl: "baton.app: accepted\nsource=Notarized Developer ID\norigin=Developer ID Application: X (" + updateTeam + ")\n"}
+	e.ctx, e.quit = context.WithCancel(context.Background())
+	t.Cleanup(e.quit)
 	e.a.version = "v1.2.0"
 	e.a.Notify = func(s string) { e.notes = append(e.notes, s) }
 
@@ -83,6 +92,9 @@ func newUpdateEnv(t *testing.T) *updateEnv {
 		case "github.com/DogukanK/baton/releases/download/" + e.tag + "/baton-" + strings.TrimPrefix(e.tag, "v") + ".zip":
 			http.Redirect(w, r, e.redirect, http.StatusFound)
 		case "objects.githubusercontent.com/blob", "evil.example.com/blob":
+			if e.during != nil {
+				e.during()
+			}
 			w.Write(e.zip)
 		default:
 			http.NotFound(w, r)
@@ -108,10 +120,20 @@ func newUpdateEnv(t *testing.T) *updateEnv {
 		case "/usr/sbin/spctl":
 			return []byte(e.spctl), nil
 		case launchctl:
+			if args[0] != "kickstart" { // the doctor's checks
+				return nil, nil
+			}
 			e.launch = append(e.launch, args)
+			if !e.stays {
+				e.quit()
+			}
 			return nil, nil
+		case "/usr/bin/plutil":
+			return plutil(args...)
+		case "/usr/bin/sw_vers":
+			return []byte(e.macOS + "\n"), nil
 		}
-		return exec.Command(name, args...).CombinedOutput() // ditto
+		return nil, errors.New("unexpected command " + name)
 	}
 	return e
 }
@@ -120,19 +142,54 @@ func newUpdateEnv(t *testing.T) *updateEnv {
 func (e *updateEnv) pack(t *testing.T, version string) {
 	t.Helper()
 	src := filepath.Join(t.TempDir(), "baton.app")
+	minOS := ""
+	if e.minOS != "" {
+		minOS = "<key>LSMinimumSystemVersion</key><string>" + e.minOS + "</string>"
+	}
 	writeAll(t, map[string]string{
 		filepath.Join(src, "Contents", "marker"): "new",
 		filepath.Join(src, "Contents", "Info.plist"): `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>` + version + `</string></dict></plist>
+<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>` + version + `</string>` + minOS + `</dict></plist>
 `,
 	})
 	os.Chmod(filepath.Join(src, "Contents", "marker"), 0o755)
 	zip := filepath.Join(t.TempDir(), "baton.zip")
+	if _, err := os.Stat("/usr/bin/ditto"); err != nil { // not macOS
+		e.zip = zipDir(t, filepath.Dir(src))
+		return
+	}
 	if out, err := exec.Command("/usr/bin/ditto", "-c", "-k", "--keepParent", src, zip).CombinedOutput(); err != nil {
 		t.Fatalf("ditto: %v %s", err, out)
 	}
 	e.zip, _ = os.ReadFile(zip)
+}
+
+func zipDir(t *testing.T, dir string) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	w := zip.NewWriter(&b)
+	if err := errors.Join(w.AddFS(os.DirFS(dir)), w.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+// plutil is /usr/bin/plutil -extract <key> raw -o - <file>, also where there is no plutil.
+func plutil(args ...string) ([]byte, error) {
+	if _, err := os.Stat("/usr/bin/plutil"); err == nil {
+		return exec.Command("/usr/bin/plutil", args...).CombinedOutput()
+	}
+	b, err := os.ReadFile(args[len(args)-1])
+	if err != nil {
+		return nil, err
+	}
+	_, v, ok := strings.Cut(string(b), "<key>"+args[1]+"</key><string>")
+	if !ok {
+		return []byte("No value at that key path"), errors.New("exit status 1")
+	}
+	v, _, _ = strings.Cut(v, "</string>")
+	return []byte(v + "\n"), nil
 }
 
 func (e *updateEnv) installed(t *testing.T) string {
@@ -217,6 +274,29 @@ func (e *updateEnv) state(t *testing.T) state.State {
 	return st
 }
 
+// A release that was found and then withdrawn is no longer offered; the notes of the running version stay.
+func TestCheckUpdateForgetsAWithdrawnRelease(t *testing.T) {
+	ctx := context.Background()
+	e := newUpdateEnv(t)
+	e.body = "* fix: something"
+	if err := e.a.CheckUpdate(ctx, false); err != nil || e.a.UpdateAvailable(e.state(t)) != "1.3.0" {
+		t.Fatalf("not found: %v", err)
+	}
+	e.tag = "v1.2.0"
+	if err := e.a.CheckUpdate(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if st := e.state(t); st.UpdateVersion != "" || st.UpdateNotes != "" {
+		t.Fatalf("still offers %q (%q)", st.UpdateVersion, st.UpdateNotes)
+	}
+
+	e.a.updateState(func(s *state.State) { s.UpdateVersion, s.UpdateNotes = "1.2.0", "This version" })
+	e.a.CheckUpdate(ctx, false)
+	if e.state(t).UpdateNotes != "This version" {
+		t.Fatal("dropped the running version's notes")
+	}
+}
+
 func TestAutoCheckUpdateOncePerDay(t *testing.T) {
 	e := newUpdateEnv(t)
 	now := time.Now()
@@ -231,11 +311,16 @@ func TestAutoCheckUpdateOncePerDay(t *testing.T) {
 	if len(e.hosts) != 2 {
 		t.Fatalf("no check after a day: %d", len(e.hosts))
 	}
+	now = now.Add(-72 * time.Hour) // the clock was wrong until now
+	e.a.autoCheckUpdate(context.Background())
+	if len(e.hosts) != 3 {
+		t.Fatalf("no check after the clock moved back: %d", len(e.hosts))
+	}
 }
 
 func TestInstallUpdate(t *testing.T) {
 	e := newUpdateEnv(t)
-	if err := e.a.InstallUpdate(context.Background()); err != nil {
+	if err := e.a.InstallUpdate(e.ctx); err != nil {
 		t.Fatal(err)
 	}
 	if got := e.installed(t); got != "new" {
@@ -285,6 +370,34 @@ func TestInstallUpdateRefuses(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestInstallUpdateNeedsNewerMacOS(t *testing.T) {
+	for _, c := range []struct {
+		min, macOS string
+		ok         bool
+	}{
+		{"14.0", "13.6.1", false},
+		{"14.1", "14", false},
+		{"14.0", "14.0", true},
+		{"14", "14.0.1", true},
+		{"13.0", "26.1", true},
+		{"", "13.0", true},   // not said
+		{"14.0", "", true},   // unknown
+		{"soon", "13", true}, // unreadable
+	} {
+		e := autoUpdateEnv(t)
+		e.minOS, e.macOS = c.min, c.macOS
+		e.pack(t, "1.3.0")
+		e.a.autoInstallUpdate(e.ctx)
+		if got := e.installed(t); (got == "new") != c.ok {
+			t.Errorf("needs %q on %q: installed %q", c.min, c.macOS, got)
+		}
+		want := "The new version of baton needs macOS " + c.min + " or later, so baton stays on 1.2.0."
+		if !c.ok && (len(e.notes) != 1 || e.notes[0] != want) {
+			t.Errorf("notes = %q, want %q", e.notes, want)
+		}
 	}
 }
 
@@ -343,14 +456,21 @@ func TestExtractUpdateZip(t *testing.T) {
 }
 
 func TestInstallUpdateRefusesUnwritableFolder(t *testing.T) {
-	e := newUpdateEnv(t)
+	e := autoUpdateEnv(t)
 	os.Chmod(filepath.Dir(e.app), 0o555) // e.g. /Applications for a standard user
 	t.Cleanup(func() { os.Chmod(filepath.Dir(e.app), 0o755) })
-	if err := e.a.InstallUpdate(context.Background()); err != errUpdateFailed {
+	asked := len(e.hosts)
+	if err := e.a.InstallUpdate(e.ctx); err != errUpdateFolder {
 		t.Fatalf("err = %v", err)
 	}
-	if got := e.installed(t); got != "old" || len(e.launch) != 0 {
-		t.Fatalf("installed %q, launches %q", got, e.launch)
+	e.a.autoInstallUpdate(e.ctx)
+	e.a.now = func() time.Time { return time.Now().Add(25 * time.Hour) }
+	e.a.autoInstallUpdate(e.ctx) // told once
+	if got := e.installed(t); got != "old" || len(e.launch) != 0 || len(e.hosts) != asked {
+		t.Fatalf("installed %q, launches %q, hosts %d -> %d", got, e.launch, asked, len(e.hosts))
+	}
+	if len(e.notes) != 1 || e.notes[0] != errUpdateFolder.Error() {
+		t.Fatalf("notes = %q", e.notes)
 	}
 }
 
@@ -398,31 +518,189 @@ func autoUpdateEnv(t *testing.T) *updateEnv {
 }
 
 func TestAutoInstallUpdate(t *testing.T) {
-	ctx := context.Background()
-
 	e := autoUpdateEnv(t)
 	e.a.SetAutoUpdate(false)
-	e.a.autoInstallUpdate(ctx)
+	e.a.autoInstallUpdate(e.ctx)
 	if e.installed(t) != "old" || len(e.launch) != 0 {
 		t.Fatal("installed with auto-update off")
 	}
 
 	e = autoUpdateEnv(t)
-	e.a.updateState(func(s *state.State) { s.PendingDesktop = &state.AccountKey{AccountUUID: "a", OrgUUID: "o"} })
-	e.a.autoInstallUpdate(ctx)
+	e.a.updateState(func(s *state.State) { s.RelaunchDesktop = true })
+	e.a.autoInstallUpdate(e.ctx)
 	if e.installed(t) != "old" {
-		t.Fatal("installed while a Desktop switch was pending")
+		t.Fatal("installed while Desktop was owed a relaunch")
 	}
-	e.a.updateState(func(s *state.State) { s.ClearPending() })
-	e.a.autoInstallUpdate(ctx)
+	// a pending Desktop switch can wait for days, or forever while Desktop switching is paused
+	key := state.AccountKey{AccountUUID: "a", OrgUUID: "o"}
+	e.a.updateState(func(s *state.State) { s.RelaunchDesktop, s.PendingDesktop, s.DesktopDisabled = false, &key, true })
+	e.a.autoInstallUpdate(e.ctx)
 	if e.installed(t) != "new" || len(e.launch) != 1 || len(e.notes) != 0 {
 		t.Fatalf("installed %q, launches %q, notes %q", e.installed(t), e.launch, e.notes)
+	}
+	if st := e.state(t); st.PendingDesktop == nil || *st.PendingDesktop != key || st.UpdateFailedVersion != "" {
+		t.Fatalf("after the update: %+v", st)
+	}
+}
+
+// The app is never replaced under a running switch: a Desktop switch makes the update wait for a later tick, a Code
+// switch is waited for, and none can start until baton has restarted.
+func TestInstallUpdateNeverCutsASwitch(t *testing.T) {
+	e := autoUpdateEnv(t)
+	unlock := func() {}
+	e.during = func() { unlock, _, _ = e.a.Store.TryLock("desktop.lock") } // Switch Desktop now, during the download
+	e.a.autoInstallUpdate(e.ctx)
+	if e.installed(t) != "old" || len(e.launch) != 0 || len(e.notes) != 0 || e.state(t).UpdateFailedVersion != "" {
+		t.Fatalf("installed %q, launches %q, notes %q", e.installed(t), e.launch, e.notes)
+	}
+	e.during = nil
+	if err := e.a.InstallUpdate(e.ctx); err != errUpdateBusy {
+		t.Fatalf("from the menu: %v", err)
+	}
+	if !e.a.ticking.TryLock() {
+		t.Fatal("the poll loop stays paused")
+	}
+	e.a.ticking.Unlock()
+	unlock()
+
+	store, err := e.a.Store.Lock() // a Code switch
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := e.a.run
+	e.a.run = func(name string, args ...string) ([]byte, error) {
+		if name == launchctl {
+			for _, l := range []string{"state.lock", "desktop.lock"} {
+				if unlock, ok, _ := e.a.Store.TryLock(l); ok {
+					unlock()
+					t.Errorf("%s is free during the restart", l)
+				}
+			}
+			if e.a.ticking.TryLock() {
+				e.a.ticking.Unlock()
+				t.Error("a tick could run during the restart")
+			}
+		}
+		return run(name, args...)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.a.autoInstallUpdate(e.ctx)
+	}()
+	select {
+	case <-done:
+		t.Error("didn't wait for the Code switch")
+	case <-time.After(300 * time.Millisecond):
+	}
+	if e.installed(t) != "old" {
+		t.Error("replaced the app during a Code switch")
+	}
+	store()
+	<-done
+	if e.installed(t) != "new" || len(e.launch) != 1 {
+		t.Fatalf("installed %q, launches %q", e.installed(t), e.launch)
+	}
+}
+
+// Polling goes on during a download, a second update doesn't start meanwhile, and quitting stops the download.
+func TestLoopPollsDuringAnUpdate(t *testing.T) {
+	e := autoUpdateEnv(t)
+	downloading, release := make(chan struct{}), make(chan struct{})
+	e.during = func() {
+		close(downloading)
+		<-release
+	}
+	defer close(release)
+	refreshed, stopped := make(chan struct{}, 10), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		e.a.loop(e.ctx, func() { refreshed <- struct{}{} })
+	}()
+	for _, c := range []chan struct{}{downloading, refreshed} {
+		select {
+		case <-c:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the loop waits for the download")
+		}
+	}
+	if !e.a.ticking.TryLock() {
+		t.Fatal("polling is paused during the download")
+	}
+	e.a.ticking.Unlock()
+	if err := e.a.InstallUpdate(e.ctx); err != errUpdateRunning {
+		t.Fatalf("a second update: %v", err)
+	}
+	e.quit()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("quitting waits for the download")
+	}
+	if e.installed(t) != "old" || len(e.launch) != 0 || e.state(t).UpdateFailedVersion != "" {
+		t.Fatalf("after quitting: installed %q, launches %q", e.installed(t), e.launch)
+	}
+}
+
+// launchctl can report success and leave this process alone, when it wasn't launchd that started it.
+func TestInstallUpdateOnceWhenTheProcessLivesOn(t *testing.T) {
+	e := autoUpdateEnv(t)
+	e.stays = true
+	e.a.autoInstallUpdate(e.ctx)
+	asked := len(e.hosts)
+	e.a.autoInstallUpdate(e.ctx)
+	if e.installed(t) != "new" || len(e.hosts) != asked || len(e.launch) != 1 {
+		t.Fatalf("hosts %d -> %d, launches %q", asked, len(e.hosts), e.launch)
+	}
+	if len(e.notes) != 1 || e.notes[0] != errUpdateRestart.Error() {
+		t.Fatalf("notes = %q", e.notes)
+	}
+	// Update in the menu only tries the restart again
+	if err := e.a.InstallUpdate(e.ctx); err != errUpdateRestart || len(e.hosts) != asked || len(e.launch) != 2 {
+		t.Fatalf("again: %v, hosts %d -> %d, launches %q", err, asked, len(e.hosts), e.launch)
+	}
+}
+
+// Quitting between the replacement and the restart must not bring baton back.
+func TestRestartNotAfterQuit(t *testing.T) {
+	e := newUpdateEnv(t)
+	e.quit()
+	if err := e.a.restart(e.ctx); err != nil || len(e.launch) != 0 {
+		t.Fatalf("%v, launches %q", err, e.launch)
+	}
+}
+
+// lateCtx never wins a select: it stands for a ctx that ended just as launchctl answered or the grace ran out.
+type lateCtx struct{ context.Context }
+
+func (lateCtx) Done() <-chan struct{} { return nil }
+
+// launchd ending this process is a restart that worked, also when something else is ready at the same moment.
+func TestRestartEndedMeanwhile(t *testing.T) {
+	for _, kickstart := range []error{nil, errors.New("killed")} {
+		e := newUpdateEnv(t)
+		e.a.run = func(string, ...string) ([]byte, error) {
+			e.quit()
+			return nil, kickstart
+		}
+		if err := e.a.restart(lateCtx{e.ctx}); err != nil {
+			t.Errorf("launchctl says %v: %v", kickstart, err)
+		}
+	}
+}
+
+func TestRunAllStopsWithContext(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := newEnv(t).a.runAll(ctx, "/bin/sleep", "30"); err == nil || time.Since(start) > 10*time.Second {
+		t.Fatalf("err %v after %s", err, time.Since(start))
 	}
 }
 
 func TestAutoInstallUpdateFailsOnce(t *testing.T) {
-	ctx := context.Background()
 	e := autoUpdateEnv(t)
+	ctx := e.ctx
 	now := time.Now()
 	e.a.now = func() time.Time { return now }
 	e.spctl = "baton.app: rejected\n"
@@ -497,8 +775,8 @@ func TestNoteUpdatedFromOldBaton(t *testing.T) {
 }
 
 func TestAutoInstallUpdateStopsAfterRestartFails(t *testing.T) {
-	ctx := context.Background()
 	e := autoUpdateEnv(t)
+	ctx := e.ctx
 	run := e.a.run
 	e.a.run = func(name string, args ...string) ([]byte, error) {
 		if name == launchctl {
@@ -507,11 +785,75 @@ func TestAutoInstallUpdateStopsAfterRestartFails(t *testing.T) {
 		}
 		return run(name, args...)
 	}
+	e.a.updateState(func(s *state.State) { s.UpdateFailedVersion = "1.3.0" }) // yesterday's failure was told already
 	e.a.autoInstallUpdate(ctx)
 	asked := len(e.hosts)
 	e.a.now = func() time.Time { return time.Now().Add(25 * time.Hour) }
 	e.a.autoInstallUpdate(ctx)
 	if e.installed(t) != "new" || len(e.hosts) != asked || len(e.notes) != 1 || !strings.Contains(e.notes[0], "Quit it") {
 		t.Fatalf("hosts %d -> %d, notes %q", asked, len(e.hosts), e.notes)
+	}
+}
+
+// stopFrontend is a menu bar that ends with ctx, as it does on launchd's SIGTERM.
+type stopFrontend struct{}
+
+func (stopFrontend) Run(ctx context.Context) { <-ctx.Done() }
+func (stopFrontend) Refresh()                {}
+
+// A switch clicked while an update restarts baton waits for the update's locks. It is finished before the process
+// ends, and one clicked after that is refused.
+func TestSwitchClickedDuringTheRestartIsFinished(t *testing.T) {
+	e := autoUpdateEnv(t)
+	oa := func(k state.AccountKey) map[string]any {
+		return map[string]any{"accountUuid": k.AccountUUID, "organizationUuid": k.OrgUUID}
+	}
+	e.a.Store.SaveAccounts([]state.Account{
+		{Slot: 1, Key: keyA, Email: "a@x.com", HasCode: true, OAuthAccount: oa(keyA)},
+		{Slot: 2, Key: keyB, Email: "b@x.com", HasCode: true, OAuthAccount: oa(keyB)},
+	})
+	e.login(t, acctA, orgA, hour())
+	e.kc.Set("baton", acctB+":"+orgB+":code", []byte(credsJSON("B", hour())))
+	e.a.updateState(func(s *state.State) { s.ActiveCode, s.UpdateCheckedAt = &keyA, time.Now() })
+	started := make(chan struct{}, 1)
+	click := func() error {
+		return e.a.Work(func() error { started <- struct{}{}; return e.a.SwitchCode(context.Background(), keyB) })
+	}
+	switched := make(chan error, 1)
+	run := e.a.run
+	e.a.run = func(name string, args ...string) ([]byte, error) {
+		if name == launchctl && args[0] == "kickstart" {
+			if e.a.busy.TryLock() {
+				e.a.busy.Unlock()
+				t.Error("quitting would not wait for the update")
+			}
+			go func() { switched <- click() }()
+			<-started
+			time.Sleep(100 * time.Millisecond) // time to switch, if the update's locks didn't hold it back
+			if *e.state(t).ActiveCode != keyA {
+				t.Error("switched during the restart")
+			}
+		}
+		return run(name, args...) // ends e.ctx, as launchd's SIGTERM does
+	}
+	ret := make(chan error, 1)
+	go func() { ret <- e.a.RunDaemon(e.ctx, stopFrontend{}) }()
+	select {
+	case err := <-ret:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the restart hangs on the waiting switch")
+	}
+	acct, _ := liveKey(e.env)
+	if st := e.state(t); *st.ActiveCode != keyB || st.Switching != nil || acct != acctB || e.installed(t) != "new" {
+		t.Fatalf("the process ended with state %+v, Claude Code on %s, app %q", st, acct, e.installed(t))
+	}
+	if err := <-switched; err != nil {
+		t.Fatal(err)
+	}
+	if err := click(); err != errQuitting {
+		t.Fatalf("a click after that: %v", err)
 	}
 }
