@@ -815,8 +815,9 @@ func TestSwitchClickedDuringTheRestartIsFinished(t *testing.T) {
 	e.login(t, acctA, orgA, hour())
 	e.kc.Set("baton", acctB+":"+orgB+":code", []byte(credsJSON("B", hour())))
 	e.a.updateState(func(s *state.State) { s.ActiveCode, s.UpdateCheckedAt = &keyA, time.Now() })
+	started := make(chan struct{}, 1)
 	click := func() error {
-		return e.a.Work(func() error { return e.a.SwitchCode(context.Background(), keyB) })
+		return e.a.Work(func() error { started <- struct{}{}; return e.a.SwitchCode(context.Background(), keyB) })
 	}
 	switched := make(chan error, 1)
 	run := e.a.run
@@ -827,7 +828,8 @@ func TestSwitchClickedDuringTheRestartIsFinished(t *testing.T) {
 				t.Error("quitting would not wait for the update")
 			}
 			go func() { switched <- click() }()
-			time.Sleep(200 * time.Millisecond) // it waits for the store lock now
+			<-started
+			time.Sleep(100 * time.Millisecond) // time to switch, if the update's locks didn't hold it back
 			if *e.state(t).ActiveCode != keyA {
 				t.Error("switched during the restart")
 			}
