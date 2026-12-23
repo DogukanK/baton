@@ -3,9 +3,12 @@ package app
 import (
 	"encoding/json"
 	"io"
+	"os"
 	"time"
 
 	"github.com/DogukanK/baton/internal/engine"
+	"github.com/DogukanK/baton/internal/paths"
+	"github.com/DogukanK/baton/internal/sessions"
 	"github.com/DogukanK/baton/internal/state"
 )
 
@@ -13,41 +16,57 @@ import (
 const limitHitGrace = 2 * time.Minute
 
 // ClaudeHook handles a Claude Code hook event read from r. Only StopFailure with error "rate_limit" does
-// anything: the active account is marked full at once, so the next tick switches without waiting for a usage
-// reading the endpoint may refuse. Other events and bad input are ignored, so the hook never gets in the way.
+// anything: the account of the app the session runs in is marked full at once, so the next tick switches without
+// waiting for a usage reading the endpoint may refuse. Other events and bad input are ignored, so the hook never gets in the way.
 func (a *App) ClaudeHook(r io.Reader) error {
 	var ev struct {
-		Event string `json:"hook_event_name"`
-		Error string `json:"error"`
+		Event   string `json:"hook_event_name"`
+		Error   string `json:"error"`
+		Session string `json:"session_id"`
 	}
 	if json.NewDecoder(io.LimitReader(r, 1<<20)).Decode(&ev) != nil || ev.Event != "StopFailure" || ev.Error != "rate_limit" {
 		return nil
 	}
-	_, err := a.LimitHit(time.Now())
+	_, err := a.LimitHit(time.Now(), inDesktop(ev.Session))
 	return err
 }
 
-// LimitHit records that Claude Code just hit the active account's limit: its 5h window reads 100% until its known
+// inDesktop reports whether the session this hook runs for is one of Claude Desktop's Code tab. Those use Desktop's
+// login, not Claude Code's. When it can't be told, the session counts as Claude Code's own.
+func inDesktop(session string) bool {
+	live, _ := sessions.Live(paths.ClaudeHome(), sessions.PidAlive) // unreadable: the environment decides
+	return sessions.InDesktop(live, session, os.Getenv("CLAUDE_CODE_ENTRYPOINT"))
+}
+
+// LimitHit records that Claude Code, or with inDesktop set Claude Desktop, just hit its account's limit: the 5h window reads 100% until its known
 // reset, or for staleAfter when none is known. The next good usage reading replaces the window, but the mark
 // (HitUntil) outlives it for at most staleAfter, so a short-lived 429 doesn't hold a healthy account for hours;
 // a real limit is hit again, or shows in the readings.
-func (a *App) LimitHit(now time.Time) (bool, error) {
+func (a *App) LimitHit(now time.Time, inDesktop bool) (bool, error) {
 	unlock, err := a.Store.Lock()
 	if err != nil {
 		return false, err
 	}
 	defer unlock()
 	st, err := a.Store.State()
+	if err != nil {
+		return false, err
+	}
+	k, where := st.ActiveCode, "Claude Code"
+	if inDesktop {
+		k, where = st.ActiveDesktop, "Claude Desktop"
+	}
+	// The grace is about Claude Code's switches: a Desktop session ends when Desktop changes accounts.
 	// Abs: a switch that finished while this waited for the lock is a little ahead of now and still counts; one dated
 	// far ahead (the clock was wrong) doesn't
-	if err != nil || st.ActiveCode == nil || now.Sub(st.LastSwitch).Abs() < limitHitGrace {
-		return false, err
+	if k == nil || (!inDesktop && now.Sub(st.LastSwitch).Abs() < limitHitGrace) {
+		return false, nil
 	}
 	us, err := a.Store.Usage()
 	if err != nil {
 		return false, err
 	}
-	u := us[*st.ActiveCode]
+	u := us[*k]
 	until := now.Add(staleAfter)
 	for _, w := range []*state.Window{u.FiveHour, u.SevenDay} {
 		if w != nil && w.ResetsAt.After(now) && (w.Pct >= 100 || w == u.FiveHour) {
@@ -59,11 +78,11 @@ func (a *App) LimitHit(now time.Time) (bool, error) {
 	if latest := now.Add(staleAfter); until.After(latest) {
 		u.HitUntil = latest
 	}
-	us[*st.ActiveCode] = u
+	us[*k] = u
 	if err := a.Store.SaveUsage(us); err != nil {
 		return false, err
 	}
-	a.logf("account %s hit its limit in Claude Code", st.ActiveCode.AccountUUID)
+	a.logf("account %s hit its limit in %s", k.AccountUUID, where)
 	return true, nil
 }
 
@@ -79,7 +98,8 @@ var resumeSettle = 35 * time.Second
 // ResumeAfterSwitch serves `baton hook --resume`, an asyncRewake StopFailure hook. After a rate_limit stop it waits
 // until baton has switched Claude Code to an account with room and resumeSettle has passed, then returns the message
 // that wakes the session (the caller prints it to stderr and exits 2). It returns "" to leave the session alone:
-// another event, the autocontinue setting off, no switch within resumeWait, or this session already woken for this
+// another event, a session in Desktop's Code tab (it doesn't move with Claude Code, and would only stop again and hold
+// Desktop's own switch back), the autocontinue setting off, no switch within resumeWait, or this session already woken for this
 // switch.
 func (a *App) ResumeAfterSwitch(r io.Reader) (string, error) {
 	var ev struct {
@@ -87,7 +107,7 @@ func (a *App) ResumeAfterSwitch(r io.Reader) (string, error) {
 		Error   string `json:"error"`
 		Session string `json:"session_id"`
 	}
-	if json.NewDecoder(io.LimitReader(r, 1<<20)).Decode(&ev) != nil || ev.Event != "StopFailure" || ev.Error != "rate_limit" || ev.Session == "" {
+	if json.NewDecoder(io.LimitReader(r, 1<<20)).Decode(&ev) != nil || ev.Event != "StopFailure" || ev.Error != "rate_limit" || ev.Session == "" || inDesktop(ev.Session) {
 		return "", nil
 	}
 	// a switch just before the stop counts too: the turn may have failed on the old account (see limitHitGrace)

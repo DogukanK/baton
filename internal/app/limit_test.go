@@ -2,11 +2,15 @@ package app
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/DogukanK/baton/internal/engine"
+	"github.com/DogukanK/baton/internal/paths"
 	"github.com/DogukanK/baton/internal/state"
 )
 
@@ -40,10 +44,10 @@ func TestLimitHitRightAfterSwitchIsIgnored(t *testing.T) {
 	e := newSwitchEnv(t)
 	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{})
 	e.a.updateState(func(s *state.State) { s.LastSwitch = time.Now() })
-	if hit, err := e.a.LimitHit(time.Now()); hit || err != nil {
+	if hit, err := e.a.LimitHit(time.Now(), false); hit || err != nil {
 		t.Fatalf("hit = %v %v", hit, err)
 	}
-	hit, err := e.a.LimitHit(time.Now().Add(limitHitGrace))
+	hit, err := e.a.LimitHit(time.Now().Add(limitHitGrace), false)
 	u := e.usage(t)[keyA]
 	if !hit || err != nil || u.FiveHour == nil || u.FiveHour.Pct != 100 || u.FiveHour.ResetsAt.IsZero() {
 		t.Fatalf("hit = %v %v, usage %+v", hit, err, u)
@@ -174,12 +178,12 @@ func TestLimitHitWithLastSwitchAhead(t *testing.T) {
 	now := time.Now()
 	// the hook waited for the store lock while a switch finished: still the old account's limit
 	e.a.updateState(func(s *state.State) { s.LastSwitch = now.Add(5 * time.Second) })
-	if hit, err := e.a.LimitHit(now); hit || err != nil {
+	if hit, err := e.a.LimitHit(now, false); hit || err != nil {
 		t.Fatalf("hit = %v %v", hit, err)
 	}
 	// saved while the clock was a day ahead
 	e.a.updateState(func(s *state.State) { s.LastSwitch = now.Add(24 * time.Hour) })
-	if hit, err := e.a.LimitHit(now); !hit || err != nil {
+	if hit, err := e.a.LimitHit(now, false); !hit || err != nil {
 		t.Fatalf("limit dropped: %v %v", hit, err)
 	}
 }
@@ -210,5 +214,84 @@ func TestResumeWaitsForClaudeCodeToPickUpTheSwitch(t *testing.T) {
 func TestResumeFitsTheHookTimeout(t *testing.T) {
 	if total := resumeWait + resumeSettle + resumePoll; total >= 300*time.Second {
 		t.Fatalf("the hook may run %v, past the README's 300 s timeout", total)
+	}
+}
+
+// After an automatic switch Claude Code is on B while Desktop finishes A. A limit hit in Desktop's Code tab is A's: it
+// must let Desktop move to B, not mark B full. A session baton can't place counts as Claude Code's, as before.
+func TestLimitHitInDesktopIsDesktopsAccount(t *testing.T) {
+	for name, c := range map[string]struct {
+		env, file string // CLAUDE_CODE_ENTRYPOINT, and the entrypoint in the session's own file
+		desktop   bool
+	}{
+		"env":            {"claude-desktop", "", true},
+		"session file":   {"", "claude-desktop", true},
+		"terminal":       {"cli", "cli", false},
+		"file beats env": {"claude-desktop", "cli", false},
+		"can't tell":     {"", "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newSwitchEnv(t)
+			t.Setenv("CLAUDE_CODE_ENTRYPOINT", c.env)
+			if c.file != "" {
+				writeAll(t, map[string]string{filepath.Join(paths.ClaudeHome(), "sessions", "1.json"): fmt.Sprintf(`{"pid":%d,"sessionId":"s1","entrypoint":%q,"status":"idle"}`, os.Getpid(), c.file)})
+			}
+			e.autoPendingB(t)
+			e.a.updateState(func(s *state.State) { s.AutoSwitch, s.LastSwitch = true, time.Now().Add(-time.Hour) })
+			reset := time.Now().Add(3 * time.Hour)
+			e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{
+				keyA: {FetchedAt: time.Now(), FiveHour: &state.Window{Pct: 97, ResetsAt: reset}},
+				keyB: {FetchedAt: time.Now(), FiveHour: &state.Window{Pct: 10, ResetsAt: reset}}})
+			if err := e.a.ClaudeHook(strings.NewReader(stopRateLimit)); err != nil {
+				t.Fatal(err)
+			}
+			us := e.usage(t)
+			if a, b := !us[keyA].HitUntil.IsZero(), !us[keyB].HitUntil.IsZero(); a != c.desktop || b == c.desktop {
+				t.Fatalf("marked full: Desktop's account %v, Claude Code's %v", a, b)
+			}
+			if !c.desktop {
+				return
+			}
+			if err := e.a.autoSwitch(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if st := e.state(t); *st.ActiveCode != keyB || *st.ActiveDesktop != keyB || e.dt.quits != 1 {
+				t.Fatalf("Code on %v, Desktop on %v (%d restarts), notes %q", *st.ActiveCode, *st.ActiveDesktop, e.dt.quits, e.notes)
+			}
+		})
+	}
+}
+
+func TestLimitHitInDesktop(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{})
+	// right after a Claude Code switch it still counts: that switch didn't move the session
+	e.a.updateState(func(s *state.State) { s.ActiveCode, s.LastSwitch = &keyB, time.Now() })
+	if hit, err := e.a.LimitHit(time.Now(), true); !hit || err != nil {
+		t.Fatalf("hit = %v %v", hit, err)
+	}
+	if us := e.usage(t); !engine.Limited(us[keyA], time.Now()) || len(us) != 1 {
+		t.Fatalf("usage = %+v", us)
+	}
+	// Desktop on no account baton knows: nothing to mark
+	e.a.updateState(func(s *state.State) { s.ActiveDesktop = nil })
+	if hit, err := e.a.LimitHit(time.Now(), true); hit || err != nil {
+		t.Fatalf("hit = %v %v", hit, err)
+	}
+}
+
+// A Claude Code switch doesn't move a Desktop session, so waking it would only stop it again.
+func TestResumeLeavesDesktopSessionsAlone(t *testing.T) {
+	e := newSwitchEnv(t)
+	shortResume(t)
+	e.a.SetAutoContinue(true)
+	e.a.updateState(func(s *state.State) { s.ActiveCode, s.LastSwitch = &keyB, time.Now() })
+	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+	if msg, err := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); msg != "" || err != nil {
+		t.Fatalf("msg = %q, %v", msg, err)
+	}
+	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "cli")
+	if msg, err := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); msg == "" || err != nil {
+		t.Fatalf("a terminal session wasn't woken: %v", err)
 	}
 }
