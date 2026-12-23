@@ -101,6 +101,23 @@ func TestFindBySlotEmailAlias(t *testing.T) {
 }
 
 // One email can be saved for two organizations, and two emails can start the same: Find never picks one of them.
+// An alias the user chose goes before a name baton made up.
+func TestFindPrefersAnAliasToANumberedEmail(t *testing.T) {
+	s := open(t)
+	if err := s.SaveAccounts([]Account{
+		{Slot: 1, Key: AccountKey{"a", "1"}, Email: "me@x.com"},
+		{Slot: 2, Key: AccountKey{"a", "2"}, Email: "me@x.com"},
+		{Slot: 3, Key: AccountKey{"b", "1"}, Email: "b@x.com", Alias: "me@x.com #2"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for q, slot := range map[string]int{"me@x.com #1": 1, "me@x.com #2": 3} {
+		if a, err := s.Find(q); err != nil || a.Slot != slot {
+			t.Errorf("Find(%q) = %d, %v; want %d", q, a.Slot, err, slot)
+		}
+	}
+}
+
 func TestFindRefusesToGuess(t *testing.T) {
 	s := open(t)
 	if err := s.SaveAccounts([]Account{

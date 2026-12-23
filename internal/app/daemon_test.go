@@ -738,6 +738,9 @@ func TestLogNeverNamesAnAccount(t *testing.T) {
 		t.Fatalf("SetAliasKey = %v", err)
 	}
 	e.a.Report("rename", err)
+	if err := e.a.SetAliasKey(keyA, "SecretName@x.com #2"); err == nil { // baton's own name when an email is shared
+		t.Fatal("alias that looks like another account's name accepted")
+	}
 	markUnsaved(keyB)
 	if err = e.a.SwitchCode(context.Background(), keyB); err == nil || !strings.Contains(err.Error(), "secretname") {
 		t.Fatalf("SwitchCode = %v", err)
