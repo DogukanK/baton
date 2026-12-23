@@ -789,3 +789,64 @@ func TestAutoInstallUpdateStopsAfterRestartFails(t *testing.T) {
 		t.Fatalf("hosts %d -> %d, notes %q", asked, len(e.hosts), e.notes)
 	}
 }
+
+// stopFrontend is a menu bar that ends with ctx, as it does on launchd's SIGTERM.
+type stopFrontend struct{}
+
+func (stopFrontend) Run(ctx context.Context) { <-ctx.Done() }
+func (stopFrontend) Refresh()                {}
+
+// A switch clicked while an update restarts baton waits for the update's locks. It is finished before the process
+// ends, and one clicked after that is refused.
+func TestSwitchClickedDuringTheRestartIsFinished(t *testing.T) {
+	e := autoUpdateEnv(t)
+	oa := func(k state.AccountKey) map[string]any {
+		return map[string]any{"accountUuid": k.AccountUUID, "organizationUuid": k.OrgUUID}
+	}
+	e.a.Store.SaveAccounts([]state.Account{
+		{Slot: 1, Key: keyA, Email: "a@x.com", HasCode: true, OAuthAccount: oa(keyA)},
+		{Slot: 2, Key: keyB, Email: "b@x.com", HasCode: true, OAuthAccount: oa(keyB)},
+	})
+	e.login(t, acctA, orgA, hour())
+	e.kc.Set("baton", acctB+":"+orgB+":code", []byte(credsJSON("B", hour())))
+	e.a.updateState(func(s *state.State) { s.ActiveCode, s.UpdateCheckedAt = &keyA, time.Now() })
+	click := func() error {
+		return e.a.Work(func() error { return e.a.SwitchCode(context.Background(), keyB) })
+	}
+	switched := make(chan error, 1)
+	run := e.a.run
+	e.a.run = func(name string, args ...string) ([]byte, error) {
+		if name == launchctl && args[0] == "kickstart" {
+			if e.a.busy.TryLock() {
+				e.a.busy.Unlock()
+				t.Error("quitting would not wait for the update")
+			}
+			go func() { switched <- click() }()
+			time.Sleep(200 * time.Millisecond) // it waits for the store lock now
+			if *e.state(t).ActiveCode != keyA {
+				t.Error("switched during the restart")
+			}
+		}
+		return run(name, args...) // ends e.ctx, as launchd's SIGTERM does
+	}
+	ret := make(chan error, 1)
+	go func() { ret <- e.a.RunDaemon(e.ctx, stopFrontend{}) }()
+	select {
+	case err := <-ret:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the restart hangs on the waiting switch")
+	}
+	acct, _ := liveKey(e.env)
+	if st := e.state(t); *st.ActiveCode != keyB || st.Switching != nil || acct != acctB || e.installed(t) != "new" {
+		t.Fatalf("the process ended with state %+v, Claude Code on %s, app %q", st, acct, e.installed(t))
+	}
+	if err := <-switched; err != nil {
+		t.Fatal(err)
+	}
+	if err := click(); err != errQuitting {
+		t.Fatalf("a click after that: %v", err)
+	}
+}
