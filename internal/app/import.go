@@ -13,7 +13,6 @@ import (
 	"strconv"
 
 	"github.com/DogukanK/baton/internal/codeauth"
-	"github.com/DogukanK/baton/internal/desktop"
 	"github.com/DogukanK/baton/internal/doctor"
 	"github.com/DogukanK/baton/internal/state"
 )
@@ -91,8 +90,8 @@ func (a *App) importAll(ctx context.Context, w io.Writer, disableOthers bool) (n
 		return n, total, false, errors.Join(append(errs, ctx.Err())...)
 	}
 	stopped, err = a.stopOthers(w, disableOthers, bin != "")
-	errs = append(errs, a.markDesktopSnapshots(), err)
-	return n, total, stopped, errors.Join(errs...)
+	a.followDesktop()
+	return n, total, stopped, errors.Join(append(errs, err)...)
 }
 
 // cswapPath finds claude-swap's CLI on PATH, then in ~/.local/bin; "" when it isn't installed.
@@ -224,42 +223,6 @@ func (a *App) syncActiveCode(ctx context.Context) error {
 		st.ActiveCode = &live.Key
 	}
 	return a.Store.SaveState(st)
-}
-
-// markDesktopSnapshots sets HasDesktop for accounts with a snapshot and, when baton doesn't know where Desktop
-// is, adopts Desktop's current login if it is a managed account.
-func (a *App) markDesktopSnapshots() error {
-	unlock, err := a.Store.Lock()
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	accts, err := a.Store.Accounts()
-	if err != nil {
-		return err
-	}
-	for i := range accts {
-		accts[i].HasDesktop = accts[i].HasDesktop || desktop.HasSnapshot(accts[i].Key.AccountUUID)
-	}
-	if err := a.Store.SaveAccounts(accts); err != nil {
-		return err
-	}
-	st, err := a.Store.State()
-	if err != nil {
-		return err
-	}
-	if st.ActiveDesktop != nil {
-		return nil
-	}
-	cur, err := desktop.CurrentAccountUUID()
-	if err != nil || cur == "" {
-		return err
-	}
-	if k, ok := byUUID(accts, cur, nil); ok {
-		st.ActiveDesktop = &k
-		return a.Store.SaveState(st)
-	}
-	return nil
 }
 
 // stopOthers turns off claude-swap's agent when run is set (disable keeps them off after the next

@@ -184,6 +184,11 @@ func TestAddAgainKeepsADeadDesktopLogin(t *testing.T) {
 		t.Fatalf("Desktop elsewhere: %+v %v", acct, err)
 	}
 	e.desktopLogin(t, acctB)
+	e.a.updateState(func(s *state.State) { s.LoginCheck = &state.LoginCheck{To: keyB, SignedOut: true} })
+	if acct, err := e.a.Add(context.Background()); err != nil || acct.HasDesktop {
+		t.Fatalf("Desktop is at its login page: %+v %v", acct, err)
+	}
+	e.a.updateState(func(s *state.State) { s.LoginCheck = nil })
 	if acct, err := e.a.Add(context.Background()); err != nil || !acct.HasDesktop {
 		t.Fatalf("Desktop signed in again: %+v %v", acct, err)
 	}

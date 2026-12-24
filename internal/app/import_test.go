@@ -43,7 +43,7 @@ func writeAll(t *testing.T, files map[string]string) {
 	}
 }
 
-func TestImportMarksDesktopAndStopsClaudeSwapAgent(t *testing.T) {
+func TestImportFindsDesktopAndStopsClaudeSwapAgent(t *testing.T) {
 	for _, label := range []string{"com.cswap.menubar", "com.claude-swap.menubar"} {
 		t.Run(label, func(t *testing.T) { importStopsAgent(t, label) })
 	}
@@ -69,8 +69,8 @@ func importStopsAgent(t *testing.T, label string) {
 		t.Fatal(err)
 	}
 	accts, _ := e.a.Store.Accounts()
-	if accts[0].HasDesktop || !accts[1].HasDesktop {
-		t.Fatalf("HasDesktop should follow saved snapshots: %+v", accts)
+	if accts[0].HasDesktop || accts[1].HasDesktop { // B's saved login may be the one Desktop came up at its login page with
+		t.Fatalf("a saved Desktop login counts as working: %+v", accts)
 	}
 	if st, _ := e.a.Store.State(); st.ActiveDesktop == nil || *st.ActiveDesktop != keyA {
 		t.Fatalf("ActiveDesktop = %+v, want Desktop's current account", st.ActiveDesktop)

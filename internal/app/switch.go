@@ -926,7 +926,7 @@ func (a *App) commitDesktop(target state.AccountKey, savedUUID string, saved boo
 	if err != nil {
 		return err
 	}
-	if c := st.LoginCheck; saved && !(c != nil && c.SignedOut && c.To.AccountUUID == savedUUID) { // nobody has signed in since
+	if saved && !st.DesktopSignedOut(savedUUID) {
 		if err := a.markDesktop(savedUUID, true); err != nil {
 			return err
 		}

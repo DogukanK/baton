@@ -118,8 +118,8 @@ func (a *App) Add(ctx context.Context) (state.Account, error) {
 	acct := &accts[idx]
 	acct.Email, acct.OrgName, acct.OAuthAccount = email, orgName, live.OAuthAccount
 	acct.HasCode = true
-	acct.Unhealthy, acct.RefreshFailures = false, 0 // the profile request just showed the login works
-	acct.HasDesktop = captured || acct.HasDesktop   // a snapshot alone may hold a login that stopped working
+	acct.Unhealthy, acct.RefreshFailures = false, 0                             // the profile request just showed the login works
+	acct.HasDesktop = acct.HasDesktop || captured && !st.DesktopSignedOut(uuid) // a snapshot alone may hold a login that stopped working
 	if err := a.Store.SaveAccounts(accts); err != nil {
 		return state.Account{}, err
 	}

@@ -133,6 +133,12 @@ type Settings struct {
 	KeepSessions                   bool // off until the user says yes: Claude Code doesn't stop open sessions after a switch to ask about the account
 }
 
+// DesktopSignedOut reports whether the last switch brought Desktop up at its login page for the account with this uuid,
+// and nobody has signed in there since.
+func (st State) DesktopSignedOut(uuid string) bool {
+	return st.LoginCheck != nil && st.LoginCheck.SignedOut && st.LoginCheck.To.AccountUUID == uuid
+}
+
 // ClearPending drops the pending Desktop switch and everything that times it.
 func (st *State) ClearPending() {
 	st.PendingDesktop, st.PendingReason, st.PendingSince, st.PostponedUntil, st.PendingManual = nil, "", time.Time{}, time.Time{}, false
