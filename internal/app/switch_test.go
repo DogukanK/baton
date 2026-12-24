@@ -1646,6 +1646,25 @@ func TestDesktopGoesWhereItsLoginWorks(t *testing.T) {
 	}
 }
 
+// Desktop waits to leave A, and Claude Code moves on: Desktop follows it there, and has been waiting all along.
+func TestDesktopKeepsWaitingForANewTarget(t *testing.T) {
+	e := newSwitchEnv(t)
+	keyC := e.threeAccounts(t)
+	e.kc.Set("baton", keyC.AccountUUID+":"+keyC.OrgUUID+":code", []byte(credsJSON("at-C", hour())))
+	accts, _ := e.a.Store.Accounts()
+	accts[2].OAuthAccount = map[string]any{"accountUuid": keyC.AccountUUID, "organizationUuid": keyC.OrgUUID, "emailAddress": "c@x.com"}
+	e.a.Store.SaveAccounts(accts)
+	e.pendingB(t)
+	since := time.Now().Add(-time.Hour)
+	e.a.updateState(func(s *state.State) { s.PendingSince = since })
+	if err := e.a.SwitchCode(context.Background(), keyC); err != nil {
+		t.Fatal(err)
+	}
+	if st := e.state(t); *st.PendingDesktop != keyC || !st.PendingSince.Equal(since) {
+		t.Fatalf("to %v since %v", st.PendingDesktop, st.PendingSince)
+	}
+}
+
 const (
 	desktopStarts = "2026-12-23 04:50:44 [info] Starting app {"
 	atLoginPage   = "2026-12-23 04:50:46 [info] [signin] window 1 at the login page (stepUp: no; reauth=1: no; from=logout: no)"
