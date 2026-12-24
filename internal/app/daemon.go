@@ -1058,16 +1058,24 @@ func (a *App) decideDesktop(accts []state.Account, us map[state.AccountKey]state
 	})
 }
 
-// warnNearing tells you once per window that the active account is close to the switch point, and where baton
-// will go.
+// warnNearing tells you, once for each window of each limit, that the active account is close to the switch point, and
+// where baton will go. When several get close at once it is one message.
 func (a *App) warnNearing(accts []state.Account, st state.State, us map[state.AccountKey]state.Usage, set state.Settings, now time.Time) error {
 	cur := *st.ActiveCode
-	w, until, near := engine.Nearing(us[cur], set, now)
-	if !near || (st.WarnedAccount != nil && *st.WarnedAccount == cur && now.Before(st.WarnedUntil)) {
+	warned := map[string]time.Time{}
+	if st.WarnedAccount != nil && *st.WarnedAccount == cur {
+		maps.Copy(warned, st.Warned)
+	}
+	near := engine.Nearing(us[cur], set, now)
+	i := slices.IndexFunc(near, func(w engine.Window) bool { return !now.Before(warned[w.Name]) })
+	if i < 0 {
 		return nil
 	}
-	if until.IsZero() {
-		until = now.Add(time.Hour)
+	w := near[i]
+	for _, x := range near {
+		if warned[x.Name] = x.ResetsAt; x.ResetsAt.IsZero() {
+			warned[x.Name] = now.Add(time.Hour)
+		}
 	}
 	msg := fmt.Sprintf("%s is at %.0f%% of its %s limit. ", a.displayName(cur), w.Pct, w.Name)
 	if next, ok := engine.Next(accts, us, cur, engine.SwitchPoint(set).Under(set.HysteresisPct), now, set); ok {
@@ -1075,7 +1083,7 @@ func (a *App) warnNearing(accts []state.Account, st state.State, us map[state.Ac
 	} else {
 		a.notify(msg + "Every other account is nearly full too.")
 	}
-	return a.updateState(func(s *state.State) { s.WarnedAccount, s.WarnedUntil = &cur, until })
+	return a.updateState(func(s *state.State) { s.WarnedAccount, s.Warned = &cur, warned })
 }
 
 // earliestReset is when the first account gets room again: per account, the last reset among its limits that are full by

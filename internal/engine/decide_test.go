@@ -258,8 +258,8 @@ func TestBestSkipsStaleTargetUntilItResets(t *testing.T) {
 func TestNearingWarnsOnlyJustBelowTheThreshold(t *testing.T) {
 	reset := now.Add(2 * time.Hour)
 	for pct, want := range map[float64]bool{84: false, 85: true, 94: true, 95: false} {
-		if w, until, near := Nearing(use(pct, 0, reset), set, now); near != want || (near && (!until.Equal(reset) || w.Name != "5-hour" || w.Pct != pct)) {
-			t.Errorf("%v%%: near %v until %v, %+v", pct, near, until, w)
+		if near := Nearing(use(pct, 0, reset), set, now); (len(near) == 1) != want || want && (near[0].Name != "5-hour" || near[0].Pct != pct || !near[0].ResetsAt.Equal(reset)) {
+			t.Errorf("%v%%: %+v", pct, near)
 		}
 	}
 }
@@ -274,11 +274,11 @@ func TestNearingFollowsTheSetting(t *testing.T) {
 	}{{20, 76, true}, {20, 74, false}, {5, 89, false}, {5, 91, true}, {0, 94, false}} {
 		s := set
 		s.WarnPct = c.warn
-		if w, until, near := Nearing(week(c.pct), s, now); near != c.want || near && (w.Name != "weekly" || w.Pct != c.pct || w.Full != 95 || !until.Equal(later)) {
-			t.Errorf("%v points before, at %v%%: near %v until %v, %+v", c.warn, c.pct, near, until, w)
+		if near := Nearing(week(c.pct), s, now); (len(near) == 1) != c.want || c.want && (near[0].Name != "weekly" || near[0].Pct != c.pct || near[0].Full != 95) {
+			t.Errorf("%v points before, at %v%%: %+v", c.warn, c.pct, near)
 		}
 	}
-	// both are near: it is about the one with less room left before its own switch point
+	// both are near: first comes the one with less room left before its own switch point
 	for _, c := range []struct {
 		five, week, weekly float64
 		want               string
@@ -286,8 +286,8 @@ func TestNearingFollowsTheSetting(t *testing.T) {
 		s := set
 		s.WeeklyPct = c.weekly
 		u := state.Usage{FiveHour: &state.Window{Pct: c.five, ResetsAt: now.Add(time.Hour)}, SevenDay: &state.Window{Pct: c.week, ResetsAt: later}}
-		if w, until, near := Nearing(u, s, now); !near || w.Name != c.want || !until.Equal(later) {
-			t.Errorf("%+v: near %v until %v, %+v", c, near, until, w)
+		if near := Nearing(u, s, now); len(near) != 2 || near[0].Name != c.want {
+			t.Errorf("%+v: %+v", c, near)
 		}
 	}
 }
@@ -374,8 +374,8 @@ func TestMarginLeavesRoom(t *testing.T) {
 	if u[kB] = use(11, 0, later); Decide(now, active(), s, accs, u).Switch {
 		t.Error("the margin is gone")
 	}
-	if _, _, near := Nearing(use(0, 0, later), s, now); near {
-		t.Error("warned about an unused account")
+	if near := Nearing(use(0, 0, later), s, now); near != nil {
+		t.Errorf("warned about an unused account: %+v", near)
 	}
 }
 

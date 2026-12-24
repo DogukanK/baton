@@ -2,6 +2,7 @@
 package engine
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"time"
@@ -120,26 +121,21 @@ func BackSoon(u state.Usage, p Point, within time.Duration, now time.Time) (at t
 	return at
 }
 
-// Nearing reports whether usage is close to the switch point, by the warn setting, but not over it: which limit is
-// closest, and until when that holds, the last reset of those that are close. until is zero when that isn't known.
-func Nearing(u state.Usage, set state.Settings, now time.Time) (w Window, until time.Time, near bool) {
+// Nearing are the limits that are close to the switch point, by the warn setting, the closest first. There are none once
+// one is over it.
+func Nearing(u state.Usage, set state.Settings, now time.Time) (near []Window) {
 	p := SwitchPoint(set)
 	if p.over(u, now) {
-		return w, until, false
+		return nil
 	}
 	warn := p.Under(set.WarnPct).Windows(u, now) // with 0 nothing is close: that is p, and none is over it
-	for i, x := range p.Windows(u, now) {
-		if x.Pct < warn[i].Full {
-			continue
-		}
-		if !near || x.Full-x.Pct < w.Full-w.Pct {
-			w = x
-		}
-		if near = true; x.ResetsAt.After(until) {
-			until = x.ResetsAt
+	for i, w := range p.Windows(u, now) {
+		if w.Pct >= warn[i].Full {
+			near = append(near, w)
 		}
 	}
-	return w, until, near
+	slices.SortStableFunc(near, func(a, b Window) int { return cmp.Compare(a.Full-a.Pct, b.Full-b.Pct) })
+	return near
 }
 
 // Limited reports whether usage is at 100% at now: Claude refuses requests until a reset.

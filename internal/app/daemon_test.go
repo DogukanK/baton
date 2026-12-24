@@ -1352,6 +1352,56 @@ func TestWarningNamesTheLimit(t *testing.T) {
 	}
 }
 
+// Each limit has its own warning. The weekly one resets in days, and the 5-hour one fills up many times until then.
+func TestEachLimitIsWarnedOf(t *testing.T) {
+	const five, week = "work is at 86% of its 5-hour limit. baton moves Claude Code to home at 95%.", "work is at 86% of its weekly limit. baton moves Claude Code to home at 95%."
+	e := newSwitchEnv(t)
+	e.autoSwitch(t)
+	accts, _ := e.a.Store.Accounts()
+	for _, c := range []struct {
+		hour       int // since now0. A 5-hour window ends at 5, 10, ...
+		five, week float64
+		want       []string
+	}{
+		{0, 30, 86, []string{week}},
+		{1, 86, 86, []string{five}},
+		{2, 90, 90, nil}, // both told
+		{5, 50, 90, nil},
+		{7, 86, 90, []string{five}}, // the next window
+		{60, 86, 40, []string{five}},
+		{61, 86, 86, []string{week}},
+		{170, 85, 86, []string{week}}, // both at once: one message, about the closer one
+		{171, 86, 86, nil},
+	} {
+		at := now0.Add(time.Duration(c.hour) * time.Hour)
+		us := map[state.AccountKey]state.Usage{keyB: {FiveHour: &state.Window{Pct: 10}}, keyA: {
+			FiveHour: &state.Window{Pct: c.five, ResetsAt: now0.Add(time.Duration(c.hour/5+1) * 5 * time.Hour)},
+			SevenDay: &state.Window{Pct: c.week, ResetsAt: now0.Add(time.Duration(c.hour/60+1) * 60 * time.Hour)}}}
+		e.notes, e.a.notified = nil, nil
+		if err := e.a.warnNearing(accts, e.state(t), us, e.config(t).Settings, at); err != nil || !slices.Equal(e.notes, c.want) {
+			t.Errorf("%d hours in: %q, want %q (err %v)", c.hour, e.notes, c.want, err)
+		}
+	}
+}
+
+// Being warned of one account says nothing about the next. Without a known reset the warning holds for an hour.
+func TestEachAccountIsWarnedOf(t *testing.T) {
+	e := newSwitchEnv(t)
+	accts, _ := e.a.Store.Accounts()
+	us := map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 86}}, keyB: {FiveHour: &state.Window{Pct: 86}}}
+	for _, c := range []struct {
+		on    state.AccountKey
+		after time.Duration
+		want  int
+	}{{keyA, 0, 1}, {keyB, time.Minute, 1}, {keyB, time.Hour, 0}, {keyB, 61 * time.Minute, 1}} {
+		e.notes, e.a.notified = nil, nil
+		e.a.updateState(func(s *state.State) { s.ActiveCode = &c.on })
+		if err := e.a.warnNearing(accts, e.state(t), us, e.config(t).Settings, now0.Add(c.after)); err != nil || len(e.notes) != c.want {
+			t.Errorf("%s in, on %v: %q, want %d (err %v)", c.after, c.on, e.notes, c.want, err)
+		}
+	}
+}
+
 func TestWarningNamesTheAccountAutoSwitchWouldPick(t *testing.T) {
 	e := newSwitchEnv(t)
 	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 90}, limit: map[string]string{"at-B": ""}}

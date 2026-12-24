@@ -116,7 +116,6 @@ type State struct {
 	DesktopDisabled       bool        `json:"desktopDisabled"`
 	DesktopDisabledReason string      `json:"desktopDisabledReason,omitempty"`
 	WarnedAccount         *AccountKey `json:"warnedAccount,omitempty"`       // the active account baton last warned was nearly full
-	WarnedUntil           time.Time   `json:"warnedUntil"`                   // until that warning's window resets
 	UpdateCheckedAt       time.Time   `json:"updateCheckedAt"`               // last check for a baton update
 	UpdateCheckFailed     bool        `json:"updateCheckFailed,omitempty"`   // that one got no answer
 	UpdateVersion         string      `json:"updateVersion,omitempty"`       // newer release that check found, like "1.2.3"
@@ -126,6 +125,8 @@ type State struct {
 	SessionsKept          bool        `json:"sessionsKept,omitempty"`        // baton turned Claude Code's account question off: undone by uninstall
 	SessionsAsked         bool        `json:"sessionsAsked,omitempty"`       // the user chose whether open sessions go on after a switch: don't ask again
 	RanVersion            string      `json:"ranVersion,omitempty"`          // the version the daemon last started as, to tell the user it was updated
+	// Warned: a limit of WarnedAccount, by its name in engine.Window -> when the window ends that the user was warned of
+	Warned map[string]time.Time `json:"warned,omitempty"`
 	// Resumed: Claude Code session id -> the LastSwitch `baton hook --resume` woke it for, so it wakes once per switch
 	Resumed map[string]time.Time `json:"resumed,omitempty"`
 	// WentOn: a chat in Desktop's Code tab -> the limit's stop after which baton had it go on, so it does once per stop
