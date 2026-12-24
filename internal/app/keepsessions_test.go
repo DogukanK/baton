@@ -76,14 +76,7 @@ func (e *switchEnv) ask(t *testing.T, on, ok bool) (asked bool) {
 	return asked
 }
 
-func (e *switchEnv) keeps(t *testing.T) bool {
-	t.Helper()
-	set, err := e.a.Store.Settings()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return set.KeepSessions
-}
+func (e *switchEnv) keeps(t *testing.T) bool { t.Helper(); return e.config(t).KeepSessions }
 
 // The daemon asks once there are two accounts, until it has an answer, and changes nothing before a yes.
 func TestKeepSessionsAsksOnce(t *testing.T) {
@@ -134,14 +127,14 @@ func TestKeepSessionsMenuBeatsTheDialog(t *testing.T) {
 }
 
 func TestKeepSessionsLeavesTheUsersChoice(t *testing.T) {
-	for v, on := range map[string]bool{"0": false, "1": true} {
+	for v, on := range map[string]bool{"0": false, "1": true, "true": true} {
 		e := newSwitchEnv(t)
 		own := `{"env":{"` + doctor.AccountDialogEnv + `":"` + v + `"}}`
 		claudeSettings(t, own)
 		if e.ask(t, !on, true) || claudeSettings(t) != own || e.keeps(t) != on || e.state(t).SessionsKept {
 			t.Fatalf("%s: %s", v, claudeSettings(t))
 		}
-		if err := e.a.undoKeepSessions(); err != nil || claudeSettings(t) != own {
+		if err := e.a.undoKeepSessions(true); err != nil || claudeSettings(t) != own {
 			t.Fatalf("uninstall: %v %s", err, claudeSettings(t))
 		}
 	}
@@ -165,9 +158,10 @@ func TestKeepSessionsLeavesTheUsersChoice(t *testing.T) {
 
 func TestUninstallTakesTheSettingOut(t *testing.T) {
 	e := newSwitchEnv(t)
+	recordRuns(e.a, true)
 	claudeSettings(t, `{"env":{"A":"1"}}`)
 	e.ask(t, true, true)
-	if err := e.a.undoKeepSessions(); err != nil || claudeSettings(t) != `{"env":{"A":"1"}}` || e.state(t).SessionsKept || e.keeps(t) {
+	if err := e.a.Uninstall(false); err != nil || claudeSettings(t) != `{"env":{"A":"1"}}` || e.state(t).SessionsKept || e.keeps(t) {
 		t.Fatalf("%v %s", err, claudeSettings(t))
 	}
 	if !e.ask(t, false, true) {
@@ -177,16 +171,21 @@ func TestUninstallTakesTheSettingOut(t *testing.T) {
 	e.a.SetKeepSessions(true)
 	own := filepath.Join(paths.Home(), "settings.json")
 	os.WriteFile(own, []byte(`{"cooldown": "soon"}`), 0o600)
-	if err := e.a.undoKeepSessions(); err != nil || claudeSettings(t) != `{"env":{"A":"1"}}` || e.state(t).SessionsKept || e.state(t).SessionsAsked || readFile(t, own) != `{"cooldown": "soon"}` {
+	if err := e.a.Uninstall(false); err != nil || claudeSettings(t) != `{"env":{"A":"1"}}` || e.state(t).SessionsKept || e.state(t).SessionsAsked || readFile(t, own) != `{"cooldown": "soon"}` {
 		t.Fatalf("%v %s, state %+v", err, claudeSettings(t), e.state(t))
 	}
 }
 
-// A settings.json from an older baton doesn't name it: off.
-func TestKeepSessionsIsOffAfterAnUpgrade(t *testing.T) {
+// baton 0.2.2 and 0.3.0 had it in their settings.json too. What counts is what Claude Code goes by.
+func TestKeepSessionsAfterAnUpgrade(t *testing.T) {
 	e := newSwitchEnv(t)
-	os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte(`{"thresholdPct":80,"hysteresisPct":10,"cooldown":"5m","pollEvery":"1m","inputIdle":"1m","strategy":"best"}`), 0o600)
-	if set, err := e.a.Store.Settings(); err != nil || set.KeepSessions || set.ThresholdPct != 80 {
-		t.Fatalf("%+v %v", set, err)
+	for _, old := range []string{"true", "false"} {
+		os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte(`{"thresholdPct":80,"keepSessions":`+old+`}`), 0o600)
+		if claudeSettings(t, `{}`); e.keeps(t) || e.config(t).ThresholdPct != 80 {
+			t.Errorf("%s: on, although Claude Code asks: %+v", old, e.config(t))
+		}
+		if claudeSettings(t, `{"env":{`+dialogLine+`}}`); !e.keeps(t) {
+			t.Errorf("%s: off, although Claude Code doesn't ask", old)
+		}
 	}
 }

@@ -108,7 +108,12 @@ func configCmd(a *app.App, rest []string, jsonOut bool) error {
 		if err := a.ResetConfig(); err != nil {
 			return err
 		}
-		text = func(state.Config) string { return "Every setting is back to its default.\n" }
+		text = func(c state.Config) string {
+			if c.KeepSessions {
+				return "Every setting is back to its default, except sessions: you turned that on in Claude Code's settings yourself.\n"
+			}
+			return "Every setting is back to its default.\n"
+		}
 	} else if _, err := a.Store.Settings(); err != nil {
 		return fmt.Errorf("%w.\nFix it in %s, or run `baton config reset`.", err, filepath.Join(paths.Home(), "settings.json"))
 	} else if len(rest) > 0 {

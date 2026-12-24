@@ -28,7 +28,6 @@ type Settings struct {
 	Quiet                          time.Duration // 0: Desktop never leaves an account that isn't full
 	Notifications                  string        // NotifyAll or NotifyImportant
 	MenuBar                        string        // BarAccount, BarBoth, BarUsage or BarIcon
-	KeepSessions                   bool
 	AutoContinue                   bool
 	CatchUp                        time.Duration // how long ago a limit may have stopped a chat for AutoContinue to take it up
 	ChatHandoff                    bool
@@ -69,11 +68,11 @@ const (
 	MaxCatchUp  = 7 * 24 * time.Hour // the most CatchUp can be
 )
 
-// Config is all that `baton config` shows: the Settings, and auto-switch, which is in state.json because adding the
-// first account turns it on.
+// Config is all that `baton config` shows: the Settings and two that aren't in settings.json.
 type Config struct {
 	Settings
-	AutoSwitch bool
+	AutoSwitch   bool // in state.json, because adding the first account turns it on
+	KeepSessions bool // in Claude Code's settings
 }
 
 // Setting is one thing the user can change.
@@ -85,7 +84,7 @@ type Setting struct {
 	Default string   // as Set takes it
 	Offer   []string // what the menu offers of a number or a time, as Set takes it
 	values
-	key string // in settings.json; "" for auto-switch
+	key string // in settings.json; "" when it isn't there
 	at  func(c *Config) any
 }
 
@@ -151,7 +150,7 @@ var AllSettings = []Setting{
 
 	{Name: "sessions", Group: "Chats and sessions", Label: "Keep open sessions going", Default: "off", values: onOff{},
 		Help: "Claude Code doesn't stop open sessions after a switch to ask about the account",
-		key:  "keepSessions", at: func(c *Config) any { return &c.KeepSessions }},
+		at:   func(c *Config) any { return &c.KeepSessions }},
 	{Name: "autocontinue", Group: "Chats and sessions", Label: "Continue after a switch", Default: "off", values: onOff{},
 		Help: "work that a limit stopped goes on by itself after a switch",
 		key:  "autoContinue", at: func(c *Config) any { return &c.AutoContinue }},

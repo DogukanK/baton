@@ -17,7 +17,7 @@ import (
 func (a *App) Config() (state.Config, error) {
 	set, err := a.Store.Settings()
 	st, serr := a.Store.State()
-	return state.Config{Settings: set, AutoSwitch: st.AutoSwitch}, cmp.Or(err, serr)
+	return state.Config{Settings: set, AutoSwitch: st.AutoSwitch, KeepSessions: sessionsGoOn()}, cmp.Or(err, serr)
 }
 
 // tellMistake tells the user, once for each, that baton can't read settings.json. Until it can it does nothing by
@@ -48,7 +48,7 @@ func (a *App) Configure(name, value string) error {
 	if err != nil {
 		return err
 	}
-	if x.Name == "sessions" { // that one is in Claude Code's settings too
+	if x.Name == "sessions" { // that one is in Claude Code's settings
 		var c state.Config
 		if err := x.Set(&c, value); err != nil {
 			return err
@@ -70,7 +70,7 @@ func (a *App) Configure(name, value string) error {
 	return a.saveConfig(c)
 }
 
-// saveConfig saves c. The caller holds the store lock.
+// saveConfig saves c, but for what is in Claude Code's settings. The caller holds the store lock.
 func (a *App) saveConfig(c state.Config) error {
 	st, err := a.Store.State()
 	if err != nil {
@@ -83,26 +83,17 @@ func (a *App) saveConfig(c state.Config) error {
 	return errors.Join(a.Store.SaveSettings(c.Settings), a.Store.SaveState(st))
 }
 
-// ResetConfig puts every setting back to its default, also when settings.json can't be read any more.
+// ResetConfig puts every setting back to its default, also when settings.json can't be read any more. What the user wrote
+// into Claude Code's settings stays.
 func (a *App) ResetConfig() error {
+	if err := a.undoKeepSessions(false); err != nil {
+		return err
+	}
 	unlock, err := a.Store.Lock()
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	st, err := a.Store.State()
-	if err != nil {
-		return err
-	}
-	if set, err := a.Store.Settings(); set.KeepSessions || err != nil && st.SessionsKept { // that one is in Claude Code's settings too
-		if err := dontAskInClaude(false); err != nil {
-			return err
-		}
-		st.SessionsAsked, st.SessionsKept = true, false
-		if err := a.Store.SaveState(st); err != nil {
-			return err
-		}
-	}
 	return a.saveConfig(state.DefaultConfig())
 }
 

@@ -85,25 +85,45 @@ func TestResetConfig(t *testing.T) {
 	if err := e.a.ResetConfig(); err != nil || e.config(t) != state.DefaultConfig() || strings.Contains(claudeSettings(t), doctor.AccountDialogEnv) {
 		t.Fatalf("err %v, config %+v, Claude Code's settings %s", err, e.config(t), claudeSettings(t))
 	}
-	// what the user wrote into Claude Code's settings without baton stays
-	own := `{"env":{"` + doctor.AccountDialogEnv + `":"1"}}`
-	os.WriteFile(filepath.Join(paths.ClaudeHome(), "settings.json"), []byte(own), 0o600)
-	if err := e.a.ResetConfig(); err != nil || claudeSettings(t) != own {
-		t.Fatalf("err %v, Claude Code's settings %s", err, claudeSettings(t))
-	}
-	// and it is the way out of a file that can't be read
+	// it is the way out of a file that can't be read
 	os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte(`{"cooldown": "soon"}`), 0o600)
 	if err := e.a.Configure("threshold", "80"); err == nil {
 		t.Fatal("a broken file was overwritten")
 	}
-	if err := e.a.ResetConfig(); err != nil || e.config(t) != state.DefaultConfig() || claudeSettings(t) != own {
-		t.Fatalf("err %v, config %+v, Claude Code's settings %s", err, e.config(t), claudeSettings(t))
+	if err := e.a.ResetConfig(); err != nil || e.config(t) != state.DefaultConfig() {
+		t.Fatalf("err %v, config %+v", err, e.config(t))
 	}
-	// also for what baton did to Claude Code's settings: that it did can't be read there
 	e.set(t, "sessions", "on")
-	os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte(`{"keepSessions": tru}`), 0o600)
+	os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte(`{"cooldown": "soon"}`), 0o600)
 	if err := e.a.ResetConfig(); err != nil || e.config(t) != state.DefaultConfig() || strings.Contains(claudeSettings(t), doctor.AccountDialogEnv) || e.state(t).SessionsKept {
 		t.Fatalf("err %v, config %+v, Claude Code's settings %s", err, e.config(t), claudeSettings(t))
+	}
+	if !e.state(t).SessionsAsked {
+		t.Error("baton asks about open sessions again, although the user has chosen")
+	}
+}
+
+// Whether open sessions go on is up to Claude Code's settings, whoever wrote it there: that is what baton shows, and a
+// reset takes out only what baton put in.
+func TestSessionsSettingSaysWhatClaudeCodeDoes(t *testing.T) {
+	e := newSwitchEnv(t)
+	own := `{"env":{"` + doctor.AccountDialogEnv + `":"1"}}`
+	claudeSettings(t, own)
+	if due, err := e.a.keepSessionsDue(); due || err != nil || !e.config(t).KeepSessions { // the daemon has taken note of it
+		t.Fatalf("due %v, err %v, config %+v", due, err, e.config(t))
+	}
+	if err := e.a.ResetConfig(); err != nil || claudeSettings(t) != own || !e.config(t).KeepSessions {
+		t.Fatalf("err %v, config %+v, Claude Code's settings %s", err, e.config(t), claudeSettings(t))
+	}
+	claudeSettings(t, `{}`) // taken out by hand
+	if e.config(t).KeepSessions {
+		t.Error("shown as on although Claude Code asks")
+	}
+	if due, err := e.a.keepSessionsDue(); due || err != nil {
+		t.Errorf("baton asks about what the user has chosen themselves: %v, err %v", due, err)
+	}
+	if e.set(t, "sessions", "on"); !e.config(t).KeepSessions || !strings.Contains(claudeSettings(t), doctor.AccountDialogEnv) {
+		t.Errorf("on: %s", claudeSettings(t))
 	}
 }
 

@@ -27,7 +27,7 @@ Everything lives in `~/.baton/` (mode 0700). Secrets live in the Keychain, never
 - `state.json`: active account for Code and for Desktop, a Claude Code switch in progress, a pending Desktop switch, whether a restore of Desktop's login was cut off, whether the login it got last still has to prove that it works, which stopped chats went on after a switch, backoffs, the last update check and what it found, a failed auto-update, the version that last ran
 - `update/`: a release download while it is checked; deleted right after
 - `usage.json`: last usage reading per account
-- `settings.json`: every setting but auto-switch, which is in `state.json` (see [Settings](#settings))
+- `settings.json`: every setting but two (see [Settings](#settings)): auto-switch is in `state.json`, and `sessions` in `~/.claude/settings.json`
 - `desktop/<account uuid>/`: that account's saved Desktop login
 - `backups/`: the first `baton add` saves Claude Code's login in the Keychain as `backup:<time>` and copies Desktop's login to `backups/<time>/desktop`. A Desktop login baton can't file under an account is copied to `backups/<time>-unsaved-<account uuid>` before a switch replaces it, and the Code tab entries of deleted chats to `backups/<time>-chats`; those copies are kept 30 days (`keep`)
 - Keychain, service `baton`, account `<account uuid>:<org uuid>:code`: that account's Claude Code token. `<same>-spare` holds other logins of that account while baton can't tell which one works

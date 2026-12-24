@@ -15,6 +15,7 @@ import (
 
 	"github.com/DogukanK/baton/internal/app"
 	"github.com/DogukanK/baton/internal/desktop"
+	"github.com/DogukanK/baton/internal/doctor"
 	"github.com/DogukanK/baton/internal/keychain"
 	"github.com/DogukanK/baton/internal/oauth"
 	"github.com/DogukanK/baton/internal/paths"
@@ -89,6 +90,13 @@ func TestConfigCommand(t *testing.T) {
 			t.Errorf("baton %s printed\n%s\nwant\n%s", c.args, got, c.want)
 		}
 	}
+	// what a reset leaves is said
+	os.MkdirAll(paths.ClaudeHome(), 0o700)
+	os.WriteFile(filepath.Join(paths.ClaudeHome(), "settings.json"), []byte(`{"env":{"`+doctor.AccountDialogEnv+`":"1"}}`), 0o600)
+	if got, want := printed(t, false, "config", "reset"), "Every setting is back to its default, except sessions: you turned that on in Claude Code's settings yourself.\n"; got != want {
+		t.Errorf("reset printed %q, want %q", got, want)
+	}
+	os.Remove(filepath.Join(paths.ClaudeHome(), "settings.json"))
 	for _, args := range []string{"config", "config threshold", "config threshold 80"} { // for a script it is always all of them
 		var got map[string]any
 		if err := json.Unmarshal([]byte(printed(t, true, strings.Fields(args)...)), &got); err != nil || len(got) != len(state.AllSettings) {

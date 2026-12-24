@@ -26,7 +26,7 @@ func TestSettingsRoundTrip(t *testing.T) {
 	in := Settings{ThresholdPct: 87.5, HysteresisPct: 5, WeeklyPct: 90, WarnPct: 3, Strategy: "order", Cooldown: 150 * time.Second, StayWithin: time.Hour,
 		PollEvery: 30 * time.Second, ReadEvery: 10 * time.Minute, InputIdle: 15 * time.Second, Desktop: "ask", DesktopNotice: time.Minute, ChatNotice: time.Hour,
 		Postpone: 2 * time.Hour, Quiet: 20 * time.Minute, Notifications: "important", MenuBar: "icon",
-		CatchUp: 12 * time.Hour, KeepCopies: 90 * 24 * time.Hour, UpdateCheck: 6 * time.Hour, ChatHandoff: true, AutoUpdate: true, KeepSessions: true}
+		CatchUp: 12 * time.Hour, KeepCopies: 90 * 24 * time.Hour, UpdateCheck: 6 * time.Hour, ChatHandoff: true, AutoUpdate: true}
 	if err := s.SaveSettings(in); err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func TestSettingsFromAnOldFile(t *testing.T) {
 		"strategy": "order", "chatHandoff": true, "autoContinue": true, "autoUpdate": false, "keepSessions": true}`)
 	want := DefaultConfig().Settings
 	want.ThresholdPct, want.InputIdle, want.Strategy = 80, 2*time.Minute, "order"
-	want.ChatHandoff, want.AutoContinue, want.KeepSessions = true, true, true
+	want.ChatHandoff, want.AutoContinue = true, true
 	if err != nil || got != want {
 		t.Fatalf("got %+v, err %v, want %+v", got, err, want)
 	}
@@ -58,9 +58,9 @@ func TestSettingsFromAnOldFile(t *testing.T) {
 
 // Someone edits the file by hand. What `baton config` takes can stand there too.
 func TestSettingsByHand(t *testing.T) {
-	got, err := settingsFrom(t, `{"thresholdPct": "85%", "weeklyPct": "same", "warnPct": "off", "cooldown": "off", "stayWithin": "1 hour", "autoUpdate": "on", "keepSessions": true, "desktop": " Ask "}`)
+	got, err := settingsFrom(t, `{"thresholdPct": "85%", "weeklyPct": "same", "warnPct": "off", "cooldown": "off", "stayWithin": "1 hour", "autoUpdate": "on", "autoContinue": true, "desktop": " Ask "}`)
 	want := DefaultConfig().Settings
-	want.ThresholdPct, want.WarnPct, want.Cooldown, want.StayWithin, want.AutoUpdate, want.KeepSessions, want.Desktop = 85, 0, 0, time.Hour, true, true, "ask"
+	want.ThresholdPct, want.WarnPct, want.Cooldown, want.StayWithin, want.AutoUpdate, want.AutoContinue, want.Desktop = 85, 0, 0, time.Hour, true, true, "ask"
 	if err != nil || got != want {
 		t.Fatalf("got %+v, err %v, want %+v", got, err, want)
 	}

@@ -226,7 +226,7 @@ func (a *App) Uninstall(purge bool) error {
 	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if err := a.undoKeepSessions(); err != nil { // no reason to stop here: the setting works without baton too
+	if err := a.undoKeepSessions(true); err != nil { // no reason to stop here: the setting works without baton too
 		a.logf("uninstall: keep open sessions going: %v", err)
 	}
 	if !purge {
