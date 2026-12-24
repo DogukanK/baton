@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/DogukanK/baton/internal/chats"
+	"github.com/DogukanK/baton/internal/desktop"
 	"github.com/DogukanK/baton/internal/keychain"
 	"github.com/DogukanK/baton/internal/paths"
 	"github.com/DogukanK/baton/internal/state"
@@ -61,16 +62,23 @@ func TestOfferHandoffNamesAccountAndMarks(t *testing.T) {
 // --- end to end ---
 
 type fakeDesktop struct {
-	running                    bool
-	runErr, quitErr            error
+	running, inside            bool
+	runErr, quitErr, cmdErr    error
 	activated, quits, launches int
+	commands                   int
+	forced                     []bool // of each quit
 }
 
 func (f *fakeDesktop) Running() (bool, error) { return f.running, f.runErr }
-func (f *fakeDesktop) Quit(time.Duration) error {
-	f.quits++
+func (f *fakeDesktop) Inside() (bool, error)  { return f.inside, nil }
+func (f *fakeDesktop) Commands() (int, error) { return f.commands, f.cmdErr }
+func (f *fakeDesktop) Quit(ctx context.Context, force bool) error {
+	f.quits, f.forced = f.quits+1, append(f.forced, force)
 	if f.quitErr != nil {
 		return f.quitErr
+	}
+	if ctx.Err() != nil {
+		return desktop.ErrQuitRefused
 	}
 	f.running = false
 	return nil
@@ -133,6 +141,7 @@ func newHandoffEnv(t *testing.T) *handoffEnv {
 	root := t.TempDir()
 	t.Setenv("BATON_HOME", filepath.Join(root, ".baton"))
 	t.Setenv("BATON_DESKTOP_DIR", filepath.Join(root, "Claude"))
+	t.Setenv("BATON_DESKTOP_LOG", filepath.Join(root, "main.log"))
 	const pw = "pw"
 	writeCookies(t, filepath.Join(root, ".baton", "desktop", "acct-1"), pw, "snap")
 	writeCookies(t, filepath.Join(root, "Claude"), pw, "live")

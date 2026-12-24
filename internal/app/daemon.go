@@ -30,9 +30,9 @@ const (
 	unhealthyAfter  = 3
 	logCap          = 1 << 20
 
-	usageEvery   = 3 * time.Minute // per account, whatever the tick
-	hotEvery     = time.Minute     // the active Code account while its last reading is at or over hotPct
-	hotPct       = 80
+	// Per account, whatever the tick, also close to the limit: the endpoint answers about 28 requests an hour and then
+	// none for an hour (measured by claude-swap), which would leave baton blind just when it counts.
+	usageEvery   = 3 * time.Minute
 	tickSlack    = 10 * time.Second // the tick's jitter: a 60 s interval must not skip a 50 s tick
 	backoffFirst = 2 * time.Minute  // HTTP 429 without Retry-After: doubles up to backoffMax
 	backoffMax   = 30 * time.Minute
@@ -42,6 +42,7 @@ const (
 // fetchSched is one account's usage schedule, in memory only.
 type fetchSched struct {
 	at, until time.Time     // last usage attempt; no attempt before until (HTTP 429)
+	refusal   string        // that 429
 	backoff   time.Duration // last 429 wait without Retry-After; 0 after a success
 }
 
@@ -121,7 +122,7 @@ func (a *App) Work(f func() error) error {
 	return err
 }
 
-// pruneOld deletes the login backups and chat transcripts that are over their 30 days, at most once a day: the daemon
+// pruneOld deletes the backups and chat transcripts that are over their 30 days, at most once a day: the daemon
 // can run for weeks.
 func (a *App) pruneOld() {
 	now := a.clock().Round(0) // wall time: the monotonic clock stands still while the Mac sleeps
@@ -129,8 +130,8 @@ func (a *App) pruneOld() {
 		return
 	}
 	a.prunedAt = now
-	if err := pruneUnsavedBackups(now); err != nil {
-		a.logf("prune old Desktop login backups: %v", err)
+	if err := pruneBackups(now); err != nil {
+		a.logf("prune old backups: %v", err)
 	}
 	if err := pruneHandoffs(now); err != nil {
 		a.logf("prune old chat transcripts: %v", err)
@@ -227,6 +228,10 @@ func (a *App) Tick(ctx context.Context) error {
 	a.learnLogin(ctx, false)
 	a.followLive()
 	a.followDesktop()
+	a.checkLogin(false)
+	if err := a.keepGoingOn(); err != nil {
+		a.logf("keep the stopped chats for Claude Desktop: %v", err)
+	}
 	accts, err := a.Store.Accounts()
 	if err != nil {
 		return err
@@ -245,13 +250,12 @@ func (a *App) Tick(ctx context.Context) error {
 	var wg sync.WaitGroup
 	for i, x := range accts {
 		active := st.ActiveCode != nil && *st.ActiveCode == x.Key
-		// The active account is read even if disabled: it may need leaving. So is the one Desktop is on while an
-		// automatic Desktop switch waits for it to run out.
-		leaving := st.PendingDesktop != nil && !st.PendingManual && st.ActiveDesktop != nil && *st.ActiveDesktop == x.Key
-		if (x.Disabled && !active && !leaving) || !x.HasCode {
+		// The active account is read even if disabled: it may need leaving. So is the one Desktop is on.
+		desktops := st.ActiveDesktop != nil && *st.ActiveDesktop == x.Key
+		if (x.Disabled && !active && !desktops) || !x.HasCode {
 			continue
 		}
-		if !a.due(x.Key, us[x.Key], active, now) {
+		if !a.due(x.Key, us[x.Key], now) {
 			if err := a.saveUnsaved(x.Key); err != nil { // a rotated token must not wait for the next fetch
 				a.logf("account %s: %v", x.Key.AccountUUID, err)
 			}
@@ -563,7 +567,7 @@ func (a *App) clock() time.Time {
 
 // due reports whether k's usage should be fetched now. Before the first attempt (daemon start) the stored
 // reading's age counts, so restarts don't fetch fresh readings again.
-func (a *App) due(k state.AccountKey, u state.Usage, active bool, now time.Time) bool {
+func (a *App) due(k state.AccountKey, u state.Usage, now time.Time) bool {
 	a.mu.Lock()
 	f, ok := a.fetch[k]
 	a.mu.Unlock()
@@ -573,11 +577,7 @@ func (a *App) due(k state.AccountKey, u state.Usage, active bool, now time.Time)
 	if now.Before(f.at) { // the clock moved back: these times say nothing any more
 		return true
 	}
-	every := usageEvery
-	if active && ((u.FiveHour != nil && u.FiveHour.Pct >= hotPct) || (u.SevenDay != nil && u.SevenDay.Pct >= hotPct)) {
-		every = hotEvery
-	}
-	return !now.Before(f.until) && now.Sub(f.at) >= every-tickSlack
+	return !now.Before(f.until) && now.Sub(f.at) >= usageEvery-tickSlack
 }
 
 // schedule records each usage attempt. A 429 waits Retry-After, or else a backoff of 2 min doubling to 30 min;
@@ -600,13 +600,23 @@ func (a *App) schedule(rs []pollResult, now time.Time) {
 				f.backoff = min(max(2*f.backoff, backoffFirst), backoffMax)
 				wait = f.backoff
 			}
-			f.until = now.Add(wait)
+			f.until, f.refusal = now.Add(wait), r.err.Error()
 			a.logf("account %s: usage rate limited, next try in %s", r.key.AccountUUID, wait.Round(time.Second))
 		} else if r.err == nil {
 			f.backoff = 0
 		}
 		a.fetch[r.key] = f
 	}
+}
+
+// refused is the answer because of which k's usage isn't asked for at now; "" when there is none.
+func (a *App) refused(k state.AccountKey, now time.Time) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if f := a.fetch[k]; now.Before(f.until) {
+		return f.refusal
+	}
+	return ""
 }
 
 // poll reads one account's usage. The active account's live token belongs to Claude Code and is never
@@ -871,8 +881,8 @@ func hasUnsaved(k state.AccountKey) bool { _, err := os.Stat(unsavedMarker(k)); 
 
 // saveReadings merges poll results into usage and accounts under the store lock, re-reading both first so a
 // concurrent CLI change survives. A failed reading keeps the last numbers and FetchedAt (the last good
-// reading); a 429 does not even record the error while that reading is younger than staleAfter, unless it replaces
-// a login error: the login works again by then.
+// reading); a 429 does not even record the error until that reading is staleAfter old, unless it replaces a login
+// error: the login works again by then.
 // It returns the accounts that just became unhealthy.
 func (a *App) saveReadings(rs []pollResult, now time.Time) (sick []state.AccountKey, err error) {
 	unlock, err := a.Store.Lock()
@@ -914,8 +924,10 @@ func (a *App) saveReadings(rs []pollResult, now time.Time) (sick []state.Account
 			// A fresh reading under 100% doesn't undo a limit Claude Code just hit. A mark further ahead than LimitHit
 			// ever sets one was made while the clock was wrong. The clock is read here, not when the tick began, since
 			// the limit may have been hit in between.
-			if left := us[r.key].HitUntil.Sub(a.clock()); left > 0 && left <= staleAfter {
-				nu.HitUntil = us[r.key].HitUntil
+			// A model's stop stays known while its limit is used up: a switch may still be waiting because of it.
+			hit := us[r.key]
+			if left := hit.HitUntil.Sub(a.clock()); left > 0 && left <= staleAfter || left <= 0 && engine.ModelOut(nu, hit.HitModel, now) {
+				nu.HitUntil, nu.HitModel = hit.HitUntil, hit.HitModel
 			}
 			us[r.key] = nu
 		}
@@ -929,6 +941,12 @@ func (a *App) saveReadings(rs []pollResult, now time.Time) (sick []state.Account
 			}
 		case r.healthy:
 			x.RefreshFailures, x.Unhealthy = 0, false
+		}
+	}
+	for k, u := range us { // a refusal can last longer than that, and nobody asks meanwhile
+		if why := a.refused(k, now); why != "" && u.Err == "" && now.Sub(u.FetchedAt) >= staleAfter {
+			u.Err, u.ReadFailed = why, true
+			us[k] = u
 		}
 	}
 	if err := a.Store.SaveUsage(us); err != nil {
@@ -988,19 +1006,51 @@ func (a *App) autoSwitch(ctx context.Context) error {
 		}
 		a.notify(msg)
 		errs = append(errs, a.updateState(func(s *state.State) { s.NotifiedAllExhausted = true }))
+	case !d.StayUntil.IsZero():
+		if d.StayUntil.Sub(a.stayTold).Abs() > time.Minute { // each reading gives the same reset a little differently
+			a.stayTold = d.StayUntil
+			a.logf("account %s is out, but has room again at %s: staying", st.ActiveCode.AccountUUID, clockLabel(d.StayUntil, now))
+			a.notify(a.displayName(*st.ActiveCode) + " has room again at " + clockLabel(d.StayUntil, now) +
+				", so baton stays on it. A session stopped by the limit goes on by itself then.")
+		}
 	case st.NotifiedAllExhausted && st.ActiveCode != nil && !engine.Exhausted(us[*st.ActiveCode], set, now):
 		// a target showing up is handled by the switch above; this is the active account's own reset
 		a.logf("account %s has room again", st.ActiveCode.AccountUUID)
-		a.notify(a.displayName(*st.ActiveCode) + " has room again. A session stopped by the limit goes on when you send it a message.")
+		a.notify(a.displayName(*st.ActiveCode) + " has room again. A session that waits at the limit goes on by itself.")
 		errs = append(errs, a.updateState(func(s *state.State) { s.NotifiedAllExhausted = false }))
 	}
 	if !d.Switch && st.AutoSwitch && st.ActiveCode != nil {
 		errs = append(errs, a.warnNearing(accts, st, us, set, now))
 	}
 	if ctx.Err() == nil { // else baton quit meanwhile; the switch stays pending for the next start
+		errs = append(errs, a.decideDesktop(accts, us, set, now))
 		_, _, err = a.TryDesktop(ctx, false)
 	}
 	return errors.Join(append(errs, err)...)
+}
+
+// decideDesktop makes a Desktop switch pending when Desktop is on another account than Claude Code and runs out there.
+func (a *App) decideDesktop(accts []state.Account, us map[state.AccountKey]state.Usage, set state.Settings, now time.Time) error {
+	st, err := a.Store.State() // read again: Claude Code may have switched just now, and Desktop follows it then
+	if err != nil || st.ActiveDesktop == nil || noDesktop() {
+		return err
+	}
+	saved := slices.Clone(accts)
+	for i, x := range accts {
+		saved[i].HasDesktop = savedDesktop(accts, x.Key) // a saved login can have ended since
+	}
+	if _, ok := engine.DecideDesktop(now, st, set, saved, us); !ok {
+		return nil
+	}
+	return a.updateState(func(s *state.State) {
+		if to, ok := engine.DecideDesktop(now, *s, set, saved, us); ok { // still: the user may have switched
+			a.logf("auto-switch: Claude Desktop's account %s is nearly full", s.ActiveDesktop.AccountUUID)
+			if s.PendingDesktop == nil {
+				s.PendingSince = time.Now()
+			}
+			s.PendingDesktop, s.PendingReason, s.NoticeSince = &to, "", time.Time{}
+		}
+	})
 }
 
 // warnNearing tells you once per window that the active account is close to the switch point, and where baton

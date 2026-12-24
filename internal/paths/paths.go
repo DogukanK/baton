@@ -42,6 +42,14 @@ func DesktopInfoPlist() string {
 	return "/Applications/Claude.app/Contents/Info.plist"
 }
 
+// DesktopLog is where Claude Desktop logs what it does.
+func DesktopLog() string {
+	if v := os.Getenv("BATON_DESKTOP_LOG"); v != "" {
+		return v
+	}
+	return filepath.Join(userHome(), "Library", "Logs", "Claude", "main.log")
+}
+
 func userHome() string {
 	h, err := os.UserHomeDir()
 	if err != nil {

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -8,12 +9,13 @@ import (
 )
 
 var (
-	now  = time.Date(2026, 12, 6, 12, 0, 0, 0, time.Local)
-	set  = state.Settings{ThresholdPct: 95, HysteresisPct: 10, Cooldown: 5 * time.Minute, InputIdle: 60 * time.Second, Strategy: "best"}
-	kA   = state.AccountKey{AccountUUID: "a", OrgUUID: "o"}
-	kB   = state.AccountKey{AccountUUID: "b", OrgUUID: "o"}
-	kC   = state.AccountKey{AccountUUID: "c", OrgUUID: "o"}
-	accs = []state.Account{{Key: kA}, {Key: kB}, {Key: kC}}
+	now   = time.Date(2026, 12, 6, 12, 0, 0, 0, time.Local)
+	later = now.Add(4 * time.Hour)
+	set   = state.Settings{ThresholdPct: 95, HysteresisPct: 10, Cooldown: 5 * time.Minute, InputIdle: 60 * time.Second, Strategy: "best"}
+	kA    = state.AccountKey{AccountUUID: "a", OrgUUID: "o"}
+	kB    = state.AccountKey{AccountUUID: "b", OrgUUID: "o"}
+	kC    = state.AccountKey{AccountUUID: "c", OrgUUID: "o"}
+	accs  = []state.Account{{Key: kA}, {Key: kB}, {Key: kC}}
 )
 
 func use(h5, d7 float64, reset time.Time) state.Usage {
@@ -23,27 +25,27 @@ func use(h5, d7 float64, reset time.Time) state.Usage {
 func active() state.State { return state.State{ActiveCode: &kA, AutoSwitch: true} }
 
 func TestDecideSwitchesAtThreshold(t *testing.T) {
-	u := map[state.AccountKey]state.Usage{kA: use(95, 10, now), kB: use(10, 10, now)}
+	u := map[state.AccountKey]state.Usage{kA: use(95, 10, later), kB: use(10, 10, later)}
 	if d := Decide(now, active(), set, accs, u); !d.Switch || d.Target != kB {
 		t.Fatalf("%+v", d)
 	}
-	u[kA] = use(10, 94, now)
+	u[kA] = use(10, 94, later)
 	if d := Decide(now, active(), set, accs, u); d.Switch {
 		t.Fatalf("below threshold switched: %+v", d)
 	}
-	u[kA] = use(10, 96, now) // 7d triggers too
+	u[kA] = use(10, 96, later) // 7d triggers too
 	if d := Decide(now, active(), set, accs, u); !d.Switch {
 		t.Fatal("7d did not trigger")
 	}
 }
 
 func TestDecideBestPicksMostHeadroom(t *testing.T) {
-	u := map[state.AccountKey]state.Usage{kA: use(99, 0, now), kB: use(50, 20, now), kC: use(10, 60, now)}
+	u := map[state.AccountKey]state.Usage{kA: use(99, 0, later), kB: use(50, 20, later), kC: use(10, 60, later)}
 	if d := Decide(now, active(), set, accs, u); d.Target != kB {
 		t.Fatalf("want B (max 50), got %+v", d)
 	}
 	// tie on max: earliest 5h reset wins, zero time last
-	u = map[state.AccountKey]state.Usage{kA: use(99, 0, now), kB: use(30, 0, now.Add(2*time.Hour)), kC: use(30, 0, now.Add(time.Hour))}
+	u = map[state.AccountKey]state.Usage{kA: use(99, 0, later), kB: use(30, 0, now.Add(2*time.Hour)), kC: use(30, 0, now.Add(time.Hour))}
 	if d := Decide(now, active(), set, accs, u); d.Target != kC {
 		t.Fatalf("want C (earlier reset), got %+v", d)
 	}
@@ -54,14 +56,14 @@ func TestDecideBestPicksMostHeadroom(t *testing.T) {
 }
 
 func TestDecideHysteresisSkipsBorderline(t *testing.T) {
-	u := map[state.AccountKey]state.Usage{kA: use(96, 0, now), kB: use(88, 0, now)}
+	u := map[state.AccountKey]state.Usage{kA: use(96, 0, later), kB: use(88, 0, later)}
 	if d := Decide(now, active(), set, accs, u); d.Switch {
 		t.Fatalf("88%% should be skipped: %+v", d)
 	}
 }
 
 func TestDecideCooldown(t *testing.T) {
-	u := map[state.AccountKey]state.Usage{kA: use(99, 0, now), kB: use(10, 0, now)}
+	u := map[state.AccountKey]state.Usage{kA: use(99, 0, later), kB: use(10, 0, later)}
 	st := active()
 	st.LastSwitch = now.Add(-time.Minute)
 	if d := Decide(now, st, set, accs, u); d.Switch {
@@ -74,7 +76,7 @@ func TestDecideCooldown(t *testing.T) {
 }
 
 func TestDecideAllExhaustedStays(t *testing.T) {
-	u := map[state.AccountKey]state.Usage{kA: use(99, 0, now), kB: use(96, 0, now), kC: use(90, 0, now)}
+	u := map[state.AccountKey]state.Usage{kA: use(99, 0, later), kB: use(96, 0, later), kC: use(90, 0, later)}
 	d := Decide(now, active(), set, accs, u)
 	if d.Switch || !d.NotifyAllExhausted {
 		t.Fatalf("%+v", d)
@@ -87,16 +89,16 @@ func TestDecideAllExhaustedStays(t *testing.T) {
 }
 
 func TestDecideUsageErrorKeepsLastNumbers(t *testing.T) {
-	a := use(99, 0, now)
+	a := use(99, 0, later)
 	a.Err = "boom"
-	u := map[state.AccountKey]state.Usage{kA: a, kB: use(10, 0, now)}
+	u := map[state.AccountKey]state.Usage{kA: a, kB: use(10, 0, later)}
 	if d := Decide(now, active(), set, accs, u); !d.Switch || d.Target != kB {
 		t.Fatalf("a failed reading's last numbers still count: %+v", d)
 	}
 	// a candidate whose reading failed only counts when nothing with a good reading has room
-	b := use(10, 0, now)
+	b := use(10, 0, later)
 	b.Err, b.FetchedAt, b.ReadFailed = "boom", now, true
-	u = map[state.AccountKey]state.Usage{kA: use(99, 0, now), kB: b, kC: use(40, 0, now)}
+	u = map[state.AccountKey]state.Usage{kA: use(99, 0, later), kB: b, kC: use(40, 0, later)}
 	if d := Decide(now, active(), set, accs, u); d.Target != kC {
 		t.Fatalf("a good reading must win over a failed one: %+v", d)
 	}
@@ -107,7 +109,7 @@ func TestDecideUsageErrorKeepsLastNumbers(t *testing.T) {
 }
 
 func TestDecideSkipsDisabledAndUnhealthy(t *testing.T) {
-	u := map[state.AccountKey]state.Usage{kA: use(99, 0, now), kB: use(1, 0, now), kC: use(20, 0, now)}
+	u := map[state.AccountKey]state.Usage{kA: use(99, 0, later), kB: use(1, 0, later), kC: use(20, 0, later)}
 	as := []state.Account{{Key: kA}, {Key: kB, Disabled: true}, {Key: kC}}
 	if d := Decide(now, active(), set, as, u); d.Target != kC {
 		t.Fatalf("%+v", d)
@@ -119,7 +121,7 @@ func TestDecideSkipsDisabledAndUnhealthy(t *testing.T) {
 }
 
 func TestDecideAutoSwitchOff(t *testing.T) {
-	u := map[state.AccountKey]state.Usage{kA: use(99, 0, now), kB: use(10, 0, now)}
+	u := map[state.AccountKey]state.Usage{kA: use(99, 0, later), kB: use(10, 0, later)}
 	st := active()
 	st.AutoSwitch = false
 	if d := Decide(now, st, set, accs, u); d.Switch || d.NotifyAllExhausted {
@@ -166,14 +168,14 @@ func TestParseHIDIdleTime(t *testing.T) {
 }
 
 func TestBestIgnoresHysteresisWhenAskedTo(t *testing.T) {
-	u := map[state.AccountKey]state.Usage{kA: use(10, 10, now), kB: use(90, 10, now), kC: {Limited: true, FiveHour: &state.Window{Pct: 100}}}
+	u := map[state.AccountKey]state.Usage{kA: use(10, 10, later), kB: use(90, 10, later), kC: {Limited: true, FiveHour: &state.Window{Pct: 100}}}
 	if k, ok := Best(accs, u, kA, set.ThresholdPct, now); !ok || k != kB {
 		t.Fatalf("Best = %v %v", k, ok)
 	}
 	if _, ok := Best(accs, u, kA, set.ThresholdPct-set.HysteresisPct, now); ok {
 		t.Fatal("90% passed the hysteresis limit")
 	}
-	if !Exhausted(use(95, 0, now), set, now) || Exhausted(use(94, 0, now), set, now) || Exhausted(state.Usage{Limited: true, Err: "x"}, set, now) {
+	if !Exhausted(use(95, 0, later), set, now) || Exhausted(use(94, 0, later), set, now) || Exhausted(state.Usage{Limited: true, Err: "x"}, set, now) {
 		t.Fatal("Exhausted wrong")
 	}
 }
@@ -203,16 +205,16 @@ func TestBestThreeAccountsSkipsLimitedAndDisabled(t *testing.T) {
 		ok      bool
 	}{
 		{"limited and disabled skipped", []state.Account{{Key: kA}, {Key: kB, Disabled: true}, {Key: kC}},
-			map[state.AccountKey]state.Usage{kA: {Limited: true, FiveHour: &state.Window{Pct: 100}}, kB: use(2, 0, now), kC: use(60, 0, now)},
+			map[state.AccountKey]state.Usage{kA: {Limited: true, FiveHour: &state.Window{Pct: 100}}, kB: use(2, 0, later), kC: use(60, 0, later)},
 			state.AccountKey{}, kC, true},
 		{"active excluded, limited skipped", accs,
-			map[state.AccountKey]state.Usage{kA: use(99, 0, now), kB: {Limited: true, FiveHour: &state.Window{Pct: 100}}, kC: use(40, 0, now)},
+			map[state.AccountKey]state.Usage{kA: use(99, 0, later), kB: {Limited: true, FiveHour: &state.Window{Pct: 100}}, kC: use(40, 0, later)},
 			kA, kC, true},
 		{"active excluded, other two out", []state.Account{{Key: kA}, {Key: kB, Disabled: true}, {Key: kC}},
-			map[state.AccountKey]state.Usage{kA: use(10, 0, now), kB: use(5, 0, now), kC: {Limited: true, FiveHour: &state.Window{Pct: 100}}},
+			map[state.AccountKey]state.Usage{kA: use(10, 0, later), kB: use(5, 0, later), kC: {Limited: true, FiveHour: &state.Window{Pct: 100}}},
 			kA, state.AccountKey{}, false},
 		{"lowest of two candidates", accs,
-			map[state.AccountKey]state.Usage{kA: use(99, 0, now), kB: use(50, 0, now), kC: use(20, 0, now)},
+			map[state.AccountKey]state.Usage{kA: use(99, 0, later), kB: use(50, 0, later), kC: use(20, 0, later)},
 			kA, kC, true},
 	}
 	for _, c := range cases {
@@ -266,7 +268,7 @@ func TestOrderStrategyUsesAccountsInSlotOrder(t *testing.T) {
 	order := set
 	order.Strategy = StrategyOrder
 	accts := []state.Account{{Key: kA, Slot: 1}, {Key: kB, Slot: 3}, {Key: kC, Slot: 2}}
-	u := map[state.AccountKey]state.Usage{kA: use(96, 0, now), kB: use(5, 0, now), kC: use(60, 0, now)}
+	u := map[state.AccountKey]state.Usage{kA: use(96, 0, later), kB: use(5, 0, later), kC: use(60, 0, later)}
 	if d := Decide(now, active(), order, accts, u); !d.Switch || d.Target != kC {
 		t.Fatalf("order: want slot 2 (C) even though B has more room, got %+v", d)
 	}
@@ -342,7 +344,7 @@ func TestBestFallsBackToAFailedReadingWithRoom(t *testing.T) {
 
 // A switch saved while the Mac's clock was wrong must not stop auto-switch until the clock gets there.
 func TestDecideIgnoresALastSwitchFarAhead(t *testing.T) {
-	u := map[state.AccountKey]state.Usage{kA: use(99, 0, now), kB: use(10, 0, now)}
+	u := map[state.AccountKey]state.Usage{kA: use(99, 0, later), kB: use(10, 0, later)}
 	st := active()
 	st.LastSwitch = now.Add(24 * time.Hour)
 	if d := Decide(now, st, set, accs, u); !d.Switch {
@@ -380,5 +382,241 @@ func TestAFullModelLimitComesLast(t *testing.T) {
 	}
 	if Exhausted(us[kB], state.Settings{ThresholdPct: 95}, now) {
 		t.Error("left for one model's limit")
+	}
+}
+
+// Claude waits at a limit and goes on by itself after the reset; a change of login would end that wait.
+func TestDecideStaysWhenTheResetIsNear(t *testing.T) {
+	win := func(pct float64, in time.Duration) *state.Window {
+		return &state.Window{Pct: pct, ResetsAt: now.Add(in)}
+	}
+	for _, c := range []struct {
+		name string
+		cur  state.Usage
+		stay time.Duration // 0: switches
+	}{
+		{"full, back in 4 minutes", state.Usage{FiveHour: win(100, 4*time.Minute), SevenDay: win(50, 48*time.Hour)}, 4 * time.Minute},
+		{"at the switch point, back in 15", state.Usage{FiveHour: win(95, 15*time.Minute)}, 15 * time.Minute},
+		{"back in 16", state.Usage{FiveHour: win(100, 16*time.Minute)}, 0},
+		{"the week is full too", state.Usage{FiveHour: win(100, 4*time.Minute), SevenDay: win(100, 48*time.Hour)}, 0},
+		{"the week ends a little later", state.Usage{FiveHour: win(100, 4*time.Minute), SevenDay: win(97, 12*time.Minute)}, 12 * time.Minute},
+		{"the week's reset isn't known", state.Usage{FiveHour: win(100, 4*time.Minute), SevenDay: &state.Window{Pct: 97}}, 0},
+		{"no reset known", state.Usage{HitUntil: now.Add(10 * time.Minute)}, 0},
+		{"Claude Code hit a limit the reading doesn't show", state.Usage{FiveHour: win(80, 4*time.Minute), HitUntil: now.Add(10 * time.Minute)}, 0},
+	} {
+		d := Decide(now, active(), set, accs, map[state.AccountKey]state.Usage{kA: c.cur, kB: use(10, 10, later)})
+		if c.stay == 0 && (!d.Switch || d.Target != kB || !d.StayUntil.IsZero()) {
+			t.Errorf("%s: %+v, want a switch to B", c.name, d)
+		}
+		if c.stay > 0 && (d.Switch || d.NotifyAllExhausted || !d.StayUntil.Equal(now.Add(c.stay))) {
+			t.Errorf("%s: %+v, want to stay for %v", c.name, d, c.stay)
+		}
+	}
+	// nothing to stay for when there is nowhere to go either: that is what NotifyAllExhausted says
+	d := Decide(now, active(), set, accs, map[state.AccountKey]state.Usage{kA: {FiveHour: win(100, 4*time.Minute)}, kB: use(99, 10, later)})
+	if d.Switch || !d.NotifyAllExhausted || !d.StayUntil.IsZero() {
+		t.Errorf("all full: %+v", d)
+	}
+}
+
+// "You've hit your Fable limit": every other model still works on the account, so only one with room for Fable helps.
+func TestDecideAtOneModelsLimit(t *testing.T) {
+	fable := func(u state.Usage, pct float64) state.Usage {
+		u.Models = []state.Model{{Name: "Opus", Window: state.Window{Pct: 99, ResetsAt: later}}, {Name: "Fable", Window: state.Window{Pct: pct, ResetsAt: later}}}
+		return u
+	}
+	stopped := func(u state.Usage) state.Usage { u.HitModel, u.HitUntil = "Fable", now.Add(30*time.Minute); return u }
+	a := stopped(use(40, 30, later))
+	for _, c := range []struct {
+		name string
+		b    state.Usage
+		want bool
+	}{
+		{"room for Fable", fable(use(20, 20, later), 10), true},
+		{"nothing known about its Fable limit", use(20, 20, later), true},
+		{"Fable used up there too", fable(use(20, 20, later), 95), false},
+		{"stopped at Fable there too", stopped(use(20, 20, later)), false},
+		{"nearly full itself", fable(use(90, 20, later), 10), false},
+	} {
+		d := Decide(now, active(), set, accs[:2], map[state.AccountKey]state.Usage{kA: a, kB: c.b})
+		if d.Switch != c.want || d.NotifyAllExhausted {
+			t.Errorf("%s: %+v, want a switch: %v", c.name, d, c.want)
+		}
+	}
+	room := fable(use(20, 20, later), 10)
+	if d := Decide(now.Add(31*time.Minute), active(), set, accs[:2], map[state.AccountKey]state.Usage{kA: a, kB: room}); d.Switch {
+		t.Errorf("left for a stop half an hour ago: %+v", d)
+	}
+	// out of room altogether it leaves as always, and an account without room for Fable is better than none
+	if d := Decide(now, active(), set, accs[:2], map[state.AccountKey]state.Usage{kA: stopped(use(100, 30, later)), kB: fable(use(20, 20, later), 100)}); !d.Switch {
+		t.Errorf("the whole account is out: %+v", d)
+	}
+	if Limited(a, now) || Exhausted(a, set, now) {
+		t.Error("one model's limit made the whole account full")
+	}
+}
+
+func TestHasRoom(t *testing.T) {
+	fable := use(20, 30, later)
+	fable.Models = []state.Model{{Name: "Fable", Window: state.Window{Pct: 96, ResetsAt: later}}}
+	hit := use(20, 30, later)
+	hit.HitModel, hit.HitUntil = "Fable", now.Add(time.Minute)
+	for _, c := range []struct {
+		name  string
+		u     state.Usage
+		model string
+		want  bool
+	}{
+		{"nothing known", state.Usage{}, "", true},
+		{"nearly full", use(99, 30, later), "", true},
+		{"week full", use(10, 100, later), "", false},
+		{"week full", use(10, 100, later), "Fable", false},
+		{"Fable full, any model", fable, "", true},
+		{"Fable full, Fable", fable, "Fable", false},
+		{"Fable full, Opus", fable, "Opus", true},
+		{"stopped at Fable, any model", hit, "", true},
+		{"stopped at Fable, Fable", hit, "Fable", false},
+		{"stopped at Fable, Opus", hit, "Opus", true},
+	} {
+		if got := HasRoom(c.u, c.model, now); got != c.want {
+			t.Errorf("%s: HasRoom(%q) = %v", c.name, c.model, got)
+		}
+	}
+	if !HasRoom(fable, "Fable", later.Add(time.Minute)) {
+		t.Error("Fable's limit outlived its reset")
+	}
+}
+
+// Claude Code's own limit moves both apps. A Desktop on another account than Claude Code goes by the limit of the
+// account it is on.
+func TestDecideDesktop(t *testing.T) {
+	kA2 := state.AccountKey{AccountUUID: "a", OrgUUID: "other"}
+	all := []state.Account{{Slot: 1, Key: kA, HasDesktop: true}, {Slot: 2, Key: kB, HasDesktop: true}, {Slot: 3, Key: kC, HasDesktop: true}}
+	near := use(96, 10, later)
+	soon := use(96, 10, now.Add(10*time.Minute))
+	fable := func(u state.Usage, pct float64) state.Usage {
+		u.Models = []state.Model{{Name: "Fable", Window: state.Window{Pct: pct, ResetsAt: later}}}
+		return u
+	}
+	stopped := use(40, 30, later)
+	stopped.HitModel, stopped.HitUntil = "Fable", now.Add(30*time.Minute)
+	stoppedAndOut := stopped
+	stoppedAndOut.FiveHour = &state.Window{Pct: 100, ResetsAt: later}
+	with := func(f func(as []state.Account)) []state.Account { as := slices.Clone(all); f(as); return as }
+	for _, c := range []struct {
+		name    string
+		st      func(*state.State)
+		accts   []state.Account
+		a, b, c state.Usage
+		want    state.AccountKey // zero: stays
+	}{
+		{name: "to Claude Code's account", a: near, b: use(50, 0, later), c: use(1, 0, later), want: kB},
+		{name: "below the switch point", a: use(94, 10, later), b: use(1, 0, later)},
+		{name: "has room again in 10 minutes", a: soon, b: use(1, 0, later)},
+		{name: "Claude Code's account is filling up too", a: near, b: use(88, 0, later), c: use(20, 0, later), want: kC},
+		{name: "out altogether: any account with room will do", a: use(100, 0, later), b: use(88, 0, later), c: use(20, 0, later), want: kB},
+		{name: "all full", a: use(100, 0, later), b: use(97, 0, later), c: use(99, 0, later)},
+		{name: "Claude Code's account has no room for one model", a: near, b: fable(use(1, 0, later), 97), c: use(20, 0, later), want: kC},
+		{name: "Desktop isn't signed in to Claude Code's account", accts: with(func(as []state.Account) { as[1].HasDesktop = false }), a: near, b: use(1, 0, later), c: use(20, 0, later), want: kC},
+		{name: "nor to any with room", accts: with(func(as []state.Account) { as[1].HasDesktop, as[2].HasDesktop = false, false }), a: near, b: use(1, 0, later), c: use(20, 0, later), want: kB},
+		{name: "Claude Code's account is left out of auto-switch", accts: with(func(as []state.Account) { as[1].Disabled = true }), a: near, b: use(1, 0, later), c: use(20, 0, later), want: kC},
+		{name: "stopped at Fable", a: stopped, b: fable(use(1, 0, later), 97), c: fable(use(20, 0, later), 10), want: kC},
+		{name: "stopped at Fable, no room for it anywhere", a: stopped, b: fable(use(1, 0, later), 97), c: fable(use(20, 0, later), 99)},
+		{name: "out altogether by now: any account with room will do", a: stoppedAndOut, b: fable(use(1, 0, later), 100), c: fable(use(20, 0, later), 100), want: kB},
+		{name: "same account as Claude Code", st: func(s *state.State) { s.ActiveCode = &kA }, a: near, b: use(1, 0, later)},
+		{name: "same account, another organization", st: func(s *state.State) { s.ActiveCode = &kA2 }, a: near, b: use(1, 0, later)},
+		{name: "a switch is pending already", st: func(s *state.State) { s.PendingDesktop = &kC }, a: near, b: use(1, 0, later)},
+		{name: "one that waits for a sign-in gives way to one that needs none", st: func(s *state.State) { s.PendingDesktop = &kB }, accts: with(func(as []state.Account) { as[1].HasDesktop = false }), a: near, b: use(1, 0, later), c: use(20, 0, later), want: kC},
+		{name: "but not to another that needs one", st: func(s *state.State) { s.PendingDesktop = &kB }, accts: with(func(as []state.Account) { as[1].HasDesktop, as[2].HasDesktop = false, false }), a: near, b: use(40, 0, later), c: use(20, 0, later)},
+		{name: "nor when the user asked for it", st: func(s *state.State) { s.PendingDesktop, s.PendingManual = &kB, true }, accts: with(func(as []state.Account) { as[1].HasDesktop = false }), a: near, b: use(1, 0, later), c: use(20, 0, later)},
+		{name: "one to an account that is out as well gives way", st: func(s *state.State) { s.PendingDesktop = &kB }, a: use(100, 0, later), b: use(100, 0, later), c: use(20, 0, later), want: kC},
+		{name: "or that is out of the same model", st: func(s *state.State) { s.PendingDesktop = &kB }, a: stopped, b: fable(use(1, 0, later), 100), c: fable(use(20, 0, later), 10), want: kC},
+		{name: "but not when only another model is out there", st: func(s *state.State) { s.PendingDesktop = &kB }, a: use(100, 0, later), b: fable(use(1, 0, later), 100), c: use(20, 0, later)},
+		{name: "auto-switch off", st: func(s *state.State) { s.AutoSwitch = false }, a: near, b: use(1, 0, later)},
+		{name: "Desktop switching paused", st: func(s *state.State) { s.DesktopDisabled = true }, a: near, b: use(1, 0, later)},
+		{name: "Desktop on no account baton knows", st: func(s *state.State) { s.ActiveDesktop = nil }, a: near, b: use(1, 0, later)},
+	} {
+		st := state.State{AutoSwitch: true, ActiveCode: &kB, ActiveDesktop: &kA}
+		if c.st != nil {
+			c.st(&st)
+		}
+		accts := c.accts
+		if accts == nil {
+			accts = all
+		}
+		got, ok := DecideDesktop(now, st, set, accts, map[state.AccountKey]state.Usage{kA: c.a, kB: c.b, kC: c.c})
+		if got != c.want || ok != (c.want != state.AccountKey{}) {
+			t.Errorf("%s: %v %v, want %v", c.name, got, ok, c.want)
+		}
+	}
+}
+
+// A stop at a model's limit counts for longer when a switch waits because of it.
+func TestStillStopped(t *testing.T) {
+	before := now.Add(-39 * time.Minute)
+	for _, c := range []struct {
+		name       string
+		until      time.Time // HitUntil: half an hour after the stop
+		since      time.Time
+		pct        float64
+		reset      time.Time
+		stillFable bool
+	}{
+		{"just stopped", now.Add(20 * time.Minute), now, 40, later, true}, // the readings lag behind
+		{"a switch waits since then", now.Add(-10 * time.Minute), before, 100, later, true},
+		{"none waited then", now.Add(-10 * time.Minute), now, 100, later, false},
+		{"Fable has room", now.Add(-10 * time.Minute), before, 40, later, false},
+		{"its limit reset since the last reading", now.Add(-10 * time.Minute), before, 100, now.Add(-time.Minute), false},
+		{"over a day ago", now.Add(-25 * time.Hour), now.Add(-26 * time.Hour), 100, later, false},
+	} {
+		u := use(40, 30, later)
+		u.HitModel, u.HitUntil = "Fable", c.until
+		u.Models = []state.Model{{Name: "Fable", Window: state.Window{Pct: c.pct, ResetsAt: c.reset}}}
+		if got := StillStopped(u, c.since, now) == "Fable"; got != c.stillFable {
+			t.Errorf("%s: %v", c.name, got)
+		}
+	}
+}
+
+// Before its account is full Desktop restarts only when that disturbs nothing, and only for an account with clearly
+// more room.
+func TestCanRestartBeforeTheLimit(t *testing.T) {
+	in := RestartInputs{InputIdle: time.Hour, Now: now, NearLimit: true, Quiet: true}
+	if g, r := CanRestartDesktop(in, set); !g {
+		t.Fatalf("refused: %s", r)
+	}
+	for _, c := range []struct {
+		mut  func(*RestartInputs)
+		want string
+	}{
+		{func(i *RestartInputs) { i.Quiet = false }, "waiting for a quiet moment"},
+		{func(i *RestartInputs) { i.NearLimit = false }, "account still has room"},
+		{func(i *RestartInputs) { i.BackAt = now.Add(5 * time.Minute) }, "room again at 12:05"},
+		{func(i *RestartInputs) { i.SessionBusy = true }, "session busy"},
+		{func(i *RestartInputs) { i.PendingSince, i.Notice = now, DesktopNotice }, "switching at 12:02"},
+	} {
+		x := in
+		c.mut(&x)
+		if g, r := CanRestartDesktop(x, set); g || r != c.want {
+			t.Errorf("want %q, got %v %q", c.want, g, r)
+		}
+	}
+
+	failed := use(10, 0, later)
+	failed.Err, failed.ReadFailed = "HTTP 429", true
+	for _, c := range []struct {
+		name    string
+		cur, to state.Usage
+		want    bool
+	}{
+		{"at the switch point", use(95, 0, later), use(40, 0, later), true},
+		{"below it", use(94, 0, later), use(0, 0, later), false},
+		{"the other is filling up too", use(99, 0, later), use(85, 0, later), false},
+		{"the other's last reading failed", use(99, 0, later), failed, false},
+		{"nothing known about the other", use(99, 0, later), state.Usage{}, false},
+	} {
+		if got := LeavesEarly(c.cur, c.to, set, now); got != c.want {
+			t.Errorf("%s: %v", c.name, got)
+		}
 	}
 }

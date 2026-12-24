@@ -27,7 +27,7 @@ const (
 	launchctl  = "/bin/launchctl"
 
 	// exitTimeout is how long launchd waits after SIGTERM before it kills baton. Its own default is 5 s, but quitting
-	// waits for a switch that is under way: Desktop alone gets 30 s to quit, before its login files are copied. Killed
+	// waits for a switch that is under way: Desktop alone gets 30 s more to quit, before its login files are copied. Killed
 	// there, Desktop would stay closed on half a login until baton runs again. install.sh and scripts/install.sh wait
 	// a little longer than this for the old baton to end. macOS allows no more than a minute.
 	exitTimeout = time.Minute

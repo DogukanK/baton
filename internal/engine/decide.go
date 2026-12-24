@@ -14,13 +14,14 @@ type Decision struct {
 	Target             state.AccountKey
 	Reason             string
 	NotifyAllExhausted bool
+	StayUntil          time.Time // the account in use is out, but has room again so soon that leaving it gains nothing
 }
 
 // maxPct is the higher of the 5h and 7d percentages at now; ok is false when usage has no numbers. A window whose
 // reset time has passed counts as 0. A failed or rate-limited reading keeps its last numbers: usage only grows
 // inside a window, so they are a floor until the reset.
 func maxPct(u state.Usage, now time.Time) (pct float64, ok bool) {
-	if now.Before(u.HitUntil) { // a limit the usage endpoint doesn't show yet, or doesn't report at all
+	if now.Before(u.HitUntil) && u.HitModel == "" { // a limit the usage endpoint doesn't show yet, or doesn't report at all
 		return 100, true
 	}
 	for _, w := range []*state.Window{u.FiveHour, u.SevenDay} {
@@ -39,6 +40,48 @@ func maxPct(u state.Usage, now time.Time) (pct float64, ok bool) {
 func Exhausted(u state.Usage, set state.Settings, now time.Time) bool {
 	pct, ok := maxPct(u, now)
 	return ok && pct >= set.ThresholdPct
+}
+
+// StoppedModel is the model whose own weekly limit just stopped Claude Code on the account, "" when none did. The
+// account's other models still work, and the user may go on with one of them, so a stop counts only for a while.
+func StoppedModel(u state.Usage, now time.Time) string {
+	if now.Before(u.HitUntil) {
+		return u.HitModel
+	}
+	return ""
+}
+
+// StillStopped is StoppedModel for a switch that has been waiting since then. A stop that counted at that time, or came
+// later, does while that limit is used up, for a day: the chat it stopped waits for the switch.
+func StillStopped(u state.Usage, since, now time.Time) string {
+	if now.Before(u.HitUntil) || u.HitUntil.After(since) && now.Sub(u.HitUntil) < 24*time.Hour && ModelOut(u, u.HitModel, now) {
+		return u.HitModel
+	}
+	return ""
+}
+
+// ModelOut reports whether the readings say that model's own weekly limit is used up at now.
+func ModelOut(u state.Usage, model string, now time.Time) bool {
+	return slices.ContainsFunc(u.Models, func(m state.Model) bool { return m.Name == model && full(m, now) })
+}
+
+// stayMargin is how near a reset must be for baton not to leave an account that is out.
+const stayMargin = 15 * time.Minute
+
+// BackSoon is when usage is below pct again, if that is within stayMargin. Claude waits at a limit and goes on by
+// itself after the reset; a change of login would end that wait. It is zero when nothing is at pct, or when it takes
+// longer or nobody knows how long.
+func BackSoon(u state.Usage, pct float64, now time.Time) (at time.Time) {
+	for _, w := range []*state.Window{u.FiveHour, u.SevenDay} {
+		switch {
+		case w == nil, w.Pct < pct, !w.ResetsAt.IsZero() && w.ResetsAt.Before(now):
+		case w.ResetsAt.IsZero(), w.ResetsAt.Sub(now) > stayMargin:
+			return time.Time{}
+		case w.ResetsAt.After(at):
+			at = w.ResetsAt
+		}
+	}
+	return at
 }
 
 // WarnMargin is how far below the switch point baton warns that the active account is nearly full.
@@ -63,6 +106,15 @@ func Nearing(u state.Usage, set state.Settings, now time.Time) (near bool, until
 func Limited(u state.Usage, now time.Time) bool {
 	pct, ok := maxPct(u, now)
 	return ok && pct >= 100
+}
+
+// HasRoom reports whether nothing says that Claude refuses requests at now: no limit of the account is used up and,
+// with a model given, neither is that model's.
+func HasRoom(u state.Usage, model string, now time.Time) bool {
+	if Limited(u, now) {
+		return false
+	}
+	return model == "" || StoppedModel(u, now) != model && !ModelOut(u, model, now)
 }
 
 // staleMargin is how far below the target limit a failed reading's last numbers must be for the fallback in
@@ -93,11 +145,13 @@ func target(a state.Account, u state.Usage, exclude state.AccountKey, limitPct f
 // about the whole account.
 const modelFullPct = 95
 
+func full(m state.Model, now time.Time) bool {
+	return m.Pct >= modelFullPct && (m.ResetsAt.IsZero() || !m.ResetsAt.Before(now))
+}
+
 // modelFull reports whether one model's weekly limit is used up, or nearly, at now. Other models still work.
 func modelFull(u state.Usage, now time.Time) bool {
-	return slices.ContainsFunc(u.Models, func(m state.Model) bool {
-		return m.Pct >= modelFullPct && (m.ResetsAt.IsZero() || !m.ResetsAt.Before(now))
-	})
+	return slices.ContainsFunc(u.Models, func(m state.Model) bool { return full(m, now) })
 }
 
 // prefer runs pick over the accounts from the surest choice down: first those with room for every model, since only
@@ -195,25 +249,88 @@ func TargetLimit(cur state.Usage, set state.Settings, now time.Time) float64 {
 	return set.ThresholdPct - set.HysteresisPct
 }
 
-// Decide picks a switch target for Claude Code with the strategy in set.
+// Decide picks a switch target for Claude Code with the strategy in set. An account that is out leaves for any with
+// room, unless it has room again soon (BackSoon). One that is only out of a single model (StoppedModel) leaves just for
+// an account with room for that model.
 func Decide(now time.Time, st state.State, set state.Settings, accts []state.Account, usage map[state.AccountKey]state.Usage) Decision {
 	if !st.AutoSwitch || st.ActiveCode == nil {
 		return Decision{}
 	}
 	cur := usage[*st.ActiveCode]
-	if !Exhausted(cur, set, now) {
+	out, model := Exhausted(cur, set, now), StoppedModel(cur, now)
+	if !out && model == "" {
 		return Decision{}
 	}
 	if !st.LastSwitch.IsZero() && now.Sub(st.LastSwitch).Abs() < set.Cooldown { // Abs: a switch dated far ahead (the clock was wrong) is no reason to wait
 		return Decision{}
 	}
+	if !out {
+		accts = slices.DeleteFunc(slices.Clone(accts), func(a state.Account) bool { return !HasRoom(usage[a.Key], model, now) })
+	}
 	limit := TargetLimit(cur, set, now)
 	target, ok := Next(accts, usage, *st.ActiveCode, limit, now, set)
 	if !ok {
-		return Decision{NotifyAllExhausted: !st.NotifiedAllExhausted}
+		return Decision{NotifyAllExhausted: out && !st.NotifiedAllExhausted}
+	}
+	if !out {
+		return Decision{Switch: true, Target: target, Reason: "active account stopped at its " + model + " limit"}
+	}
+	if at := BackSoon(cur, set.ThresholdPct, now); !at.IsZero() {
+		return Decision{StayUntil: at}
 	}
 	curPct, _ := maxPct(cur, now)
 	return Decision{Switch: true, Target: target, Reason: fmt.Sprintf("active account at %.0f%%", curPct)}
+}
+
+// DecideDesktop is Decide for a Claude Desktop that is on another account than Claude Code. Desktop follows Claude Code,
+// so nothing else would move it when its own account runs out. It goes to Claude Code's account when that has room,
+// else where the strategy says. An account Desktop has no saved login for comes last, since the user has to sign in
+// there first. A switch that is pending already gives way to a better one when it waits for such a sign-in, or when its
+// own account is out as well.
+func DecideDesktop(now time.Time, st state.State, set state.Settings, accts []state.Account, usage map[state.AccountKey]state.Usage) (state.AccountKey, bool) {
+	if !st.AutoSwitch || st.DesktopDisabled || st.ActiveDesktop == nil || st.ActiveCode == nil || st.PendingDesktop != nil && st.PendingManual ||
+		st.ActiveDesktop.AccountUUID == st.ActiveCode.AccountUUID { // Desktop's login is per account, not per organization
+		return state.AccountKey{}, false
+	}
+	on, pending, since := *st.ActiveDesktop, st.PendingDesktop, now
+	if pending != nil {
+		since = st.PendingSince
+	}
+	cur := usage[on]
+	out, model := Exhausted(cur, set, now), StillStopped(cur, since, now)
+	if !out && model == "" || out && !BackSoon(cur, set.ThresholdPct, now).IsZero() {
+		return state.AccountKey{}, false
+	}
+	if out {
+		model = "" // any account with room beats this one
+	}
+	if pending != nil && HasRoom(usage[*pending], model, now) &&
+		slices.ContainsFunc(accts, func(a state.Account) bool { return a.Key == *pending && a.HasDesktop }) {
+		return state.AccountKey{}, false
+	}
+	limit := TargetLimit(cur, set, now)
+	pick := func(saved bool) (state.AccountKey, bool) {
+		from := slices.DeleteFunc(slices.Clone(accts), func(a state.Account) bool {
+			return a.HasDesktop != saved || a.Key.AccountUUID == on.AccountUUID || !HasRoom(usage[a.Key], model, now)
+		})
+		if i := slices.IndexFunc(from, func(a state.Account) bool { return a.Key == *st.ActiveCode }); i >= 0 && !modelFull(usage[from[i].Key], now) {
+			if _, ok := target(from[i], usage[from[i].Key], on, limit, now, true); ok {
+				return from[i].Key, true
+			}
+		}
+		return Next(from, usage, on, limit, now, set)
+	}
+	if to, ok := pick(true); ok || pending != nil {
+		return to, ok
+	}
+	return pick(false)
+}
+
+// LeavesEarly reports whether Desktop may leave an account that isn't full yet: it is at the switch point, and the one
+// Desktop would move to clearly has more room.
+func LeavesEarly(cur, to state.Usage, set state.Settings, now time.Time) bool {
+	p, ok := maxPct(to, now)
+	return Exhausted(cur, set, now) && ok && to.Err == "" && p < set.ThresholdPct-set.HysteresisPct
 }
 
 // earlier reports whether a resets before b; a zero time sorts last.
@@ -224,17 +341,26 @@ func earlier(a, b time.Time) bool {
 	return b.IsZero() || a.Before(b)
 }
 
-// DesktopNotice is how long after a Desktop switch becomes pending (and the user is told) Desktop may restart.
-const DesktopNotice = 2 * time.Minute
+const (
+	// DesktopNotice is how long after a Desktop switch becomes pending (and the user is told) Desktop may restart.
+	DesktopNotice = 2 * time.Minute
+	// WaitingNotice is that time when a chat waits for the user's answer: the question doesn't outlive a restart.
+	WaitingNotice = 10 * time.Minute
+)
 
 type RestartInputs struct {
 	SessionBusy    bool
 	InputIdle      time.Duration
-	DesktopFront   bool // Desktop is the app in front: only then can a restart cut off what you are doing
-	CurrentLimited bool // Desktop's account is actually rate-limited, no baton account is on Desktop, or the user asked
+	DesktopFront   bool      // Desktop is the app in front: only then can a restart cut off what you are doing
+	CurrentLimited bool      // Desktop's account is actually rate-limited, no baton account is on Desktop, or the user asked
+	NearLimit      bool      // else: it is about to be, and Desktop may leave it already (LeavesEarly)
+	Quiet          bool      // a restart now would disturb nothing and nobody
+	BackAt         time.Time // that account has room again then, which is soon (BackSoon); zero when it isn't
 	Now            time.Time
 	PendingSince   time.Time // the notice period runs from here
 	Notice         time.Duration
+	Waiting        bool      // a chat waits for the user's answer
+	AskedAt        time.Time // since when, by the newest such question; zero when that isn't known
 	PostponedUntil time.Time
 }
 
@@ -249,8 +375,12 @@ func CanRestartDesktop(in RestartInputs, set state.Settings) (bool, string) {
 		return false, "session busy"
 	case in.DesktopFront && in.InputIdle < set.InputIdle:
 		return false, "you're active"
-	case !in.CurrentLimited:
+	case !in.CurrentLimited && !in.NearLimit:
 		return false, "account still has room"
+	case !in.CurrentLimited && !in.Quiet:
+		return false, "waiting for a quiet moment"
+	case !in.BackAt.IsZero():
+		return false, "room again at " + in.BackAt.Local().Format("15:04")
 	case in.Now.Before(noticeEnds):
 		return false, "switching at " + noticeEnds.Local().Format("15:04")
 	}

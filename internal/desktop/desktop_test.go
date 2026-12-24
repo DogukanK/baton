@@ -13,9 +13,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/DogukanK/baton/internal/fsx"
@@ -34,6 +36,7 @@ func env(t *testing.T) string {
 	dir := t.TempDir()
 	t.Setenv("BATON_DESKTOP_DIR", filepath.Join(dir, "Claude"))
 	t.Setenv("BATON_HOME", filepath.Join(dir, ".baton"))
+	t.Setenv("BATON_DESKTOP_LOG", filepath.Join(dir, "Logs", "main.log"))
 	if err := os.MkdirAll(paths.DesktopDir(), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -382,8 +385,9 @@ func (f *fakeRunner) proc() sysProcess {
 }
 
 func TestQuitWaitsThenFlushes(t *testing.T) {
+	ctx := context.Background()
 	f := &fakeRunner{alive: 4} // one pre-check, then 3 polls while alive
-	if err := f.proc().Quit(30 * time.Second); err != nil {
+	if err := f.proc().Quit(ctx, true); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(f.calls[1], `quit app "Claude"`) {
@@ -393,26 +397,49 @@ func TestQuitWaitsThenFlushes(t *testing.T) {
 		t.Fatalf("slept %v", f.slept)
 	}
 
+	// what Desktop finishes before it is gone can take it 100 s
 	f = &fakeRunner{alive: 1000}
-	if err := f.proc().Quit(5 * time.Second); !errors.Is(err, ErrQuitRefused) {
+	if err := f.proc().Quit(ctx, true); !errors.Is(err, ErrQuitRefused) {
 		t.Fatalf("err = %v", err)
 	}
-	if f.slept != 5*time.Second {
+	if f.slept != 2*time.Minute {
 		t.Fatalf("slept %v on refusal", f.slept)
 	}
 
 	// exits right at the deadline: the final check must see it
-	f = &fakeRunner{alive: 1 + 5}
-	if err := f.proc().Quit(5 * time.Second); err != nil {
+	f = &fakeRunner{alive: 1 + 120}
+	if err := f.proc().Quit(ctx, true); err != nil {
 		t.Fatalf("exit at deadline: %v", err)
 	}
-	if f.slept != 6*time.Second {
+	if f.slept != 121*time.Second {
 		t.Fatalf("slept %v", f.slept)
 	}
 
 	f = &fakeRunner{}
-	if err := f.proc().Quit(5 * time.Second); err != nil || len(f.calls) != 1 || f.slept != 0 {
+	if err := f.proc().Quit(ctx, true); err != nil || len(f.calls) != 1 || f.slept != 0 {
 		t.Fatalf("not running: err=%v calls=%v slept=%v", err, f.calls, f.slept)
+	}
+}
+
+// launchd kills a baton that was told to stop after a minute, and the switch still has to be finished by then.
+func TestQuitGivesUpSoonerWhenBatonHasToEnd(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	f := &fakeRunner{alive: 1000}
+	p := f.proc()
+	p.sleep = func(d time.Duration) {
+		if f.slept += d; f.slept == 45*time.Second {
+			cancel()
+		}
+	}
+	if err := p.Quit(ctx, true); !errors.Is(err, ErrQuitRefused) {
+		t.Fatalf("err = %v", err)
+	}
+	if f.slept != 75*time.Second {
+		t.Fatalf("slept %v, want 30 s more than the 45 before baton had to end", f.slept)
+	}
+	f = &fakeRunner{alive: 1000} // told to stop just before the quit
+	if err := f.proc().Quit(ctx, true); !errors.Is(err, ErrQuitRefused) || f.slept != 30*time.Second {
+		t.Fatalf("err = %v, slept %v", err, f.slept)
 	}
 }
 
@@ -434,10 +461,10 @@ func TestQuitSendsTermWhenAppleScriptFails(t *testing.T) {
 		},
 		sleep: func(time.Duration) {},
 	}
-	if err := p.Quit(10 * time.Second); err != nil {
+	if err := p.Quit(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
-	want := "/usr/bin/pkill -TERM -U " + strconv.Itoa(os.Getuid()) + " -x Claude"
+	want := "/usr/bin/pkill -TERM -a -U " + strconv.Itoa(os.Getuid()) + " -x Claude"
 	if !termed || calls[len(calls)-2] != want {
 		t.Fatalf("calls:\n%s", strings.Join(calls, "\n"))
 	}
@@ -445,7 +472,7 @@ func TestQuitSendsTermWhenAppleScriptFails(t *testing.T) {
 
 func TestQuitSendsTermAfterGracePeriod(t *testing.T) {
 	f := &fakeRunner{alive: 1000}
-	f.proc().Quit(10 * time.Second)
+	f.proc().Quit(context.Background(), true)
 	n := 0
 	for _, c := range f.calls {
 		if strings.Contains(c, "pkill -TERM") {
@@ -457,38 +484,62 @@ func TestQuitSendsTermAfterGracePeriod(t *testing.T) {
 	}
 }
 
+// Without force Desktop decides: it asks the user when something is running, and SIGTERM would skip that question.
+func TestQuitWithoutForceOnlyAsks(t *testing.T) {
+	for name, script := range map[string]error{"asked": nil, "answered with an error": exitErr(1)} {
+		f := &fakeRunner{alive: 1000}
+		p := f.proc()
+		run := p.run
+		p.run = func(ctx context.Context, name string, args ...string) error {
+			if err := run(ctx, name, args...); err != nil || !strings.HasSuffix(name, "osascript") {
+				return err
+			}
+			return script
+		}
+		if err := p.Quit(context.Background(), false); !errors.Is(err, ErrQuitRefused) || f.slept != 2*time.Minute {
+			t.Errorf("%s: err = %v after %v", name, err, f.slept)
+		}
+		if slices.ContainsFunc(f.calls, func(c string) bool { return strings.Contains(c, "pkill") }) {
+			t.Errorf("%s: SIGTERM sent", name)
+		}
+	}
+	f := &fakeRunner{alive: 20} // it quits by itself: nothing was running, or the user said yes
+	if err := f.proc().Quit(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // osascript blocks while Desktop shows a dialog or macOS asks for permission: that time counts too, and SIGTERM
 // still goes out.
 func TestQuitDoesNotWaitForAStuckAppleScript(t *testing.T) {
-	termed := false
-	p := sysProcess{
-		run: func(ctx context.Context, name string, args ...string) error {
-			switch {
-			case strings.HasSuffix(name, "osascript"):
-				select {
-				case <-ctx.Done():
+	synctest.Test(t, func(t *testing.T) {
+		var termed time.Duration
+		start := time.Now()
+		p := sysProcess{
+			run: func(ctx context.Context, name string, args ...string) error {
+				switch {
+				case strings.HasSuffix(name, "osascript"):
+					<-ctx.Done()
 					return ctx.Err()
-				case <-time.After(10 * time.Second):
+				case strings.HasSuffix(name, "pkill"):
+					termed = time.Since(start)
 				}
-			case strings.HasSuffix(name, "pkill"):
-				termed = true
-			}
-			return nil
-		},
-		sleep: func(time.Duration) {},
-	}
-	start := time.Now()
-	if err := p.Quit(time.Second); !errors.Is(err, ErrQuitRefused) {
-		t.Fatalf("err = %v", err)
-	}
-	if d := time.Since(start); d > 5*time.Second || !termed {
-		t.Fatalf("Quit(1s) took %v, SIGTERM sent: %v", d, termed)
-	}
+				return nil
+			},
+			sleep: time.Sleep,
+		}
+		if err := p.Quit(t.Context(), true); !errors.Is(err, ErrQuitRefused) {
+			t.Fatalf("err = %v", err)
+		}
+		if d := time.Since(start); d != 2*time.Minute || termed != 3*time.Second {
+			t.Fatalf("Quit took %v, SIGTERM after %v", d, termed)
+		}
+	})
 }
 
 func TestQuitNoTermWhenAppleScriptWorks(t *testing.T) {
 	f := &fakeRunner{alive: 3} // pre-check + 2 polls, gone before the 3 s grace ends
-	if err := f.proc().Quit(30 * time.Second); err != nil {
+	if err := f.proc().Quit(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range f.calls {
@@ -504,11 +555,11 @@ func TestRunningErrorIsNotSuccess(t *testing.T) {
 	if running, err := f.proc().Running(); err == nil || running {
 		t.Fatalf("pgrep failure: running=%v err=%v", running, err)
 	}
-	if err := f.proc().Quit(5 * time.Second); !errors.Is(err, boom) {
+	if err := f.proc().Quit(context.Background(), true); !errors.Is(err, boom) {
 		t.Fatalf("Quit before: err = %v", err)
 	}
 	f = &fakeRunner{alive: 2, fail: errors.New("pgrep missing")} // fails mid-poll
-	if err := f.proc().Quit(5 * time.Second); err == nil || errors.Is(err, ErrQuitRefused) {
+	if err := f.proc().Quit(context.Background(), true); err == nil || errors.Is(err, ErrQuitRefused) {
 		t.Fatalf("Quit mid-poll: err = %v", err)
 	}
 }
@@ -524,10 +575,37 @@ func TestProcessCommands(t *testing.T) {
 	}
 	p.Launch()
 	p.Activate()
-	pg := "/usr/bin/pgrep -U " + strconv.Itoa(os.Getuid()) + " -x Claude"
+	pg := "/usr/bin/pgrep -a -U " + strconv.Itoa(os.Getuid()) + " -x Claude"
 	want := []string{pg, pg, "/usr/bin/open -g -a Claude", `/usr/bin/osascript -e tell application "Claude" to activate`}
 	if strings.Join(f.calls, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("calls:\n%s", strings.Join(f.calls, "\n"))
+	}
+}
+
+// macOS's pgrep leaves out its own ancestors: without -a, a baton started from Desktop's Code tab doesn't see the Desktop
+// it runs in, and would swap the login files under it.
+func TestInsideDesktop(t *testing.T) {
+	for name, c := range map[string]struct{ all, others, want bool }{
+		"started by Desktop": {true, false, true},
+		"Desktop beside it":  {true, true, false},
+		"no Desktop":         {false, false, false},
+	} {
+		p := sysProcess{run: func(_ context.Context, name string, args ...string) error {
+			if match := c.others || c.all && slices.Contains(args, "-a"); !match {
+				return exitErr(1)
+			}
+			return nil
+		}}
+		if in, err := p.Inside(); in != c.want || err != nil {
+			t.Errorf("%s: Inside = %v %v", name, in, err)
+		}
+		if running, err := p.Running(); running != c.all || err != nil {
+			t.Errorf("%s: Running = %v %v", name, running, err)
+		}
+	}
+	p := sysProcess{run: func(context.Context, string, ...string) error { return exitErr(3) }}
+	if in, err := p.Inside(); in || err == nil {
+		t.Errorf("pgrep failed: Inside = %v %v", in, err)
 	}
 }
 
@@ -754,5 +832,164 @@ func TestSaveRequiresTokenCache(t *testing.T) {
 	}
 	if got := read(t, filepath.Join(paths.Home(), "desktop", uuidA, "Cookies")); got != "cookies-A" {
 		t.Fatal("snapshot overwritten by a logged-out save")
+	}
+}
+
+// Quitting Desktop ends what Claude left running in the background and what runs in the Code tab's terminals. Desktop
+// itself asks about the first only, so baton looks for both before a restart that nobody waits for.
+func TestCommands(t *testing.T) {
+	const tree = `
+    1     0 ??       /sbin/launchd
+  501     1 ??       /Applications/Claude.app/Contents/MacOS/Claude
+  502   501 ??       /Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/Claude Helper (Renderer) --type=renderer
+  510   501 ??       /Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper --type=utility --utility-sub-type=node.mojom.NodeService
+  520   501 ??       /Applications/Claude.app/Contents/Helpers/disclaimer /Users/me/Library/Application Support/Claude/claude-code/2.1.355/claude.app/Contents/MacOS/claude --output-format stream-json
+  521   520 ??       /Users/me/Library/Application Support/Claude/claude-code/2.1.355/claude.app/Contents/MacOS/claude --output-format stream-json
+  522   521 ??       npm exec some-mcp-server
+  523   522 ??       node some-mcp-server
+  550   510 ttys001  /bin/zsh -l
+  560   510 ttys002  /bin/zsh -l
+  900     1 ??       /Applications/iTerm.app/Contents/MacOS/iTerm2
+  901   900 ttys003  -zsh
+  902   901 ttys003  claude
+  903   902 ttys003  /bin/zsh -c source /Users/me/.claude/shell-snapshots/snapshot-zsh-9.sh 2>/dev/null || true && eval 'make'
+`
+	const background = "  530   521 ??       /bin/zsh -c source /Users/me/.claude/shell-snapshots/snapshot-zsh-1.sh 2>/dev/null || true && eval 'npm run dev'\n" +
+		"  531   530 ??       npm run dev\n"
+	const inTab = "  561   560 ttys002  vim notes.txt\n"
+	for _, c := range []struct {
+		name, ps string
+		pids     string
+		want     int
+	}{
+		{"nothing but idle chats, their servers and open terminals", tree, "501\n", 0},
+		{"a command Claude left running", tree + background, "501\n", 1},
+		{"one in a terminal of the Code tab", tree + inTab, "501\n", 1},
+		{"both", tree + inTab + background, "501\n", 2},
+		{"a second Desktop", tree + "  700     1 ??       /Applications/Claude.app/Contents/MacOS/Claude\n  701   700 ??  sh -c . shell-snapshots/x\n", "501\n700\n", 1},
+	} {
+		var calls []string
+		p := sysProcess{out: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			calls = append(calls, name+" "+strings.Join(args, " "))
+			if strings.HasSuffix(name, "pgrep") {
+				return []byte(c.pids), nil
+			}
+			return []byte(c.ps), nil
+		}}
+		if n, err := p.Commands(); n != c.want || err != nil {
+			t.Errorf("%s: %d %v, want %d", c.name, n, err, c.want)
+		}
+		uid := strconv.Itoa(os.Getuid())
+		if want := []string{"/usr/bin/pgrep -a -U " + uid + " -x Claude", "/bin/ps -axww -U " + uid + " -o pid=,ppid=,tty=,command="}; !slices.Equal(calls, want) {
+			t.Fatalf("calls %q", calls)
+		}
+	}
+
+	for name, c := range map[string]struct {
+		failing string
+		err     error
+		ok      bool
+	}{
+		"Desktop doesn't run": {"pgrep", exitErr(1), true},
+		"pgrep fails":         {"pgrep", exitErr(3), false},
+		"ps fails":            {"ps", exitErr(1), false},
+	} {
+		p := sysProcess{out: func(_ context.Context, name string, _ ...string) ([]byte, error) {
+			if filepath.Base(name) == c.failing {
+				return nil, c.err
+			}
+			return []byte("501\n"), nil
+		}}
+		if n, err := p.Commands(); n != 0 || (err == nil) != c.ok {
+			t.Errorf("%s: %d %v", name, n, err)
+		}
+	}
+}
+
+// Desktop's sign-in ends four weeks after its last use, and the cookie says when: nobody has to open Desktop to find out.
+func TestSessionExpires(t *testing.T) {
+	at := time.Date(2027, 1, 20, 8, 43, 12, 0, time.UTC)
+	const chromium = 13444908192 * 1000000 // that moment in microseconds since 1601
+	type cookie struct {
+		host, name string
+		expires    int64
+	}
+	for name, c := range map[string]struct {
+		jar  []cookie
+		want time.Time
+	}{
+		"signed in":              {[]cookie{{".claude.ai", "sessionKey", chromium}, {".claude.ai", "sessionKeyV3", chromium + 9e6}, {"claude.ai", "other", 1}}, at},
+		"until Desktop quits":    {[]cookie{{".claude.ai", "sessionKey", 0}}, time.Time{}},
+		"no sign-in":             {[]cookie{{".claude.ai", "other", chromium}}, time.Time{}},
+		"another site's cookie":  {[]cookie{{"evilclaude.ai", "sessionKey", chromium}}, time.Time{}},
+		"nothing baton can read": {nil, time.Time{}},
+	} {
+		dir := t.TempDir()
+		if c.jar != nil {
+			db, err := sql.Open("sqlite", filepath.Join(dir, "Cookies"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`create table cookies(host_key text, name text, expires_utc integer)`); err != nil {
+				t.Fatal(err)
+			}
+			for _, k := range c.jar {
+				db.Exec(`insert into cookies values(?,?,?)`, k.host, k.name, k.expires)
+			}
+			db.Close()
+		}
+		if got := SessionExpires(dir); !got.Equal(c.want) {
+			t.Errorf("%s: %v, want %v", name, got, c.want)
+		}
+	}
+}
+
+// What Desktop logs when it starts: signed in within two seconds, or its login page.
+func TestSignInSince(t *testing.T) {
+	const (
+		start = "2026-12-23 04:50:44 [info] Starting app {\n  version: '2.1.19',\n}\n"
+		page  = "2026-12-23 19:41:02 [info] [signin] window 1 at the login page (stepUp: no; reauth=1: no; from=logout: no)\n"
+		left  = "2026-12-23 19:41:12 [info] [signin] window 1 left the sign in pages\n"
+	)
+	in := func(uuid string) string {
+		return "2026-12-23 04:50:45 [info] claude.ai account active and logged in\n" +
+			"2026-12-23 04:50:45 [info] [LocalSessionManager] Initialization succeeded — accountId=" + uuid + ", orgId=cccccccc-0000-0000-0000-000000000009, existingSessions=0\n"
+	}
+	for name, c := range map[string]struct {
+		before, since string
+		want          SignIn
+	}{
+		"not opened yet":                    {start + in(uuidA), "", SignIn{}},
+		"opening":                           {start + in(uuidA), start, SignIn{}},
+		"signed in":                         {start + page, start + in(uuidB), SignIn{Account: uuidB}},
+		"at its login page":                 {start + in(uuidA), start + page, SignIn{Page: true}},
+		"signing in":                        {"", start + page + left, SignIn{}},
+		"signed in by hand":                 {"", start + page + left + in(uuidB), SignIn{Account: uuidB}},
+		"signed out later":                  {"", start + in(uuidB) + page, SignIn{Page: true}},
+		"asked to sign in anew, and did":    {"", start + in(uuidB) + page + left, SignIn{Account: uuidB}},
+		"opened again":                      {"", start + in(uuidB) + start, SignIn{}},
+		"a chat's text that looks like one": {"", start + "2026-12-23 04:51:00 [info] title: [signin] window 1 at the login page (\n", SignIn{}},
+	} {
+		env(t)
+		write(t, paths.DesktopLog(), c.before)
+		from := LogEnd()
+		write(t, paths.DesktopLog(), c.before+c.since)
+		if got, err := SignInSince(from); got != c.want || err != nil {
+			t.Errorf("%s: %+v %v, want %+v", name, got, err, c.want)
+		}
+	}
+
+	env(t)
+	if from := LogEnd(); from != 0 {
+		t.Fatalf("no log ends at %d", from)
+	}
+	if got, err := SignInSince(0); got != (SignIn{}) || err != nil {
+		t.Fatalf("no log: %+v %v", got, err)
+	}
+	write(t, paths.DesktopLog(), strings.Repeat(start, 20))
+	from := LogEnd()
+	write(t, paths.DesktopLog(), start+in(uuidA)) // a full log is put aside, and a new one started
+	if got, err := SignInSince(from); got != (SignIn{Account: uuidA}) || err != nil {
+		t.Fatalf("new log: %+v %v", got, err)
 	}
 }

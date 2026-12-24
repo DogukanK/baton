@@ -67,6 +67,7 @@ type Usage struct {
 	Limited         bool      `json:"limited"`
 	FetchedAt       time.Time `json:"fetchedAt"`
 	HitUntil        time.Time `json:"hitUntil,omitempty"` // Claude Code reported a limit: full until then, whatever readings say
+	HitModel        string    `json:"hitModel,omitempty"` // that limit was only this model's, named as in Models. Kept until it resets
 	Err             string    `json:"err,omitempty"`
 	// ReadFailed: Err came from the usage request itself (429, 5xx, offline) while the saved login worked, so the
 	// last numbers are only old, not untrustworthy
@@ -80,20 +81,33 @@ type Switching struct {
 	Auto bool       `json:"auto,omitempty"`
 }
 
+// LoginCheck waits to hear from Desktop's log whether the login a switch gave Desktop works.
+type LoginCheck struct {
+	To        AccountKey `json:"to"`
+	At        time.Time  `json:"at"`                  // when the switch was done
+	LogFrom   int64      `json:"logFrom"`             // the log ended here then
+	SignedOut bool       `json:"signedOut,omitempty"` // it doesn't: Desktop came up at its login page
+	// Chats are the ones a limit stopped that go on once Desktop has come up, each with when it was stopped
+	Chats   map[string]time.Time `json:"chats,omitempty"`
+	ChatsAt time.Time            `json:"chatsAt"` // when baton last entered them in Desktop's list
+}
+
 type State struct {
 	ActiveCode            *AccountKey `json:"activeCode,omitempty"`
 	Switching             *Switching  `json:"switching,omitempty"` // still there later: baton died mid-switch, or a switch that failed half-way
 	ActiveDesktop         *AccountKey `json:"activeDesktop,omitempty"`
 	PendingDesktop        *AccountKey `json:"pendingDesktop,omitempty"`
 	PendingReason         string      `json:"pendingReason,omitempty"`
-	PendingSince          time.Time   `json:"pendingSince"`                  // when PendingDesktop was set: the notice period runs from here
+	PendingSince          time.Time   `json:"pendingSince"`                  // since when Desktop is meant to leave its account, whichever way
 	PostponedUntil        time.Time   `json:"postponedUntil"`                // the user postponed the pending Desktop switch until then
 	PendingManual         bool        `json:"pendingManual,omitempty"`       // the user asked for the pending switch: Desktop needn't wait for its account to run out
 	NoticeSince           time.Time   `json:"noticeSince"`                   // when the user was told Desktop would restart: the notice runs from here
 	RelaunchDesktop       bool        `json:"relaunchDesktop,omitempty"`     // baton quit Desktop for a switch and owes it a relaunch
 	DesktopHalfRestored   bool        `json:"desktopHalfRestored,omitempty"` // a restore of Desktop's login began and didn't finish: never start Desktop on it
+	LoginCheck            *LoginCheck `json:"loginCheck,omitempty"`
 	LastSwitch            time.Time   `json:"lastSwitch"`
 	DesktopBackoffUntil   time.Time   `json:"desktopBackoffUntil"`
+	QuitUnfinished        bool        `json:"quitUnfinished,omitempty"` // baton gave up waiting for Desktop to quit: that backoff ends once it has
 	AutoSwitch            bool        `json:"autoSwitch"`
 	NotifiedAllExhausted  bool        `json:"notifiedAllExhausted"`
 	DesktopDisabled       bool        `json:"desktopDisabled"`
@@ -110,6 +124,8 @@ type State struct {
 	RanVersion            string      `json:"ranVersion,omitempty"`          // the version the daemon last started as, to tell the user it was updated
 	// Resumed: Claude Code session id -> the LastSwitch `baton hook --resume` woke it for, so it wakes once per switch
 	Resumed map[string]time.Time `json:"resumed,omitempty"`
+	// WentOn: a chat in Desktop's Code tab -> the limit's stop after which baton had it go on, so it does once per stop
+	WentOn map[string]time.Time `json:"wentOn,omitempty"`
 }
 
 type Settings struct {
@@ -122,10 +138,16 @@ type Settings struct {
 	KeepSessions                   bool // off until the user says yes: Claude Code doesn't stop open sessions after a switch to ask about the account
 }
 
+// DesktopSignedOut reports whether the last switch brought Desktop up at its login page for the account with this uuid,
+// and nobody has signed in there since.
+func (st State) DesktopSignedOut(uuid string) bool {
+	return st.LoginCheck != nil && st.LoginCheck.SignedOut && st.LoginCheck.To.AccountUUID == uuid
+}
+
 // ClearPending drops the pending Desktop switch and everything that times it.
 func (st *State) ClearPending() {
 	st.PendingDesktop, st.PendingReason, st.PendingSince, st.PostponedUntil, st.PendingManual = nil, "", time.Time{}, time.Time{}, false
-	st.NoticeSince = time.Time{}
+	st.NoticeSince, st.QuitUnfinished = time.Time{}, false
 }
 
 // settingsFile stores durations as readable strings like "5m0s".

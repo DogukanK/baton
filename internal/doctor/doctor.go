@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/DogukanK/baton/internal/desktop"
 	"github.com/DogukanK/baton/internal/keychain"
 	"github.com/DogukanK/baton/internal/oauth"
+	"github.com/DogukanK/baton/internal/sessions"
 )
 
 // Check is one line of the report. Warn marks a problem that breaks nothing: shown as "!", never a failure.
@@ -133,7 +135,7 @@ func desktopConfig(env Env) Check {
 	return c
 }
 
-// cookieKey only warns: nothing but chat handoff reads Desktop's cookies.
+// cookieKey only warns: nothing but chat handoff decrypts Desktop's cookies.
 func cookieKey(env Env) Check {
 	if _, err := env.KC.Get("Claude Safe Storage", "Claude"); err != nil {
 		return Check{Name: "Desktop cookie key", Warn: true, Detail: "can't read Claude Safe Storage from the Keychain, so chat handoff won't work"}
@@ -179,6 +181,12 @@ func sessionsDir(env Env) Check {
 	default:
 		c.OK = true
 	}
+	if live, err := sessions.Live(env.ClaudeHome, sessions.PidAlive); err == nil {
+		if status := sessions.CodeTabOf(live).Unknown; status != "" {
+			c.OK, c.Warn = false, true
+			c.Detail = fmt.Sprintf("a chat in Desktop has the status %q, which this baton doesn't know, so it counts as busy and Desktop isn't restarted", status)
+		}
+	}
 	return c
 }
 
@@ -219,8 +227,11 @@ func loginItem(env Env) Check {
 	return Check{Name: "Login item", Warn: true, Detail: "baton won't start at login. Run baton install."}
 }
 
+// OtherAgents are the LaunchAgents of the tools baton replaces: claude-swap's own, and the id of its app.
+var OtherAgents = []string{"com.cswap.menubar", "com.claude-swap.menubar"}
+
 func others(env Env) Check {
-	if env.Loaded("com.claude-swap.menubar") {
+	if slices.ContainsFunc(OtherAgents, env.Loaded) {
 		return Check{Name: "Other switchers", Warn: true, Detail: othersWarning}
 	}
 	return Check{Name: "Other switchers", OK: true}

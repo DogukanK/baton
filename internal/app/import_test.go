@@ -43,7 +43,13 @@ func writeAll(t *testing.T, files map[string]string) {
 	}
 }
 
-func TestImportMarksDesktopAndStopsClaudeSwapAgent(t *testing.T) {
+func TestImportFindsDesktopAndStopsClaudeSwapAgent(t *testing.T) {
+	for _, label := range []string{"com.cswap.menubar", "com.claude-swap.menubar"} {
+		t.Run(label, func(t *testing.T) { importStopsAgent(t, label) })
+	}
+}
+
+func importStopsAgent(t *testing.T, label string) {
 	e := newEnv(t)
 	t.Setenv("PATH", "/bin:/usr/bin") // no cswap
 	calls := recordRuns(e.a, true)
@@ -54,22 +60,22 @@ func TestImportMarksDesktopAndStopsClaudeSwapAgent(t *testing.T) {
 	e.desktopLogin(t, acctA) // Desktop is on A right now
 	snapB, _ := desktop.SnapshotDir(acctB)
 	writeAll(t, map[string]string{
-		filepath.Join(snapB, "Cookies"):                                                  "cookies-b",
-		filepath.Join(snapB, "account-uuid"):                                             acctB,
-		filepath.Join(e.dir, "Library", "LaunchAgents", "com.claude-swap.menubar.plist"): "<plist/>",
+		filepath.Join(snapB, "Cookies"):                                 "cookies-b",
+		filepath.Join(snapB, "account-uuid"):                            acctB,
+		filepath.Join(e.dir, "Library", "LaunchAgents", label+".plist"): "<plist/>",
 	})
 	var out bytes.Buffer
 	if err := e.a.Import(context.Background(), &out, false); err != nil {
 		t.Fatal(err)
 	}
 	accts, _ := e.a.Store.Accounts()
-	if accts[0].HasDesktop || !accts[1].HasDesktop {
-		t.Fatalf("HasDesktop should follow saved snapshots: %+v", accts)
+	if accts[0].HasDesktop || accts[1].HasDesktop { // B's saved login may be the one Desktop came up at its login page with
+		t.Fatalf("a saved Desktop login counts as working: %+v", accts)
 	}
 	if st, _ := e.a.Store.State(); st.ActiveDesktop == nil || *st.ActiveDesktop != keyA {
 		t.Fatalf("ActiveDesktop = %+v, want Desktop's current account", st.ActiveDesktop)
 	}
-	plist := filepath.Join(e.dir, "Library", "LaunchAgents", "com.claude-swap.menubar.plist")
+	plist := filepath.Join(e.dir, "Library", "LaunchAgents", label+".plist")
 	if !strings.Contains(out.String(), "launchctl unload -w "+plist) {
 		t.Fatalf("stop commands: %s", out.String())
 	}
@@ -83,7 +89,7 @@ func TestImportMarksDesktopAndStopsClaudeSwapAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	uid := strconv.Itoa(os.Getuid())
-	l := "gui/" + uid + "/com.claude-swap.menubar"
+	l := "gui/" + uid + "/" + label
 	want := [][]string{{"disable", l}, {"print", l}, {"bootout", l}}
 	if !slices.EqualFunc(*calls, want, slices.Equal) {
 		t.Fatalf("launchctl calls = %v", *calls)

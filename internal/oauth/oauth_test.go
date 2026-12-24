@@ -298,7 +298,7 @@ func TestRefreshWithoutExpiresInLastsAnHour(t *testing.T) {
 
 func TestRetryAfterIsCapped(t *testing.T) {
 	now := time.Now()
-	for v, want := range map[string]time.Duration{"60": time.Minute, "86400": maxRetryAfter, "-5": 0, "x": 0,
+	for v, want := range map[string]time.Duration{"60": time.Minute, "3600": time.Hour, "86400": maxRetryAfter, "-5": 0, "x": 0,
 		now.Add(10 * time.Hour).UTC().Format(http.TimeFormat): maxRetryAfter} {
 		if got := retryAfter(v, now); got != want {
 			t.Errorf("retryAfter(%q) = %v, want %v", v, got, want)

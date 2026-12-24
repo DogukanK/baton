@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -43,10 +44,12 @@ func TestShellPathDoesNotWaitForBackgroundJobs(t *testing.T) {
 
 type closedDesktop struct{}
 
-func (closedDesktop) Running() (bool, error)   { return false, nil }
-func (closedDesktop) Quit(time.Duration) error { return nil }
-func (closedDesktop) Launch() error            { return nil }
-func (closedDesktop) Activate() error          { return nil }
+func (closedDesktop) Running() (bool, error)           { return false, nil }
+func (closedDesktop) Inside() (bool, error)            { return false, nil }
+func (closedDesktop) Quit(context.Context, bool) error { return nil }
+func (closedDesktop) Commands() (int, error)           { return 0, nil }
+func (closedDesktop) Launch() error                    { return nil }
+func (closedDesktop) Activate() error                  { return nil }
 
 // A bare --now finishes the waiting Desktop switch even when Claude Code is on a login baton hasn't saved, and leaves
 // that login alone.
@@ -56,6 +59,7 @@ func TestBareNowOnlyMovesDesktop(t *testing.T) {
 	t.Setenv("BATON_CLAUDE_HOME", filepath.Join(dir, ".claude"))
 	t.Setenv("BATON_CLAUDE_JSON", filepath.Join(dir, ".claude.json"))
 	t.Setenv("BATON_DESKTOP_DIR", filepath.Join(dir, "Claude"))
+	t.Setenv("BATON_DESKTOP_LOG", filepath.Join(dir, "main.log"))
 	t.Setenv("BATON_DESKTOP_PLIST", filepath.Join(dir, "Info.plist"))
 	t.Setenv("USER", "tester")
 	os.MkdirAll(paths.DesktopDir(), 0o700)

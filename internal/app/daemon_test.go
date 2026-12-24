@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -30,6 +31,7 @@ import (
 type fakeAPI struct {
 	mu           sync.Mutex
 	usage        map[string]int
+	fable        map[string]int // Fable's own weekly limit
 	limit        map[string]string
 	reject       map[string]bool // tokens answered with HTTP 401
 	calls        map[string]int
@@ -67,7 +69,11 @@ func (f *fakeAPI) serve(t *testing.T, e *switchEnv) {
 				return
 			}
 			reset := time.Now().Add(3 * time.Hour).UTC().Format(time.RFC3339)
-			w.Write([]byte(`{"five_hour":{"utilization":` + strconv.Itoa(pct) + `,"resets_at":"` + reset + `"},"seven_day":{"utilization":5,"resets_at":"` + reset + `"}}`))
+			limits := ""
+			if pct, ok := f.fable[tok]; ok {
+				limits = `,"limits":[{"kind":"weekly_scoped","percent":` + strconv.Itoa(pct) + `,"resets_at":"` + reset + `","scope":{"model":{"display_name":"Fable"}}}]`
+			}
+			w.Write([]byte(`{"five_hour":{"utilization":` + strconv.Itoa(pct) + `,"resets_at":"` + reset + `"},"seven_day":{"utilization":5,"resets_at":"` + reset + `"}` + limits + `}`))
 			return
 		}
 		if r.URL.Path == "/api/oauth/profile" {
@@ -366,7 +372,7 @@ func TestTickSaysWhenTheActiveAccountHasRoomAgain(t *testing.T) {
 	if st := e.state(t); st.NotifiedAllExhausted || *st.ActiveCode != keyA {
 		t.Fatalf("after reset: %+v", st)
 	}
-	if !slices.Contains(e.notes, "work has room again. A session stopped by the limit goes on when you send it a message.") {
+	if !slices.Contains(e.notes, "work has room again. A session that waits at the limit goes on by itself.") {
 		t.Fatalf("notes = %q", e.notes)
 	}
 }
@@ -853,6 +859,32 @@ func TestTick429OnStaleReadingSetsErr(t *testing.T) {
 	}
 }
 
+// The endpoint can refuse for over an hour. The numbers from before that count as a good reading for half an hour, not
+// until it is asked again.
+func TestReadingAgesWhileTheEndpointRefuses(t *testing.T) {
+	e := newSwitchEnv(t)
+	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 50, "at-B": 20}}
+	api.serve(t, e)
+	e.kc.Set("baton", acctB+":"+orgB+":code", []byte(credsJSON("B", time.Now().Add(24*time.Hour))))
+	e.tickAt(t, 0)
+	api.set(func() { api.limit = map[string]string{"at-B": "3600"} })
+	const refused = "GET /api/oauth/usage: HTTP 429"
+	for _, c := range []struct {
+		at  time.Duration
+		err string
+	}{{3 * time.Minute, ""}, {29 * time.Minute, ""}, {31 * time.Minute, refused}, {62 * time.Minute, refused}} {
+		e.tickAt(t, c.at)
+		if u := e.usage(t)[keyB]; u.Err != c.err || u.ReadFailed != (c.err != "") || u.FiveHour == nil || u.FiveHour.Pct != 20 || api.count("at-B") != 2 {
+			t.Fatalf("at %v: asked %d times, usage = %+v", c.at, api.count("at-B"), u)
+		}
+	}
+	api.set(func() { api.limit = nil })
+	e.tickAt(t, 64*time.Minute)
+	if u := e.usage(t)[keyB]; u.Err != "" || u.ReadFailed || api.count("at-B") != 3 {
+		t.Fatalf("asked again: %d times, usage = %+v", api.count("at-B"), u)
+	}
+}
+
 func TestTickFetchesEachAccountEvery3Minutes(t *testing.T) {
 	e := newSwitchEnv(t)
 	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 50, "at-B": 10}}
@@ -866,15 +898,68 @@ func TestTickFetchesEachAccountEvery3Minutes(t *testing.T) {
 	}
 }
 
-func TestTickFetchesHotActiveEveryTick(t *testing.T) {
-	e := newSwitchEnv(t)
-	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 85, "at-B": 10}}
-	api.serve(t, e)
-	for i, d := range []time.Duration{0, 50 * time.Second, 110 * time.Second} { // the tick's shortest gap is 50 s
-		e.tickAt(t, d)
-		if a, b := api.count("at-"+acctA), api.count("at-B"); a != i+1 || b != 1 {
-			t.Fatalf("at %v: A fetched %d (want %d), B %d (want 1)", d, a, i+1, b)
-		}
+// The endpoint answers about 28 requests an hour per account and then none for an hour (measured by claude-swap). Asking
+// more often near the limit spent that before the limit came: baton switched long after it, or not at all.
+func TestPollingStaysWithinTheServersBudget(t *testing.T) {
+	for name, c := range map[string]struct {
+		pct    func(minute float64) float64
+		stays  bool
+		before float64 // the switch must come before this
+	}{
+		"climbs half a point a minute":    {pct: func(m float64) float64 { return 60 + m/2 }, before: 97},
+		"climbs a quarter point a minute": {pct: func(m float64) float64 { return 75 + m/4 }, before: 96},
+		"climbs a point and a half":       {pct: func(m float64) float64 { return 10 + m*1.5 }, before: 100},
+		"rests at 88%":                    {pct: func(float64) float64 { return 88 }, stays: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newSwitchEnv(t)
+			day := time.Now().Add(24 * time.Hour)
+			e.login(t, acctA, orgA, day)
+			e.kc.Set("baton", acctB+":"+orgB+":code", []byte(credsJSON("B", day)))
+			e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{})
+			e.autoSwitch(t)
+			var mu sync.Mutex
+			var minute, refused int
+			asked, until := map[string][]int{}, map[string]int{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+				asked[tok] = slices.DeleteFunc(asked[tok], func(at int) bool { return minute-at >= 60 })
+				if len(asked[tok]) >= 28 && minute >= until[tok] {
+					until[tok] = minute + 60
+				}
+				if minute < until[tok] {
+					refused++
+					w.Header().Set("Retry-After", strconv.Itoa(60*(until[tok]-minute)))
+					w.WriteHeader(429)
+					return
+				}
+				asked[tok] = append(asked[tok], minute)
+				pct := 10.0
+				if tok == "at-"+acctA {
+					pct = min(c.pct(float64(minute)), 100)
+				}
+				fmt.Fprintf(w, `{"five_hour":{"utilization":%g,"resets_at":%q},"seven_day":null}`, pct, day.Format(time.RFC3339))
+			}))
+			t.Cleanup(srv.Close)
+			e.a.Client.HTTP, e.a.Client.APIBase = srv.Client(), srv.URL
+			for m := range 180 {
+				mu.Lock()
+				minute = m
+				mu.Unlock()
+				e.tickAt(t, time.Duration(m)*time.Minute)
+				if *e.state(t).ActiveCode == keyB {
+					if now := c.pct(float64(m)); c.stays || now >= c.before {
+						t.Errorf("switched at %v%%, want before %v%%", now, c.before)
+					}
+					break
+				}
+			}
+			if refused != 0 || !c.stays && *e.state(t).ActiveCode != keyB {
+				t.Errorf("%d refusals, Claude Code on %v", refused, *e.state(t).ActiveCode)
+			}
+		})
 	}
 }
 
@@ -1248,6 +1333,39 @@ func TestWarningNamesTheAccountAutoSwitchWouldPick(t *testing.T) {
 }
 
 // While an automatic Desktop switch waits for Desktop's account to run out, that account is read even if disabled.
+func TestDesktopGoesByItsOwnAccountsLimit(t *testing.T) {
+	for _, disabled := range []bool{false, true} { // left out of auto-switch, it is still the account Desktop has to leave
+		e := newSwitchEnv(t)
+		api := &fakeAPI{usage: map[string]int{"at-" + acctA: 90, "at-B": 20}}
+		api.serve(t, e)
+		e.autoSwitch(t)
+		e.pendingB(t)
+		e.a.updateState(func(s *state.State) { s.ClearPending() }) // the user put Desktop back on A by hand
+		e.a.Store.SaveUsage(nil)
+		e.kc.Set("baton", acctA+":"+orgA+":code", []byte(credsJSON(acctA, hour())))
+		if err := e.a.SetDisabledKey(keyA, disabled); err != nil {
+			t.Fatal(err)
+		}
+		e.a.idle = func() (time.Duration, error) { return 2 * time.Minute, nil } // no quiet moment
+		e.notes = nil
+		e.tickAt(t, 0)
+		if st := e.state(t); *st.ActiveCode != keyB || st.PendingDesktop != nil {
+			t.Fatalf("disabled %v: A has room, state = %+v", disabled, st)
+		}
+		api.set(func() { api.usage["at-"+acctA] = 97 })
+		e.tickAt(t, usageEvery)
+		if st := e.state(t); st.PendingDesktop == nil || *st.PendingDesktop != keyB || st.PendingManual || st.PendingReason != "waiting for a quiet moment" {
+			t.Fatalf("disabled %v: at the switch point, state = %+v", disabled, st)
+		}
+		api.set(func() { api.usage["at-"+acctA] = 100 })
+		e.tickAt(t, 2*usageEvery)
+		e.wantDesktopOn(t, keyB, 1)
+		if st := e.state(t); *st.ActiveCode != keyB {
+			t.Fatalf("disabled %v: Claude Code moved: %+v", disabled, st)
+		}
+	}
+}
+
 func TestTickReadsDisabledAccountDesktopIsLeaving(t *testing.T) {
 	e := newSwitchEnv(t)
 	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 97, "at-B": 10}}
@@ -1257,8 +1375,9 @@ func TestTickReadsDisabledAccountDesktopIsLeaving(t *testing.T) {
 	if err := e.a.SetDisabledKey(keyA, true); err != nil {
 		t.Fatal(err)
 	}
+	e.a.idle = func() (time.Duration, error) { return 2 * time.Minute, nil } // no quiet moment, so Desktop stays until the limit
 	e.tickAt(t, 0)
-	if st := e.state(t); *st.ActiveCode != keyB || st.PendingDesktop == nil || st.PendingReason != "account still has room" {
+	if st := e.state(t); *st.ActiveCode != keyB || st.PendingDesktop == nil || st.PendingReason != "waiting for a quiet moment" {
 		t.Fatalf("state = %+v", st)
 	}
 	api.set(func() { api.usage["at-"+acctA] = 100 })
@@ -1403,5 +1522,36 @@ func TestLimitHitDuringATickIsKept(t *testing.T) {
 	}
 	if u := e.usage(t)[keyA]; !u.HitUntil.Equal(hit) {
 		t.Fatalf("the reading erased the limit mark: %+v", u)
+	}
+}
+
+// Claude waits at a limit and goes on after the reset. A switch would only end that wait, so shortly before the reset
+// baton stays, and says so once.
+func TestTickStaysWhenTheResetIsNear(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.autoSwitch(t)
+	reset := time.Now().Add(10 * time.Minute)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{
+		keyA: {FetchedAt: time.Now(), FiveHour: &state.Window{Pct: 100, ResetsAt: reset}},
+		keyB: {FetchedAt: time.Now(), FiveHour: &state.Window{Pct: 10, ResetsAt: reset}}})
+	for range 3 {
+		if err := e.a.autoSwitch(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		e.a.notified = nil // the same text is held back for 10 minutes only
+	}
+	want := "work has room again at " + reset.Format("15:04") + ", so baton stays on it. A session stopped by the limit goes on by itself then."
+	if st := e.state(t); *st.ActiveCode != keyA || !slices.Equal(e.notes, []string{want}) {
+		t.Fatalf("Claude Code on %v, notes %q", *st.ActiveCode, e.notes)
+	}
+	// the next window is told again
+	later := reset.Add(5 * time.Hour)
+	e.skew = 4*time.Hour + 55*time.Minute
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{
+		keyA: {FetchedAt: time.Now(), FiveHour: &state.Window{Pct: 100, ResetsAt: later}},
+		keyB: {FetchedAt: time.Now(), FiveHour: &state.Window{Pct: 10, ResetsAt: later}}})
+	e.a.autoSwitch(context.Background())
+	if len(e.notes) != 2 {
+		t.Fatalf("notes %q", e.notes)
 	}
 }

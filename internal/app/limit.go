@@ -1,9 +1,11 @@
 package app
 
 import (
+	"cmp"
 	"encoding/json"
 	"io"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/DogukanK/baton/internal/desktop"
@@ -16,19 +18,56 @@ import (
 // limitHitGrace: a limit reported this soon after a switch may come from a session still on the old account.
 const limitHitGrace = 2 * time.Minute
 
-// ClaudeHook handles a Claude Code hook event read from r. Only StopFailure with error "rate_limit" does
-// anything: the account of the app the session runs in is marked full at once, so the next tick switches without
-// waiting for a usage reading the endpoint may refuse. Other events and bad input are ignored, so the hook never gets in the way.
-func (a *App) ClaudeHook(r io.Reader) error {
-	var ev struct {
-		Event   string `json:"hook_event_name"`
-		Error   string `json:"error"`
-		Session string `json:"session_id"`
+// stop is what Claude Code tells its StopFailure hook about a turn that a limit stopped.
+type stop struct {
+	Event      string `json:"hook_event_name"`
+	Error      string `json:"error"`
+	Session    string `json:"session_id"`
+	Transcript string `json:"transcript_path"`
+	Message    string `json:"last_assistant_message"`
+}
+
+// readStop reads the hook's input. ok is false for other events, other errors and bad input.
+func readStop(r io.Reader) (ev stop, ok bool) {
+	err := json.NewDecoder(io.LimitReader(r, 1<<20)).Decode(&ev)
+	return ev, err == nil && ev.Event == "StopFailure" && ev.Error == "rate_limit"
+}
+
+// recordWait is how long limit waits for Claude Code's record of the stop, which it writes just after it has started
+// the hook (0.1 s in 2.1.353).
+var recordWait = 2 * time.Second
+
+// limit is what stopped the turn: as recorded in the chat, with the exact reset, or else as far as the message says.
+// ok is false when the server was only busy, which has the same error.
+func (ev stop) limit() (l sessions.Limit, ok bool) {
+	l, ok = sessions.LimitFromMessage(ev.Message)
+	if !ok || ev.Transcript == "" {
+		return l, ok
 	}
-	if json.NewDecoder(io.LimitReader(r, 1<<20)).Decode(&ev) != nil || ev.Event != "StopFailure" || ev.Error != "rate_limit" {
+	for end := time.Now().Add(recordWait); ; time.Sleep(20 * time.Millisecond) {
+		// an older record is of an earlier stop
+		if rec, ok := sessions.StoppedAtLimit(ev.Transcript); ok && time.Since(rec.At) < time.Minute {
+			return rec, true
+		}
+		if time.Now().After(end) {
+			return l, true
+		}
+	}
+}
+
+// ClaudeHook handles a Claude Code hook event read from r. Only a turn stopped by a usage limit does anything: the
+// account of the app the session runs in is marked full at once, so the next tick switches without waiting for a usage
+// reading the endpoint may refuse. Everything else is ignored, so the hook never gets in the way.
+func (a *App) ClaudeHook(r io.Reader) error {
+	ev, ok := readStop(r)
+	if !ok {
 		return nil
 	}
-	_, err := a.LimitHit(time.Now(), inDesktop(ev.Session))
+	l, ok := ev.limit()
+	if !ok {
+		return nil
+	}
+	_, err := a.LimitHit(time.Now(), inDesktop(ev.Session), l)
 	return err
 }
 
@@ -39,11 +78,8 @@ func inDesktop(session string) bool {
 	return sessions.InDesktop(live, session, os.Getenv("CLAUDE_CODE_ENTRYPOINT"))
 }
 
-// LimitHit records that Claude Code, or with inDesktop set Claude Desktop, just hit its account's limit: the 5h window reads 100% until its known
-// reset, or for staleAfter when none is known. The next good usage reading replaces the window, but the mark
-// (HitUntil) outlives it for at most staleAfter, so a short-lived 429 doesn't hold a healthy account for hours;
-// a real limit is hit again, or shows in the readings.
-func (a *App) LimitHit(now time.Time, inDesktop bool) (bool, error) {
+// LimitHit records that Claude Code, or with inDesktop set Claude Desktop, just hit limit l of its account.
+func (a *App) LimitHit(now time.Time, inDesktop bool, l sessions.Limit) (bool, error) {
 	unlock, err := a.Store.Lock()
 	if err != nil {
 		return false, err
@@ -79,24 +115,50 @@ func (a *App) LimitHit(now time.Time, inDesktop bool) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	u := us[*k]
-	until := now.Add(staleAfter)
-	for _, w := range []*state.Window{u.FiveHour, u.SevenDay} {
-		if w != nil && w.ResetsAt.After(now) && (w.Pct >= 100 || w == u.FiveHour) {
-			until = w.ResetsAt // the window that's out, or else the 5h one, decides when room comes back
-		}
-	}
-	u.FiveHour = &state.Window{Pct: 100, ResetsAt: until}
-	u.Limited, u.HitUntil = true, until
-	if latest := now.Add(staleAfter); until.After(latest) {
-		u.HitUntil = latest
-	}
-	us[*k] = u
+	us[*k] = markFull(us[*k], l, now)
 	if err := a.Store.SaveUsage(us); err != nil {
 		return false, err
 	}
-	a.logf("account %s hit its limit in %s", k.AccountUUID, where)
+	a.logf("account %s hit its %s limit in %s", k.AccountUUID, cmp.Or(l.Model, l.Kind, "usage"), where)
 	return true, nil
+}
+
+// markFull is u after limit l was hit: the window it is about reads 100% until its reset. The next good usage reading
+// replaces the window, but the mark (HitUntil) outlives it for at most staleAfter, for a reading that lags behind. Only
+// the mark is set when nothing says when the limit ends, or for one the usage numbers don't show, like paid extra use.
+func markFull(u state.Usage, l sessions.Limit, now time.Time) state.Usage {
+	reset, until := l.Resets, now.Add(staleAfter)
+	full := func(was *state.Window) *state.Window { // was as last read
+		if !reset.After(now) && was != nil {
+			reset = was.ResetsAt
+		}
+		if !reset.After(now) {
+			return was
+		}
+		return &state.Window{Pct: 100, ResetsAt: reset}
+	}
+	switch i := slices.IndexFunc(u.Models, func(m state.Model) bool { return m.Name == l.Model }); {
+	case i >= 0:
+		u.Models[i].Window = *full(&u.Models[i].Window)
+	case l.Model != "":
+		if w := full(nil); w != nil {
+			u.Models = append(u.Models, state.Model{Name: l.Model, Window: *w})
+		}
+	case l.Kind == sessions.SevenDay:
+		u.SevenDay = full(u.SevenDay)
+	case l.Kind == sessions.FiveHour, l.Kind == "":
+		u.FiveHour = full(u.FiveHour)
+	}
+	if reset.After(now) && reset.Before(until) {
+		until = reset
+	}
+	if l.Model == "" {
+		u.Limited = true
+	} else if u.HitModel == "" && now.Before(u.HitUntil) {
+		return u // the whole account is out already
+	}
+	u.HitUntil, u.HitModel = until, l.Model
+	return u
 }
 
 // resumeWait bounds how long ResumeAfterSwitch waits for the daemon to switch; it polls every resumePoll.
@@ -115,14 +177,11 @@ var resumeSettle = 35 * time.Second
 // Desktop's own switch back), the autocontinue setting off, no switch within resumeWait, or this session already woken for this
 // switch.
 func (a *App) ResumeAfterSwitch(r io.Reader) (string, error) {
-	var ev struct {
-		Event   string `json:"hook_event_name"`
-		Error   string `json:"error"`
-		Session string `json:"session_id"`
-	}
-	if json.NewDecoder(io.LimitReader(r, 1<<20)).Decode(&ev) != nil || ev.Event != "StopFailure" || ev.Error != "rate_limit" || ev.Session == "" || inDesktop(ev.Session) {
+	ev, ok := readStop(r)
+	if !ok || ev.Session == "" || inDesktop(ev.Session) {
 		return "", nil
 	}
+	l, _ := ev.limit() // a session stopped at one model's limit needs room for that model
 	// a switch just before the stop counts too: the turn may have failed on the old account (see limitHitGrace)
 	since := time.Now().Add(-limitHitGrace)
 	for deadline := time.Now().Add(resumeWait); ; time.Sleep(resumePoll) {
@@ -142,7 +201,7 @@ func (a *App) ResumeAfterSwitch(r io.Reader) (string, error) {
 				return "", err
 			}
 			switch {
-			case engine.Limited(us[*st.ActiveCode], time.Now()):
+			case !engine.HasRoom(us[*st.ActiveCode], l.Model, time.Now()):
 			case time.Since(st.LastSwitch) < resumeSettle:
 				settling = st.LastSwitch.Before(deadline) // a switch in time gets its full delay, past the deadline too
 			default:
