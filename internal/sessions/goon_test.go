@@ -271,6 +271,7 @@ func TestGoOn(t *testing.T) {
 		{"unticked on the page", "", page("a", entry("x", in2h, `"optedIn":false`)), x, false, nil, ""},
 		{"unticked on the page after it stopped again", main("a/o", entry("x", ago2h, armed)), page("a", entry("x", in2h, `"optedIn":false`)), nil, true, nil, ""},
 		{"unticked on the page for the reset both lists have", main("a/o", entry("x", in2h, armed)), page("a", entry("x", in2h, `"optedIn":false`)), nil, true, nil, ""},
+		{"unticked on the page after Desktop had moved its list", `{"choices":{},"migrated":["a"],"windows":{"a/o":{` + entry("x", in2h, armed) + `}}}`, page("a", entry("x", in2h, `"optedIn":false`)), nil, true, nil, ""},
 		{"only in the page's list, which Desktop left behind", `{"choices":{},"migrated":["a"],"windows":{"a/o":{}}}`, page("a", entry("x", in2h, plain)), nil, true, nil, ""},
 		{"unticked on the new account", `{"windows":{"a/o":{` + entry("x", in2h, armed) + `},"b/p":{` + entry("x", in2h, `"optedIn":false,"armed":false`) + `}}}`, `{}`, nil, false, nil, ""},
 		{"it already went on three times without the user", main("a/o", entry("x", in2h, `"optedIn":true,"armed":true,"personCapped":true`)), `{}`, x, false, nil, ""},

@@ -120,7 +120,7 @@ func GoOn(desktopDir string, from, to state.AccountKey, also []StoppedChat, live
 	}
 	choices, windows, preferences := list.child("choices"), list.child("windows"), prefs.child("preferences")
 	page := preferences.child("epitaxyPrefs")
-	var migrated []string // the accounts whose list Desktop moved to listFile: it never looks at the page's again
+	var migrated []string // the accounts whose list Desktop moved to listFile: what only the page's has is old
 	_ = json.Unmarshal(list.vals["migrated"], &migrated)
 	off := func(account string) bool {
 		return string(choices.vals[account]) == "false" || string(page.vals[prefsOn+account]) == "false"
@@ -153,13 +153,13 @@ func GoOn(desktopDir string, from, to state.AccountKey, also []StoppedChat, live
 	}
 	for _, k := range page.keys {
 		account, ok := strings.CutPrefix(k, prefsChats)
-		if !ok || slices.Contains(migrated, account) {
+		if !ok {
 			continue
 		}
 		chats := page.child(k)
 		for _, id := range chats.keys {
 			// Desktop keeps only one of the lists up to date: the later stop is the true one, and an untick counts in either
-			if w, ok := parseWaiting(chats.vals[id]); ok && (w.ResetsAt > listed[id] || !*w.OptedIn) {
+			if w, ok := parseWaiting(chats.vals[id]); ok && (!*w.OptedIn || w.ResetsAt > listed[id] && !slices.Contains(migrated, account)) {
 				look(id, w, account != to.AccountUUID && !off(account))
 			}
 		}
