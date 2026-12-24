@@ -124,10 +124,10 @@ func BackSoon(u state.Usage, p Point, within time.Duration, now time.Time) (at t
 // closest, and until when that holds, the last reset of those that are close. until is zero when that isn't known.
 func Nearing(u state.Usage, set state.Settings, now time.Time) (w Window, until time.Time, near bool) {
 	p := SwitchPoint(set)
-	if set.WarnPct == 0 || p.over(u, now) {
+	if p.over(u, now) {
 		return w, until, false
 	}
-	warn := p.Under(set.WarnPct).Windows(u, now)
+	warn := p.Under(set.WarnPct).Windows(u, now) // with 0 nothing is close: that is p, and none is over it
 	for i, x := range p.Windows(u, now) {
 		if x.Pct < warn[i].Full {
 			continue

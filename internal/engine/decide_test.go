@@ -278,9 +278,17 @@ func TestNearingFollowsTheSetting(t *testing.T) {
 			t.Errorf("%v points before, at %v%%: near %v until %v, %+v", c.warn, c.pct, near, until, w)
 		}
 	}
-	// both are near: it is about the one with less room left
-	if w, until, near := Nearing(state.Usage{FiveHour: &state.Window{Pct: 92, ResetsAt: now.Add(time.Hour)}, SevenDay: &state.Window{Pct: 86, ResetsAt: later}}, set, now); !near || w.Name != "5-hour" || !until.Equal(later) {
-		t.Errorf("near %v until %v, %+v", near, until, w)
+	// both are near: it is about the one with less room left before its own switch point
+	for _, c := range []struct {
+		five, week, weekly float64
+		want               string
+	}{{92, 86, 0, "5-hour"}, {86, 92, 0, "weekly"}, {88, 78, 80, "weekly"}} {
+		s := set
+		s.WeeklyPct = c.weekly
+		u := state.Usage{FiveHour: &state.Window{Pct: c.five, ResetsAt: now.Add(time.Hour)}, SevenDay: &state.Window{Pct: c.week, ResetsAt: later}}
+		if w, until, near := Nearing(u, s, now); !near || w.Name != c.want || !until.Equal(later) {
+			t.Errorf("%+v: near %v until %v, %+v", c, near, until, w)
+		}
 	}
 }
 

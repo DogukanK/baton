@@ -119,7 +119,7 @@ func ConfigText(c state.Config) string {
 		if x.Means() != x.Takes() {
 			help += ": " + x.Takes()
 		}
-		fmt.Fprintf(&b, "\n  %-13s %-7s %s%s", x.Name, x.Text(c), help, unlessDefault(x, c))
+		fmt.Fprintf(&b, "\n  %-13s %-9s %s%s", x.Name, x.Text(c), help, unlessDefault(x, c))
 	}
 	return "Settings" + b.String() + "\n"
 }

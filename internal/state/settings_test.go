@@ -81,16 +81,18 @@ func TestSettingsOutOfRange(t *testing.T) {
 // Anything else is a mistake, and the user has to find it. With "of" for off baton must not do as it likes.
 func TestBrokenSettingSaysWhich(t *testing.T) {
 	for json, want := range map[string]string{
-		`{"cooldown": "soon"}`:         `cooldown: "soon" is not a time from 10s to 1d, like 5m, or off`,
-		`{"cooldown": 5}`:              `cooldown: 5 is not a time from 10s to 1d, like 5m, or off`,
-		`{"cooldown": null}`:           `cooldown: null is not a time from 10s to 1d, like 5m, or off`,
-		`{"desktop": "of"}`:            `desktop: "of" is not auto, ask or off`,
-		`{"desktop": false}`:           `desktop: false is not auto, ask or off`,
-		`{"strategy": 1}`:              `strategy: 1 is not best or order`,
-		`{"autoUpdate": "yes"}`:        `autoUpdate: "yes" is not on or off`,
-		`{"autoUpdate": 1}`:            `autoUpdate: 1 is not on or off`,
-		`{"thresholdPct": true}`:       `thresholdPct: true is not a number from 20 to 100`,
-		`{"thresholdPct": "NaN"}`:      `thresholdPct: "NaN" is not a number from 20 to 100`,
+		`{"cooldown": "soon"}`:    `cooldown: "soon" is not a time from 10s to 1d, like 5m, or off`,
+		`{"cooldown": 5}`:         `cooldown: 5 is not a time from 10s to 1d, like 5m, or off`,
+		`{"cooldown": null}`:      `cooldown: null is not a time from 10s to 1d, like 5m, or off`,
+		`{"desktop": "of"}`:       `desktop: "of" is not auto, ask or off`,
+		`{"desktop": false}`:      `desktop: false is not auto, ask or off`,
+		`{"strategy": 1}`:         `strategy: 1 is not best or order`,
+		`{"autoUpdate": "yes"}`:   `autoUpdate: "yes" is not on or off`,
+		`{"autoUpdate": 1}`:       `autoUpdate: 1 is not on or off`,
+		`{"thresholdPct": true}`:  `thresholdPct: true is not a number from 20 to 100`,
+		`{"thresholdPct": "NaN"}`: `thresholdPct: "NaN" is not a number from 20 to 100`,
+		`{"thresholdPct": ""}`:    `thresholdPct: "" is not a number from 20 to 100`,
+		`{"thresholdPct": 80, "desktop": "off", "cooldown": "soon", "autoUpdate": true}`: `cooldown: "soon" is not a time from 10s to 1d, like 5m, or off`,
 		"{\n \"desktop\": \"off\",\n}": `line 3: invalid character '}' looking for beginning of object key string`,
 		"":                             `line 1: unexpected end of JSON input`,
 	} {

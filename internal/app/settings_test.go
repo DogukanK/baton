@@ -5,6 +5,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -129,6 +130,9 @@ func TestAMistakeInTheSettingsIsTold(t *testing.T) {
 	if st := e.state(t); !slices.Equal(e.notes, []string{first, second}) || *st.ActiveCode != keyA || e.dt.quits != 0 {
 		t.Fatalf("Claude Code on %v, %d quits, notes %q", *st.ActiveCode, e.dt.quits, e.notes)
 	}
+	if us, err := e.a.Store.Usage(); err != nil || us[keyA].FiveHour == nil || us[keyA].FiveHour.Pct != 97 { // which the menu shows
+		t.Fatalf("usage %+v, err %v", us[keyA], err)
+	}
 
 	c, err := e.a.Config()
 	if err == nil || c.Settings != state.DefaultConfig().Settings || !c.AutoSwitch {
@@ -172,25 +176,25 @@ func TestAMistakeInTheSettingsIsTold(t *testing.T) {
 
 func TestConfigText(t *testing.T) {
 	c := state.DefaultConfig()
-	c.ThresholdPct = 90
+	c.ThresholdPct, c.Notifications = 90, state.NotifyImportant
 	text := ConfigText(c)
 	for _, x := range state.AllSettings {
-		if !strings.Contains(text, "\n  "+x.Name+" ") || !strings.Contains(text, x.Help) {
-			t.Errorf("%s isn't in\n%s", x.Name, text)
+		if row := regexp.MustCompile(`(?m)^  ` + x.Name + ` .*`).FindString(text); strings.Index(row, x.Help) != 26 { // all below each other
+			t.Errorf("%q in\n%s", row, text)
 		}
 		if x.Group != "" && !strings.Contains(text, "\n"+x.Group+"\n") {
 			t.Errorf("no heading %s in\n%s", x.Group, text)
 		}
 	}
-	if !strings.Contains(text, "(default 95%)") || strings.Count(text, "(default") != 1 {
-		t.Errorf("only the changed setting shows its default:\n%s", text)
+	if !strings.Contains(text, "(default 95%)") || !strings.Contains(text, "(default all)") || strings.Count(text, "(default") != 2 {
+		t.Errorf("only the changed settings show their default:\n%s", text)
 	}
 	x, _ := state.FindSetting("threshold")
 	if got, want := SettingText(x, c), "threshold is 90% (default 95%).\nHow full an account gets before baton switches.\nIt takes a number from 20 to 100.\n"; got != want {
 		t.Errorf("got  %q\nwant %q", got, want)
 	}
 	// what a word stands for is told too
-	if want := "strategy      best    which account comes next: best or order\n"; !strings.Contains(text, want) {
+	if want := "strategy      best      which account comes next: best or order\n"; !strings.Contains(text, want) {
 		t.Errorf("no %q in\n%s", want, text)
 	}
 	x, _ = state.FindSetting("strategy")

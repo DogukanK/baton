@@ -130,7 +130,7 @@ var AllSettings = []Setting{
 		Help: "how long before a restart baton tells you",
 		key:  "desktopNotice", at: func(c *Config) any { return &c.DesktopNotice }},
 	{Name: "chatnotice", Group: "Claude Desktop", Label: "If a chat waits for your answer", Default: "10m", values: span(30*time.Second, 24*time.Hour, "off", "No extra time"), Offer: []string{"off", "5m", "10m", "30m", "1h"},
-		Help: "the same while a chat waits for your answer, which a restart would lose",
+		Help: "how long before a restart baton tells you when a chat waits for your answer, which would be lost",
 		key:  "chatNotice", at: func(c *Config) any { return &c.ChatNotice }},
 	{Name: "postpone", Group: "Claude Desktop", Label: "Postpone for", Default: "30m", values: span(time.Minute, MaxPostpone, "", ""), Offer: []string{"15m", "30m", "1h", "2h"},
 		Help: "how long Postpone holds a switch back",

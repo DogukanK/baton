@@ -293,14 +293,13 @@ func TestDaemonStartPrunesOldHandoffs(t *testing.T) {
 func TestCopiesAreKeptAsLongAsSet(t *testing.T) {
 	e := newEnv(t)
 	handoff := filepath.Join(paths.Home(), "handoff", "c1.md")
-	chats := filepath.Join(paths.Home(), "backups", time.Now().Add(-10*24*time.Hour).UTC().Format(time.RFC3339)+"-chats", "local_1.json")
+	when := time.Now().Add(-40 * 24 * time.Hour)
+	chats := filepath.Join(paths.Home(), "backups", when.UTC().Format(time.RFC3339)+"-chats", "local_1.json")
 	writeAll(t, map[string]string{handoff: "x", chats: "{}"})
-	when := time.Now().Add(-10 * 24 * time.Hour)
 	if err := os.Chtimes(handoff, when, when); err != nil {
 		t.Fatal(err)
 	}
 	pruned := func() (gone int) {
-		e.a.prunedAt = time.Time{} // a day later
 		e.a.pruneOld()
 		for _, p := range []string{handoff, chats} {
 			if _, err := os.Stat(p); os.IsNotExist(err) {
@@ -309,19 +308,21 @@ func TestCopiesAreKeptAsLongAsSet(t *testing.T) {
 		}
 		return gone
 	}
+	e.set(t, "keep", "90d")
 	if n := pruned(); n != 0 {
-		t.Fatalf("%d copies gone after 10 days", n)
+		t.Fatalf("%d of 2 copies gone after 40 of 90 days", n)
 	}
-	e.set(t, "keep", "7d")
-	settings := filepath.Join(paths.Home(), "settings.json")
-	good := readFile(t, settings)
-	os.WriteFile(settings, []byte("{"), 0o600) // it may say a year
+	e.a.prunedAt = time.Time{}                                                                 // a day later
+	os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte(`{"keepCopies"`), 0o600) // it may say a year
 	if n := pruned(); n != 0 {
-		t.Fatalf("%d copies gone without knowing the setting", n)
+		t.Fatalf("%d of 2 copies gone without knowing the setting", n)
 	}
-	os.WriteFile(settings, []byte(good), 0o600)
-	if e.a.pruneOld(); pruned() != 2 {
-		t.Fatal("copies kept for longer than 7 days")
+	if err := e.a.ResetConfig(); err != nil {
+		t.Fatal(err)
+	}
+	e.set(t, "keep", "39d")
+	if n := pruned(); n != 2 { // at once: that wasn't today's turn
+		t.Fatalf("%d of 2 copies gone after 40 of 39 days", n)
 	}
 }
 
