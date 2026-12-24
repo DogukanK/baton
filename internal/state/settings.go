@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"regexp"
 	"slices"
@@ -192,17 +193,20 @@ func DefaultConfig() (c Config) {
 
 // Set changes the setting to what text says in a person's words: "85%", "90s", "off", or "default". So is its error.
 func (x Setting) Set(c *Config, text string) error {
-	text = strings.ToLower(strings.TrimSpace(text))
-	if text == "default" {
+	if text = clean(text); text == "default" {
 		text = x.Default
 	}
-	v, ok := x.parse(text)
-	if !ok {
+	v, ok := x.read(text)
+	if !ok || x.fit(v) != v {
 		return errors.New("Pick " + x.Takes() + ".")
 	}
-	reflect.ValueOf(x.at(c)).Elem().Set(reflect.ValueOf(v))
+	x.set(c, v)
 	return nil
 }
+
+func clean(text string) string { return strings.ToLower(strings.TrimSpace(text)) }
+
+func (x Setting) set(c *Config, v any) { reflect.ValueOf(x.at(c)).Elem().Set(reflect.ValueOf(v)) }
 
 func (x Setting) get(c Config) any { return reflect.ValueOf(x.at(&c)).Elem().Interface() }
 
@@ -252,8 +256,7 @@ func (x Setting) Shown(c Config) string { return x.label(x.get(c)) }
 // Open reports whether the setting takes any number or time within limits, not only its Choices.
 func (x Setting) Open() bool { return len(x.Offer) > 0 }
 
-// Settings reads settings.json. What isn't in it is at its default, and a value baton can't work with counts as the
-// nearest one it can. With an error every setting is at its default.
+// Settings reads settings.json. What isn't in it is at its default. With an error every setting is.
 func (s *Store) Settings() (Settings, error) {
 	c := DefaultConfig()
 	var file map[string]json.RawMessage
@@ -272,25 +275,22 @@ func (s *Store) Settings() (Settings, error) {
 	return c.Settings, nil
 }
 
+// load sets x to what settings.json has for it: what Set takes, or what SaveSettings writes. A number or a time out of
+// range counts as the nearest one in it.
 func (x Setting) load(c *Config, b []byte) error {
-	p := x.at(c)
-	if d, ok := p.(*time.Duration); ok { // as text, like "5m0s"
-		var text string
-		if err := json.Unmarshal(b, &text); err != nil {
-			return err
-		}
-		if *d, ok = readSpan(strings.ToLower(text)); !ok {
-			return fmt.Errorf("%q is not a time like 5m", text)
-		}
-	} else if err := json.Unmarshal(b, p); err != nil {
+	var v any
+	if err := json.Unmarshal(b, &v); err != nil {
 		return err
 	}
-	v := reflect.ValueOf(p).Elem()
-	if fit := x.fit(v.Interface()); fit != nil {
-		v.Set(reflect.ValueOf(fit))
-		return nil
+	ok := true
+	if text, isText := v.(string); isText {
+		v, ok = x.read(clean(text))
 	}
-	return x.Set(c, x.Default)
+	if !ok || reflect.TypeOf(v) != reflect.TypeOf(x.at(c)).Elem() || x.fit(v) == nil {
+		return fmt.Errorf("%s is not %s", b, x.Takes())
+	}
+	x.set(c, x.fit(v))
+	return nil
 }
 
 func (s *Store) SaveSettings(v Settings) error {
@@ -309,19 +309,19 @@ func (s *Store) SaveSettings(v Settings) error {
 
 // values are what a setting can be: as text, which `baton config` shows and takes, and as label, for the menu.
 type values interface {
-	parse(text string) (v any, ok bool)
+	read(text string) (v any, ok bool) // v may be out of range
+	fit(v any) any                     // the one nearest to v; nil when none is
 	text(v any) string
 	label(v any) string
 	Takes() string // all of them, to go on after "Pick"
-	fit(v any) any // the one nearest to v; nil when none is
 }
 
 type onOff struct{}
 
-func (onOff) parse(text string) (any, bool) { return text == "on", text == "on" || text == "off" }
-func (onOff) label(v any) string            { return onOff{}.text(v) }
-func (onOff) Takes() string                 { return "on or off" }
-func (onOff) fit(v any) any                 { return v }
+func (onOff) read(text string) (any, bool) { return text == "on", text == "on" || text == "off" }
+func (onOff) label(v any) string           { return onOff{}.text(v) }
+func (onOff) Takes() string                { return "on or off" }
+func (onOff) fit(v any) any                { return v }
 func (onOff) text(v any) string {
 	if v == true {
 		return "on"
@@ -334,9 +334,9 @@ type oneOf []Choice
 func (o oneOf) find(v any) int {
 	return slices.IndexFunc(o, func(c Choice) bool { return c.Value == v })
 }
-func (o oneOf) text(v any) string             { return v.(string) }
-func (o oneOf) label(v any) string            { return o[max(0, o.find(v))].Label }
-func (o oneOf) parse(text string) (any, bool) { return text, o.find(text) >= 0 }
+func (o oneOf) text(v any) string            { return v.(string) }
+func (o oneOf) label(v any) string           { return o[max(0, o.find(v))].Label }
+func (o oneOf) read(text string) (any, bool) { return text, true }
 func (o oneOf) fit(v any) any {
 	if o.find(v) < 0 {
 		return nil
@@ -358,16 +358,15 @@ type amount[T float64 | time.Duration] struct {
 	min, max    T
 	zero        Choice
 	takes       string // without zero
-	read        func(string) (T, bool)
+	number      func(string) (T, bool)
 	write, show func(T) string
 }
 
-func (a amount[T]) parse(text string) (any, bool) {
+func (a amount[T]) read(text string) (any, bool) {
 	if a.zero.Value != "" && text == a.zero.Value {
 		return T(0), true
 	}
-	n, ok := a.read(text)
-	return n, ok && (n >= a.min && n <= a.max || n == 0 && a.zero.Value != "")
+	return a.number(text)
 }
 
 func (a amount[T]) text(v any) string {
@@ -400,7 +399,7 @@ func (a amount[T]) Takes() string {
 
 func readNumber(s string) (float64, bool) {
 	n, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(s, "%")), 64)
-	return n, err == nil
+	return n, err == nil && !math.IsNaN(n)
 }
 
 func number(n float64) string { return strconv.FormatFloat(n, 'f', -1, 64) }
@@ -416,7 +415,7 @@ func points(min, max float64, zero, zeroLabel string) values {
 }
 
 func numbers(min, max float64, zero Choice, write, show func(float64) string) values {
-	return amount[float64]{min: min, max: max, zero: zero, takes: "a number from " + number(min) + " to " + number(max), read: readNumber, write: write, show: show}
+	return amount[float64]{min: min, max: max, zero: zero, takes: "a number from " + number(min) + " to " + number(max), number: readNumber, write: write, show: show}
 }
 
 // span is a time. off, if it isn't "", is the word for none at all, which the menu shows as offLabel.
@@ -431,7 +430,7 @@ func span(min, max time.Duration, off, offLabel string) values {
 			break
 		}
 	}
-	return amount[time.Duration]{min: min, max: max, zero: Choice{off, offLabel}, takes: "a time from " + short(min) + " to " + short(max) + ", like " + short(like), read: readSpan, write: short,
+	return amount[time.Duration]{min: min, max: max, zero: Choice{off, offLabel}, takes: "a time from " + short(min) + " to " + short(max) + ", like " + short(like), number: readSpan, write: short,
 		show: Words}
 }
 

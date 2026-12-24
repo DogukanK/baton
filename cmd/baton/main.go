@@ -19,6 +19,7 @@ import (
 
 	"github.com/DogukanK/baton/internal/app"
 	"github.com/DogukanK/baton/internal/doctor"
+	"github.com/DogukanK/baton/internal/paths"
 	"github.com/DogukanK/baton/internal/state"
 	"github.com/DogukanK/baton/internal/ui"
 )
@@ -108,6 +109,8 @@ func configCmd(a *app.App, rest []string, jsonOut bool) error {
 			return err
 		}
 		text = func(state.Config) string { return "Every setting is back to its default.\n" }
+	} else if _, err := a.Store.Settings(); err != nil {
+		return fmt.Errorf("%w.\nFix it in %s, or run `baton config reset`.", err, filepath.Join(paths.Home(), "settings.json"))
 	} else if len(rest) > 0 {
 		x, err := app.FindSetting(rest[0])
 		if err != nil {

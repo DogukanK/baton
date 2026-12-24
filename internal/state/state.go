@@ -2,6 +2,7 @@
 package state
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -169,6 +170,9 @@ func (s *Store) load(name string, v any) error {
 		return err
 	}
 	if err := json.Unmarshal(b, v); err != nil {
+		if at := (*json.SyntaxError)(nil); errors.As(err, &at) { // settings.json may be edited by hand
+			return fmt.Errorf("%s: line %d: %w", name, 1+bytes.Count(b[:max(0, at.Offset-1)], []byte("\n")), err)
+		}
 		return fmt.Errorf("%s: %w", name, err)
 	}
 	return nil

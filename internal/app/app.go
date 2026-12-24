@@ -47,6 +47,7 @@ type App struct {
 	loginSeen      loginPair                        // the login mismatch the previous tick saw; zero when it saw none
 	loginFixes     map[loginPair][]time.Time        // the daemon's repairs of each login mismatch in the last hour
 	keepErr        string                           // the askKeepSessions error the loop last logged, so it logs a lasting one once
+	mistake        string                           // what the user was last told about settings.json; only Tick touches it
 	keepAsked      bool                             // askKeepSessions has asked since the start; only the poll goroutine touches it
 	autoFailAt     time.Time                        // last failed auto-switch; only the poll goroutine touches it
 	stayTold       time.Time                        // the reset the user was last told baton stays for; same goroutine

@@ -40,6 +40,7 @@ type Env struct {
 	Exe                    string                  // this baton's binary; "" skips checking the hooks point to it
 	BinDirs                []string                // where the baton command is linked, for a bare `baton` off PATH
 	AutoContinue           bool                    // auto-continue is on, so the `--resume` hook is expected
+	SettingsErr            error                   // why baton can't read its settings.json
 }
 
 func (env Env) live() (codeauth.Live, error) {
@@ -57,7 +58,14 @@ func Run(env Env) []Check {
 	if _, err := os.Stat(env.DesktopDir); !errors.Is(err, os.ErrNotExist) { // no Desktop, no cookie key: nothing to check
 		out = append(out, cookieKey(env))
 	}
-	return append(out, codeLogin(env), plaintextLogin(env), sessionsDir(env), ClaudeHooks(env), accountDialog(env), usage(env), loginItem(env), others(env))
+	return append(out, codeLogin(env), plaintextLogin(env), sessionsDir(env), ClaudeHooks(env), accountDialog(env), usage(env), settings(env), loginItem(env), others(env))
+}
+
+func settings(env Env) Check {
+	if env.SettingsErr != nil {
+		return Check{Name: "Settings", Detail: env.SettingsErr.Error() + ". baton does nothing by itself until this is fixed"}
+	}
+	return Check{Name: "Settings", OK: true}
 }
 
 // Desktop is the checks Desktop switching depends on: the daemon pauses Desktop switching while one fails.

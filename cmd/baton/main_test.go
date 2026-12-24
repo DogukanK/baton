@@ -110,6 +110,23 @@ func TestConfigCommand(t *testing.T) {
 	}
 }
 
+// Who edits settings.json by hand gets told what is wrong with it, and how to get out of there.
+func TestConfigWithAMistakeInTheFile(t *testing.T) {
+	home := filepath.Join(t.TempDir(), ".baton")
+	t.Setenv("BATON_HOME", home)
+	t.Setenv("BATON_CLAUDE_HOME", filepath.Join(t.TempDir(), ".claude"))
+	os.MkdirAll(home, 0o700)
+	os.WriteFile(filepath.Join(home, "settings.json"), []byte(`{"desktop": "of"}`), 0o600)
+	for _, args := range []string{"config", "config desktop", "config desktop off"} {
+		if err := run(strings.Fields(args), false); err == nil || err.Error() != "settings.json: desktop: \"of\" is not auto, ask or off.\nFix it in "+filepath.Join(home, "settings.json")+", or run `baton config reset`." {
+			t.Errorf("baton %s: %v", args, err)
+		}
+	}
+	if got := printed(t, false, "config", "reset"); got != "Every setting is back to its default.\n" {
+		t.Errorf("reset: %s", got)
+	}
+}
+
 func TestBareNowOnlyMovesDesktop(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("BATON_HOME", filepath.Join(dir, ".baton"))

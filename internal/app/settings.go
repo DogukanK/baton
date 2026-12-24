@@ -1,23 +1,36 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 
+	"github.com/DogukanK/baton/internal/paths"
 	"github.com/DogukanK/baton/internal/state"
 )
 
-// Config is what the user has set.
+// Config is what the user has set. With a mistake in settings.json it has the defaults and the error.
 func (a *App) Config() (state.Config, error) {
 	set, err := a.Store.Settings()
+	st, serr := a.Store.State()
+	return state.Config{Settings: set, AutoSwitch: st.AutoSwitch}, cmp.Or(err, serr)
+}
+
+// tellMistake tells the user, once for each, that baton can't read settings.json. Until it can it does nothing by
+// itself, as it doesn't know what they want.
+func (a *App) tellMistake(err error) {
+	msg := ""
 	if err != nil {
-		return state.Config{}, err
+		msg = "baton does nothing by itself until this is fixed: " + err.Error() + "."
 	}
-	st, err := a.Store.State()
-	return state.Config{Settings: set, AutoSwitch: st.AutoSwitch}, err
+	if msg != "" && msg != a.mistake {
+		a.notify(msg)
+	}
+	a.mistake = msg
 }
 
 // FindSetting is state.FindSetting with an error for people.
@@ -140,14 +153,25 @@ type MenuItem struct {
 	Answer  string                    // the answer to begin with
 }
 
-// AutoSwitchItem is auto-switch's line in the main menu.
-func (a *App) AutoSwitchItem(c state.Config) MenuItem {
+// AutoSwitchItem is auto-switch's line in the main menu. mistake is Config's error.
+func (a *App) AutoSwitchItem(c state.Config, mistake error) MenuItem {
+	if mistake != nil {
+		return MenuItem{Label: "Auto-switch is off: settings.json has a mistake"}
+	}
 	x, _ := state.FindSetting("autoswitch")
 	return a.settingItem(x, c)
 }
 
-// SettingsMenu has all the other settings: those without a group first, then a submenu for each group.
-func (a *App) SettingsMenu(c state.Config, st state.State) []MenuItem {
+// SettingsMenu has all the other settings: those without a group first, then a submenu for each group. With a mistake,
+// Config's error, it has the way to that instead.
+func (a *App) SettingsMenu(c state.Config, st state.State, mistake error) []MenuItem {
+	if mistake != nil {
+		return []MenuItem{{Label: strings.TrimPrefix(mistake.Error(), "settings.json: ")},
+			{Name: "open settings.json", Label: "Open settings.json", Click: func(string) error {
+				_, err := a.runCmd("/usr/bin/open", "-t", filepath.Join(paths.Home(), "settings.json"))
+				return err
+			}}}
+	}
 	var top, groups []MenuItem
 	add := func(group string, items ...MenuItem) {
 		if group == "" {

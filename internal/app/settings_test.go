@@ -1,12 +1,14 @@
 package app
 
 import (
+	"context"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DogukanK/baton/internal/doctor"
 	"github.com/DogukanK/baton/internal/paths"
@@ -98,6 +100,70 @@ func TestResetConfig(t *testing.T) {
 	}
 }
 
+// With a mistake in settings.json baton can't know what the user wants and does nothing by itself. It has to say so.
+func TestAMistakeInTheSettingsIsTold(t *testing.T) {
+	e := newSwitchEnv(t)
+	(&fakeAPI{usage: map[string]int{"at-" + acctA: 97, "at-B": 10}}).serve(t, e)
+	e.autoSwitch(t)
+	e.a.updateState(func(s *state.State) { s.PendingDesktop, s.PendingSince = &keyB, time.Now() })
+	mistake := func(text string) {
+		os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte(text), 0o600)
+		for range 3 {
+			e.skew += 3 * time.Minute
+			e.a.notified = nil // the same text is held back for 10 minutes only
+			if err := e.a.Tick(context.Background()); err == nil {
+				t.Fatal("no error")
+			}
+		}
+	}
+	first := `baton does nothing by itself until this is fixed: settings.json: desktop: "of" is not auto, ask or off.`
+	second := `baton does nothing by itself until this is fixed: settings.json: cooldown: 5 is not a time from 10s to 1d, like 5m, or off.`
+	mistake(`{"desktop": "of"}`)
+	mistake(`{"cooldown": 5}`)
+	if st := e.state(t); !slices.Equal(e.notes, []string{first, second}) || *st.ActiveCode != keyA || e.dt.quits != 0 {
+		t.Fatalf("Claude Code on %v, %d quits, notes %q", *st.ActiveCode, e.dt.quits, e.notes)
+	}
+
+	c, err := e.a.Config()
+	if err == nil || c.Settings != state.DefaultConfig().Settings || !c.AutoSwitch {
+		t.Fatalf("%+v, err %v", c, err)
+	}
+	if it := e.a.AutoSwitchItem(c, err); it.Click != nil || it.Checked || it.Label != "Auto-switch is off: settings.json has a mistake" {
+		t.Errorf("%+v", it)
+	}
+	var opened []string
+	e.a.run = func(name string, args ...string) ([]byte, error) { opened = append(args, name); return nil, nil }
+	menu := e.a.SettingsMenu(c, e.state(t), err)
+	if len(menu) != 2 || menu[0].Label != "cooldown: 5 is not a time from 10s to 1d, like 5m, or off" || menu[0].Click != nil || menu[1].Label != "Open settings.json" {
+		t.Fatalf("%+v", menu)
+	}
+	if err := menu[1].Click(""); err != nil || !slices.Equal(opened, []string{"-t", filepath.Join(paths.Home(), "settings.json"), "/usr/bin/open"}) {
+		t.Errorf("opened %q, err %v", opened, err)
+	}
+
+	check := func() doctor.Check {
+		all := doctor.Run(e.a.DoctorEnv())
+		return all[slices.IndexFunc(all, func(c doctor.Check) bool { return c.Name == "Settings" })]
+	}
+	if c := check(); c.OK || c.Warn || !strings.HasPrefix(c.Detail, "settings.json: cooldown: 5 is not") {
+		t.Errorf("doctor: %+v", c)
+	}
+
+	e.notes = nil
+	os.Remove(filepath.Join(paths.Home(), "settings.json"))
+	if c := check(); !c.OK {
+		t.Errorf("doctor: %+v", c)
+	}
+	e.skew += 3 * time.Minute
+	if err := e.a.Tick(context.Background()); err != nil || *e.state(t).ActiveCode != keyB {
+		t.Fatalf("fixed: Claude Code on %v, err %v", *e.state(t).ActiveCode, err)
+	}
+	mistake(`{"cooldown": 5}`)
+	if countOf(e.notes, second) != 1 {
+		t.Errorf("made again: %q", e.notes)
+	}
+}
+
 func TestConfigText(t *testing.T) {
 	c := state.DefaultConfig()
 	c.ThresholdPct = 90
@@ -168,7 +234,7 @@ func TestSettingsMenuSetsEverySetting(t *testing.T) {
 		}
 		for _, v := range values {
 			at := func() (path string, it MenuItem) {
-				for p, i := range leaves(e.a.SettingsMenu(e.config(t), e.state(t)), "") {
+				for p, i := range leaves(e.a.SettingsMenu(e.config(t), e.state(t), nil), "") {
 					if i.Name == x.Name && i.Label == v.Label && i.Ask == "" {
 						if path != "" {
 							t.Errorf("%s: %q is there twice", x.Name, v.Label)
@@ -198,7 +264,7 @@ func TestSettingsMenuSetsEverySetting(t *testing.T) {
 // What there is to pick from isn't deeper in the menu than it has to be, and every setting says what it does.
 func TestSettingsMenuShape(t *testing.T) {
 	e := newEnv(t)
-	menu := e.a.SettingsMenu(e.config(t), e.state(t))
+	menu := e.a.SettingsMenu(e.config(t), e.state(t), nil)
 	all := leaves(menu, "")
 	for path, checked := range map[string]bool{
 		"Next account: The one with the most room > The next one in order": false, // without a group it needs its name
@@ -231,7 +297,7 @@ func TestSettingsMenuShape(t *testing.T) {
 			walk(it.Sub)
 		}
 	}
-	walk(append(menu, e.a.AutoSwitchItem(e.config(t))))
+	walk(append(menu, e.a.AutoSwitchItem(e.config(t), nil)))
 	for _, x := range state.AllSettings {
 		if !tips[strings.ToUpper(x.Help[:1])+x.Help[1:]+"."] {
 			t.Errorf("%s doesn't say what it does", x.Name)
@@ -242,7 +308,7 @@ func TestSettingsMenuShape(t *testing.T) {
 func TestSettingsMenuCustomValue(t *testing.T) {
 	e := newEnv(t)
 	custom := func() (label string, it MenuItem) {
-		for path, it := range leaves(e.a.SettingsMenu(e.config(t), e.state(t)), "") {
+		for path, it := range leaves(e.a.SettingsMenu(e.config(t), e.state(t), nil), "") {
 			if it.Name == "cooldown" && it.Ask != "" {
 				return path, it
 			}

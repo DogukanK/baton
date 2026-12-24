@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
-	"strings"
 	"testing"
 	"time"
 )
@@ -56,11 +55,21 @@ func TestSettingsFromAnOldFile(t *testing.T) {
 	}
 }
 
-// Someone edits the file by hand: a value baton can't work with becomes the nearest one it can.
+// Someone edits the file by hand. What `baton config` takes can stand there too.
+func TestSettingsByHand(t *testing.T) {
+	got, err := settingsFrom(t, `{"thresholdPct": "85%", "weeklyPct": "same", "warnPct": "off", "cooldown": "off", "stayWithin": "1 hour", "autoUpdate": "on", "keepSessions": true, "desktop": " Ask "}`)
+	want := DefaultConfig().Settings
+	want.ThresholdPct, want.WarnPct, want.Cooldown, want.StayWithin, want.AutoUpdate, want.KeepSessions, want.Desktop = 85, 0, 0, time.Hour, true, true, "ask"
+	if err != nil || got != want {
+		t.Fatalf("got %+v, err %v, want %+v", got, err, want)
+	}
+}
+
+// A number or a time out of range counts as the nearest one in it.
 func TestSettingsOutOfRange(t *testing.T) {
-	got, err := settingsFrom(t, `{"thresholdPct": 0, "hysteresisPct": -5, "pollEvery": "1s", "readEvery": "1m0s", "cooldown": "0s", "inputIdle": "90 days", "strategy": "random"}`)
+	got, err := settingsFrom(t, `{"thresholdPct": 0, "hysteresisPct": -5, "pollEvery": "1s", "readEvery": "1m0s", "cooldown": "0s", "inputIdle": "90 days"}`)
 	if err != nil || got.ThresholdPct != 20 || got.HysteresisPct != 0 || got.PollEvery != 20*time.Second || got.ReadEvery != 3*time.Minute || got.Cooldown != 0 ||
-		got.InputIdle != time.Hour || got.Strategy != "best" {
+		got.InputIdle != time.Hour {
 		t.Fatalf("got %+v, err %v", got, err)
 	}
 	if got, err := settingsFrom(t, `{"thresholdPct": 500}`); err != nil || got.ThresholdPct != 100 {
@@ -68,11 +77,24 @@ func TestSettingsOutOfRange(t *testing.T) {
 	}
 }
 
+// Anything else is a mistake, and the user has to find it. With "of" for off baton must not do as it likes.
 func TestBrokenSettingSaysWhich(t *testing.T) {
-	for _, json := range []string{`{"cooldown": "soon"}`, `{"cooldown": 5}`, `{"autoUpdate": "yes"}`, `{"thresholdPct": "95%"}`, `{"strategy": 1}`} {
-		key := strings.Split(json, `"`)[1]
-		if _, err := settingsFrom(t, json); err == nil || !strings.Contains(err.Error(), "settings.json: "+key) {
-			t.Errorf("%s: err %v", json, err)
+	for json, want := range map[string]string{
+		`{"cooldown": "soon"}`:         `cooldown: "soon" is not a time from 10s to 1d, like 5m, or off`,
+		`{"cooldown": 5}`:              `cooldown: 5 is not a time from 10s to 1d, like 5m, or off`,
+		`{"cooldown": null}`:           `cooldown: null is not a time from 10s to 1d, like 5m, or off`,
+		`{"desktop": "of"}`:            `desktop: "of" is not auto, ask or off`,
+		`{"desktop": false}`:           `desktop: false is not auto, ask or off`,
+		`{"strategy": 1}`:              `strategy: 1 is not best or order`,
+		`{"autoUpdate": "yes"}`:        `autoUpdate: "yes" is not on or off`,
+		`{"autoUpdate": 1}`:            `autoUpdate: 1 is not on or off`,
+		`{"thresholdPct": true}`:       `thresholdPct: true is not a number from 20 to 100`,
+		`{"thresholdPct": "NaN"}`:      `thresholdPct: "NaN" is not a number from 20 to 100`,
+		"{\n \"desktop\": \"off\",\n}": `line 3: invalid character '}' looking for beginning of object key string`,
+		"":                             `line 1: unexpected end of JSON input`,
+	} {
+		if got, err := settingsFrom(t, json); err == nil || err.Error() != "settings.json: "+want || got != DefaultConfig().Settings {
+			t.Errorf("%s: %+v, err %v, want %s", json, got, err, want)
 		}
 	}
 }

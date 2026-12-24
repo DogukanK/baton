@@ -72,8 +72,8 @@ func (m *Menu) Refresh() {
 	ctx := context.Background()
 	rows, err := m.a.List()
 	st, serr := m.a.Store.State()
-	cfg, terr := m.a.Config()
-	if err != nil || serr != nil || terr != nil {
+	cfg, mistake := m.a.Config()
+	if err != nil || serr != nil {
 		if m.built {
 			return // keep the last good menu rather than show made-up defaults
 		}
@@ -204,10 +204,10 @@ func (m *Menu) Refresh() {
 	}
 
 	systray.AddSeparator()
-	auto := m.a.AutoSwitchItem(cfg)
+	auto := m.a.AutoSwitchItem(cfg, mistake)
 	m.click(systray.AddMenuItemCheckbox(auto.Label, auto.Tip, auto.Checked), auto)
 	settings := systray.AddMenuItem("Settings", "")
-	m.add(settings, m.a.SettingsMenu(cfg, st))
+	m.add(settings, m.a.SettingsMenu(cfg, st, mistake))
 	settings.AddSeparator()
 	m.on(settings.AddSubMenuItem("Open log", ""), "open log", func() error {
 		return exec.Command("/usr/bin/open", app.LogPath()).Run()
@@ -232,8 +232,6 @@ func (m *Menu) add(to *systray.MenuItem, items []app.MenuItem) {
 			to.AddSeparator()
 		case it.Sub != nil:
 			m.add(to.AddSubMenuItem(it.Label, it.Tip), it.Sub)
-		case it.Click == nil:
-			to.AddSubMenuItem(it.Label, it.Tip).Disable()
 		default:
 			m.click(to.AddSubMenuItemCheckbox(it.Label, it.Tip, it.Checked), it)
 		}
@@ -242,6 +240,10 @@ func (m *Menu) add(to *systray.MenuItem, items []app.MenuItem) {
 
 // click makes item do what it says, after its question if it has one.
 func (m *Menu) click(item *systray.MenuItem, it app.MenuItem) {
+	if it.Click == nil {
+		item.Disable()
+		return
+	}
 	m.on(item, it.Name, func() error {
 		answer := ""
 		if it.Ask != "" {

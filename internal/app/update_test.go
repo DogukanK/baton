@@ -373,7 +373,7 @@ func TestUpdatesMenu(t *testing.T) {
 	e := newUpdateEnv(t)
 	now := time.Date(2026, 12, 25, 12, 22, 0, 0, time.Local)
 	e.a.now = func() time.Time { return now }
-	menu := func() map[string]MenuItem { return leaves(e.a.SettingsMenu(e.config(t), e.state(t)), "") }
+	menu := func() map[string]MenuItem { return leaves(e.a.SettingsMenu(e.config(t), e.state(t), nil), "") }
 	if it, ok := menu()["Updates > Not checked yet"]; !ok || it.Click != nil {
 		t.Fatalf("%v", slices.Sorted(maps.Keys(menu())))
 	}
