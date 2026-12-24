@@ -31,11 +31,16 @@ const (
 	backoffFirst = 2 * time.Minute  // HTTP 429 without Retry-After: doubles up to backoffMax
 	backoffMax   = 30 * time.Minute
 	staleAfter   = 30 * time.Minute // a 429 keeps the last good reading usable while it is younger than this
+
+	// What went wrong is tried again after so long, however long the user has between two that work.
+	readRetry   = 3 * time.Minute // an account's usage
+	switchRetry = 5 * time.Minute // an automatic switch
 )
 
 // fetchSched is one account's usage schedule, in memory only.
 type fetchSched struct {
 	at, until time.Time     // last usage attempt; no attempt before until (HTTP 429)
+	failed    bool          // that one gave no reading
 	refusal   string        // that 429
 	backoff   time.Duration // last 429 wait without Retry-After; 0 after a success
 }
@@ -574,6 +579,9 @@ func (a *App) due(k state.AccountKey, u state.Usage, every time.Duration, now ti
 	if now.Before(f.at) { // the clock moved back: these times say nothing any more
 		return true
 	}
+	if f.failed {
+		every = readRetry
+	}
 	return !now.Before(f.until) && now.Sub(f.at) >= every-tickSlack
 }
 
@@ -590,7 +598,7 @@ func (a *App) schedule(rs []pollResult, now time.Time) {
 			continue
 		}
 		f := a.fetch[r.key]
-		f.at = now
+		f.at, f.failed = now, r.err != nil
 		if rl, ok := errors.AsType[oauth.RateLimitedError](r.err); ok {
 			wait := rl.RetryAfter
 			if wait <= 0 {
@@ -974,7 +982,7 @@ func (a *App) autoSwitch(ctx context.Context) error {
 	now := a.clock()
 	d := engine.Decide(now, st, set, accts, us)
 	switch {
-	case d.Switch && now.Sub(a.autoFailAt) < set.Cooldown: // the last attempt failed: wait a cooldown
+	case d.Switch && now.Sub(a.autoFailAt) < switchRetry: // the last attempt failed
 	case d.Switch:
 		from := *st.ActiveCode
 		a.logf("auto-switch: %s", d.Reason)

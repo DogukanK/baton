@@ -404,31 +404,36 @@ func TestTickRetriesSavingRotatedToken(t *testing.T) {
 	}
 }
 
+// The pause between switches is about switches that worked: after a failed one the limit is as near as before.
 func TestTickBacksOffAfterFailedAutoSwitch(t *testing.T) {
-	e := newSwitchEnv(t)
-	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 97, "at-B": 10}}
-	api.serve(t, e)
-	e.autoSwitch(t)
-	swaps := 0
-	e.a.swap = func(keychain.Keychain, state.AccountKey, state.AccountKey, map[string]any) error {
-		swaps++
-		return errors.New("swap failed")
-	}
-	e.a.Tick(context.Background())
-	e.a.Tick(context.Background())
-	if swaps != 1 {
-		t.Fatalf("auto-switch tried %d times inside the cooldown", swaps)
-	}
-	if !slices.Contains(e.notes, "Couldn't switch Claude Code. See baton.log.") {
-		t.Fatalf("notes = %q", e.notes)
-	}
-	if err := e.a.SwitchCode(context.Background(), keyB); err == nil || swaps != 2 {
-		t.Fatal("a manual switch must not be held back")
-	}
-	e.a.autoFailAt = time.Now().Add(-6 * time.Minute)
-	e.a.Tick(context.Background())
-	if swaps != 3 {
-		t.Fatalf("auto-switch not retried after the cooldown: %d", swaps)
+	for _, cooldown := range []string{"5m", "off", "1h"} {
+		e := newSwitchEnv(t)
+		api := &fakeAPI{usage: map[string]int{"at-" + acctA: 97, "at-B": 10}}
+		api.serve(t, e)
+		e.autoSwitch(t)
+		e.set(t, "cooldown", cooldown)
+		swaps := 0
+		e.a.swap = func(keychain.Keychain, state.AccountKey, state.AccountKey, map[string]any) error {
+			swaps++
+			return errors.New("swap failed")
+		}
+		e.a.Tick(context.Background())
+		e.a.autoFailAt = time.Now().Add(-4 * time.Minute)
+		e.a.Tick(context.Background())
+		if swaps != 1 {
+			t.Fatalf("cooldown %s: auto-switch tried %d times in 5 minutes", cooldown, swaps)
+		}
+		if !slices.Contains(e.notes, "Couldn't switch Claude Code. See baton.log.") {
+			t.Fatalf("notes = %q", e.notes)
+		}
+		if err := e.a.SwitchCode(context.Background(), keyB); err == nil || swaps != 2 {
+			t.Fatal("a manual switch must not be held back")
+		}
+		e.a.autoFailAt = time.Now().Add(-6 * time.Minute)
+		e.a.Tick(context.Background())
+		if swaps != 3 {
+			t.Fatalf("cooldown %s: auto-switch not retried after 5 minutes: %d", cooldown, swaps)
+		}
 	}
 }
 
@@ -690,6 +695,9 @@ func TestPollEvery(t *testing.T) {
 // How often usage is read is the user's choice, but never so often that the server stops answering.
 func TestReadEvery(t *testing.T) {
 	e := newSwitchEnv(t)
+	day := time.Now().Add(24 * time.Hour) // the logins outlast this test's clock
+	e.login(t, acctA, orgA, day)
+	e.kc.Set("baton", acctB+":"+orgB+":code", []byte(credsJSON("B", day)))
 	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 20, "at-B": 30}}
 	api.serve(t, e)
 	at := func(skew time.Duration, want int) {
@@ -706,9 +714,18 @@ func TestReadEvery(t *testing.T) {
 	at(6*time.Minute, 2)
 	at(22*time.Minute, 2)
 	at(23*time.Minute, 3)
+	// a failed one is tried again soon: baton knows nothing until then, and the network may only just be coming up
+	good := api.usage
+	api.set(func() { api.usage = nil })
+	at(43*time.Minute, 4)
+	api.set(func() { api.usage = good })
+	at(45*time.Minute, 4)
+	at(46*time.Minute, 5)
+	at(65*time.Minute, 5)
+	at(66*time.Minute, 6)
 	os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte("{"), 0o600)
-	e.skew = 26 * time.Minute // a file that can't be read doesn't stop the readings
-	if err := e.a.Tick(context.Background()); err == nil || api.count("at-B") != 4 {
+	e.skew = 69 * time.Minute // a file that can't be read doesn't stop the readings
+	if err := e.a.Tick(context.Background()); err == nil || api.count("at-B") != 7 {
 		t.Fatalf("%d readings, err %v", api.count("at-B"), err)
 	}
 }
@@ -772,10 +789,10 @@ func TestLogNeverNamesAnAccount(t *testing.T) {
 	}
 }
 
-// tickAt moves the schedule clock to d after the start, then ticks.
 // usageEvery is how often a tick reads usage by default.
 const usageEvery = 3 * time.Minute
 
+// tickAt moves the schedule clock to d after the start, then ticks.
 func (e *switchEnv) tickAt(t *testing.T, d time.Duration) {
 	t.Helper()
 	e.skew = d

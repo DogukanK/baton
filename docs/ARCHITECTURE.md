@@ -46,6 +46,7 @@ Some things are fixed on purpose:
 - `poll` is never over 3 minutes: `baton hook --resume` waits 4 minutes for a switch.
 - A single model's weekly limit counts as used up at 95%, whatever the switch point is. That one is about the whole account.
 - How long baton waits for Claude's apps: 2 minutes for Desktop to quit, 10 before it asks again after a refusal, 35 seconds for Claude Code to see a new login. They follow from how those apps work.
+- What went wrong is tried again sooner than the user's own time between two that work: reading an account's usage after 3 minutes, an automatic switch after 5, looking for an update after an hour.
 
 ## A switch
 
