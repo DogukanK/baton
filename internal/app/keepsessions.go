@@ -26,15 +26,20 @@ import (
 
 var errClaudeSettings = errors.New("baton can't read ~/.claude/settings.json, so it left the file alone")
 
+// ErrSettingStays is Uninstall's error when it is done but for the line it added to Claude Code's settings.
+var ErrSettingStays = errors.New("The line baton added to ~/.claude/settings.json, " + doctor.AccountDialogEnv + ", is still there")
+
 // KeepSessionsQuestion is what the daemon asks.
 const KeepSessionsQuestion = "Should open Claude Code sessions go on by themselves after a switch?\n\nWithout this, Claude Code stops each one and asks first. With it, the account you switch to sees the conversation so far. baton sets this in ~/.claude/settings.json, for sessions you start from now on.\n\nYou can change it later in Settings > Chats and sessions."
 
 // sessionsGoOn reports whether Claude Code's settings turn its question off.
 func sessionsGoOn() bool {
 	b, _ := os.ReadFile(filepath.Join(paths.ClaudeHome(), "settings.json"))
-	v := fmt.Sprint(claudeEnv(b)[doctor.AccountDialogEnv])
-	return v == "1" || v == "true"
+	return questionOff(claudeEnv(b)[doctor.AccountDialogEnv])
 }
+
+// questionOff reports whether v, the value of doctor.AccountDialogEnv, turns the question off.
+func questionOff(v any) bool { return slices.Contains([]string{"1", "true"}, fmt.Sprint(v)) }
 
 // askKeepSessions asks the question when it is due. It returns at once, since the dialog waits for the user, and calls
 // refresh after an answer. A question that baton's end cut off comes back at the next start.
@@ -104,20 +109,22 @@ func (a *App) setKeepSessions(on, answer bool) error {
 	if _, err := os.Stat(paths.ClaudeHome()); on && errors.Is(err, fs.ErrNotExist) { // nowhere to put it
 		return errors.New("there is no ~/.claude folder yet. Open Claude Code once, then try again.")
 	}
+	wrote := false
 	if on || !answer {
-		if err := dontAskInClaude(on); err != nil {
+		if wrote, err = dontAskInClaude(on); err != nil {
 			return err
 		}
 	}
-	st.SessionsAsked, st.SessionsKept = true, on
+	st.SessionsAsked, st.SessionsKept = true, on && (wrote || st.SessionsKept) // a line the user wrote stays theirs
 	return a.Store.SaveState(st)
 }
 
-// dontAskInClaude puts the setting that turns Claude Code's question off into its settings, or takes it out.
-func dontAskInClaude(on bool) error {
-	_, err := editClaudeSettings(func(b []byte) (_ []byte, err error) {
+// dontAskInClaude puts the setting that turns Claude Code's question off into its settings, or takes it out, and reports
+// whether that changed them.
+func dontAskInClaude(on bool) (wrote bool, err error) {
+	return editClaudeSettings(func(b []byte) (_ []byte, err error) {
 		switch v, there := claudeEnv(b)[doctor.AccountDialogEnv]; {
-		case on && v == "1", !on && !there:
+		case on && questionOff(v), !on && !there:
 			return b, nil
 		case there:
 			if b, err = dropClaudeEnv(b, doctor.AccountDialogEnv); err != nil || !on {
@@ -126,7 +133,6 @@ func dontAskInClaude(on bool) error {
 		}
 		return addClaudeEnv(b, doctor.AccountDialogEnv, "1")
 	})
-	return err
 }
 
 // undoKeepSessions takes the setting out if baton added it. With again the daemon asks about it once more.
@@ -167,6 +173,9 @@ func editClaudeSettings(edit func([]byte) ([]byte, error)) (wrote bool, err erro
 	if len(bytes.TrimSpace(old)) == 0 {
 		in = []byte("{\n}\n")
 	}
+	if !json.Valid(in) { // edit would find nothing in it, whatever is there
+		return false, errClaudeSettings
+	}
 	if fi, err := os.Stat(path); err == nil {
 		perm = fi.Mode().Perm()
 	}
@@ -185,7 +194,7 @@ func claudeEnv(b []byte) map[string]any {
 	var s struct {
 		Env map[string]any `json:"env"`
 	}
-	_ = json.Unmarshal(b, &s) // unreadable: the edit that follows fails
+	_ = json.Unmarshal(b, &s) // unreadable: Claude Code can't go by it either
 	return s.Env
 }
 

@@ -88,15 +88,19 @@ func (a *App) saveConfig(c state.Config) error {
 // ResetConfig puts every setting back to its default, also when settings.json can't be read any more. What the user wrote
 // into Claude Code's settings stays.
 func (a *App) ResetConfig() error {
-	if err := a.undoKeepSessions(false); err != nil {
-		return err
-	}
 	unlock, err := a.Store.Lock()
 	if err != nil {
 		return err
 	}
-	defer unlock()
-	return a.saveConfig(state.DefaultConfig())
+	err = a.saveConfig(state.DefaultConfig())
+	unlock()
+	if err != nil {
+		return err
+	}
+	if err := a.undoKeepSessions(false); err != nil {
+		return fmt.Errorf("Every setting is back to its default, except sessions: %w.", err)
+	}
+	return nil
 }
 
 // ConfigText is what `baton config` prints: every setting with its value in c, and the default of those that differ.

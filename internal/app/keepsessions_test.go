@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/DogukanK/baton/internal/doctor"
 	"github.com/DogukanK/baton/internal/paths"
+	"github.com/DogukanK/baton/internal/state"
 )
 
 const dialogLine = `"` + doctor.AccountDialogEnv + `": "1"`
@@ -188,6 +190,71 @@ func TestUninstallTakesTheSettingOut(t *testing.T) {
 	os.WriteFile(own, []byte(`{"cooldown": "soon"}`), 0o600)
 	if err := e.a.Uninstall(false); err != nil || claudeSettings(t) != `{"env":{"A":"1"}}` || e.state(t).SessionsKept || e.state(t).SessionsAsked || readFile(t, own) != `{"cooldown": "soon"}` {
 		t.Fatalf("%v %s, state %+v", err, claudeSettings(t), e.state(t))
+	}
+}
+
+// A comma too many, and nobody can say what is in Claude Code's settings. baton's line may well be, and counts again once
+// the file is right, so baton doesn't say that it's gone.
+func TestSessionsOffNeedsAReadableFile(t *testing.T) {
+	e := newSwitchEnv(t)
+	recordRuns(e.a, true)
+	claudeSettings(t, `{"env":{"A":"1"}}`)
+	e.set(t, "sessions", "on")
+	e.set(t, "threshold", "80")
+	good := claudeSettings(t)
+	broken := claudeSettings(t, strings.Replace(good, "}}", ",}}", 1))
+	if err := e.a.Configure("sessions", "off"); !errors.Is(err, errClaudeSettings) {
+		t.Errorf("off: %v", err)
+	}
+	if err := e.a.ResetConfig(); err == nil || err.Error() != "Every setting is back to its default, except sessions: "+errClaudeSettings.Error()+"." || e.config(t) != state.DefaultConfig() {
+		t.Errorf("reset: %v, config %+v", err, e.config(t))
+	}
+	plist := filepath.Join(e.dir, "Library", "LaunchAgents", "dev.baton.plist")
+	os.MkdirAll(filepath.Dir(plist), 0o700)
+	os.WriteFile(plist, nil, 0o600)
+	if err := e.a.Uninstall(false); !errors.Is(err, ErrSettingStays) || !strings.Contains(err.Error(), doctor.AccountDialogEnv) {
+		t.Errorf("uninstall: %v", err)
+	}
+	if _, err := os.Stat(plist); err == nil {
+		t.Error("uninstall stopped because of it")
+	}
+	if claudeSettings(t) != broken {
+		t.Fatalf("the file changed: %s", claudeSettings(t))
+	}
+	claudeSettings(t, good) // put right, and baton still knows the line is its own
+	if err := e.a.Uninstall(false); err != nil || claudeSettings(t) != `{"env":{"A":"1"}}` {
+		t.Fatalf("%v %s", err, claudeSettings(t))
+	}
+	e.set(t, "sessions", "on")
+	claudeSettings(t, broken)
+	if err := e.a.Uninstall(true); !errors.Is(err, ErrSettingStays) {
+		t.Errorf("purge: %v", err)
+	}
+	if _, err := os.Stat(paths.Home()); err == nil {
+		t.Error("the purge stopped because of it")
+	}
+}
+
+// The user had it in there already. Saying yes to baton too doesn't make the line baton's.
+func TestSessionsOnLeavesTheUsersLineTheirs(t *testing.T) {
+	for _, v := range []string{`"1"`, `"true"`, `1`, `true`} {
+		e := newSwitchEnv(t)
+		recordRuns(e.a, true)
+		own := claudeSettings(t, `{"env":{"`+doctor.AccountDialogEnv+`":`+v+`}}`)
+		if e.set(t, "sessions", "on"); claudeSettings(t) != own || !e.keeps(t) {
+			t.Errorf("%s, on: %s", v, claudeSettings(t))
+		}
+		for what, undo := range map[string]func() error{"reset": e.a.ResetConfig, "uninstall": func() error { return e.a.Uninstall(false) }} {
+			if err := undo(); err != nil || claudeSettings(t) != own {
+				t.Errorf("%s, %s: %v %s", v, what, err, claudeSettings(t))
+			}
+		}
+		claudeSettings(t, `{"env":{"A":"1"}}`)
+		e.set(t, "sessions", "on") // now it is baton's, also when the user says so twice
+		e.set(t, "sessions", "on")
+		if err := e.a.ResetConfig(); err != nil || claudeSettings(t) != `{"env":{"A":"1"}}` {
+			t.Errorf("%s, baton's own line: %v %s", v, err, claudeSettings(t))
+		}
 	}
 }
 

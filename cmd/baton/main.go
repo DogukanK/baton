@@ -297,13 +297,15 @@ func run(args []string, jsonOut bool) error {
 				return errors.New("nothing removed")
 			}
 		}
-		if err := a.Uninstall(purge); err != nil {
+		err := a.Uninstall(purge)
+		if err != nil && !errors.Is(err, app.ErrSettingStays) {
 			return err // the baton command stays, to run this again
 		}
 		if exe, err := selfPath(); err == nil {
 			a.UnlinkCLI(exe)
 		}
 		fmt.Println("baton won't start at login anymore.")
+		return err
 	default:
 		return fmt.Errorf("unknown command %q: %w", args[0], errUsage)
 	}

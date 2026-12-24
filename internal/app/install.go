@@ -217,7 +217,8 @@ func (a *App) lockForPurge() (unlock func(), err error) {
 }
 
 // Uninstall stops and removes the LaunchAgent. purge also deletes ~/.baton and baton's own Keychain items;
-// Claude Code's and Desktop's data stay, except for the setting SetKeepSessions added.
+// Claude Code's and Desktop's data stay, except for the setting SetKeepSessions added. ErrSettingStays: that one couldn't
+// be taken out, and all the rest is done.
 func (a *App) Uninstall(purge bool) error {
 	p := filepath.Join(a.agentsDir(), agentLabel+".plist")
 	if err := a.bootout(agentLabel, p); err != nil {
@@ -226,11 +227,15 @@ func (a *App) Uninstall(purge bool) error {
 	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
+	var stays error
 	if err := a.undoKeepSessions(true); err != nil { // no reason to stop here: the setting works without baton too
 		a.logf("uninstall: keep open sessions going: %v", err)
+		if st, serr := a.Store.State(); serr == nil && st.SessionsKept {
+			stays = fmt.Errorf("%w: %w.", ErrSettingStays, err)
+		}
 	}
 	if !purge {
-		return nil
+		return stays
 	}
 	home := paths.Home()
 	if _, err := os.Stat(filepath.Join(home, "state.json")); filepath.Base(home) != ".baton" && err != nil {
@@ -260,5 +265,8 @@ func (a *App) Uninstall(purge bool) error {
 			return err
 		}
 	}
-	return fsx.RemoveAny(home)
+	if err := fsx.RemoveAny(home); err != nil {
+		return err
+	}
+	return stays
 }
