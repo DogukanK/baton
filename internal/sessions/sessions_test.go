@@ -209,6 +209,31 @@ func TestSharePutsBackAListThatVanished(t *testing.T) {
 	}
 }
 
+// Desktop leaves deleted_<id> behind for a chat the user deletes, so however many go at once, those are meant.
+func TestShareFollowsAMarkedDeletion(t *testing.T) {
+	desk, bh := t.TempDir(), t.TempDir()
+	for i := range 60 {
+		put(t, desk, ka, fmt.Sprintf("local_%02d.json", i), 1000+i, "")
+	}
+	keys := []state.AccountKey{ka, kb}
+	if _, err := Share(desk, bh, keys); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 55 {
+		os.Remove(filepath.Join(desk, "claude-code-sessions", "b", "p", fmt.Sprintf("local_%02d.json", i)))
+		if i < 30 {
+			put(t, desk, kb, fmt.Sprintf("deleted_%02d", i), 0, "1798135393000")
+		}
+	}
+	m, err := Share(desk, bh, keys)
+	if err != nil || m.Removed != 30 || m.PutBack != 25 {
+		t.Fatalf("%+v %v", m, err)
+	}
+	if a, b := len(names(t, desk, ka)), len(names(t, desk, kb)); a != 30 || b != 30 {
+		t.Fatalf("left with %d and %d chats", a, b)
+	}
+}
+
 // A chat deleted on one account goes everywhere, but its record is kept aside for a while.
 func TestShareKeepsACopyOfWhatItRemoves(t *testing.T) {
 	desk, bh := t.TempDir(), t.TempDir()

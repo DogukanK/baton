@@ -54,7 +54,8 @@ func (r record) num(field string) (f float64) {
 // Share merges Desktop's Code tab index (local_*.json) across the accounts' folders.
 // Newest lastActivityAt wins, except for what the user changes without a message (stamped). A name recorded at the last
 // merge that is now missing from a folder that listed it then was deleted by the user and is removed everywhere, with
-// a copy left in batonHome's backups. When most of a long list is missing, no user did that: it is put back.
+// a copy left in batonHome's backups. When most of a long list is missing without Desktop's marks for deleted chats, no
+// user did that: it is put back.
 // Folders with no index entry never cause deletions.
 // Call only while Desktop is quit (the caller enforces this).
 func Share(desktopDir, batonHome string, accounts []state.AccountKey) (m Merge, err error) {
@@ -81,7 +82,17 @@ func Share(desktopDir, batonHome string, accounts []state.AccountKey) (m Merge, 
 	deleted := map[string]bool{}
 	for i, k := range accounts {
 		had := tomb[k.AccountUUID+"/"+k.OrgUUID]
-		gone := slices.DeleteFunc(slices.Clone(had), func(n string) bool { _, ok := files[i][n]; return ok })
+		var gone []string
+		for _, n := range had {
+			if _, ok := files[i][n]; ok {
+				continue
+			}
+			if _, err := os.Lstat(filepath.Join(dirs[i], deletedMark(n))); err == nil {
+				deleted[n] = true
+			} else {
+				gone = append(gone, n)
+			}
+		}
 		if len(gone) > 10 && len(gone)*3 > len(had) {
 			m.PutBack += len(gone)
 			continue
@@ -162,6 +173,11 @@ func Share(desktopDir, batonHome string, accounts []state.AccountKey) (m Merge, 
 		return m, err
 	}
 	return m, fsx.WriteFileAtomic(tombPath, out, 0o600)
+}
+
+// deletedMark is the file Desktop leaves in the folder when the user deletes the chat whose record is name.
+func deletedMark(name string) string {
+	return "deleted_" + strings.TrimSuffix(strings.TrimPrefix(name, "local_"), ".json")
 }
 
 // readRecords reads the local_*.json files in dir, by name.
