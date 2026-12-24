@@ -75,6 +75,46 @@ func TestDecideCooldown(t *testing.T) {
 	}
 }
 
+// With a low switch point an account can be over it and still have half of its limit left. That beats one Claude refuses.
+func TestDecideLeavesAUsedUpAccountOverALowSwitchPoint(t *testing.T) {
+	low := func(threshold, weekly float64, strategy string) state.Settings {
+		s := set
+		s.ThresholdPct, s.WeeklyPct, s.Strategy = threshold, weekly, strategy
+		return s
+	}
+	accts := []state.Account{{Slot: 1, Key: kA, HasDesktop: true}, {Slot: 2, Key: kB, HasDesktop: true}, {Slot: 3, Key: kC, HasDesktop: true}}
+	out, none := use(100, 10, later), state.AccountKey{}
+	for _, c := range []struct {
+		name      string
+		set       state.Settings
+		cur, b, c state.Usage
+		want      state.AccountKey
+	}{
+		{"over the switch point", low(80, 0, state.StrategyBest), out, use(82, 10, later), out, kB},
+		{"over the weekly one", low(95, 50, state.StrategyBest), out, use(5, 60, later), out, kB},
+		{"Claude Code said so", low(80, 0, state.StrategyBest), state.Usage{HitUntil: now.Add(time.Minute)}, use(82, 10, later), out, kB},
+		{"one is under it", low(80, 0, state.StrategyOrder), out, use(82, 10, later), use(20, 10, later), kC},
+		{"nearly full too", low(80, 0, state.StrategyBest), out, use(95, 10, later), use(10, 96, later), none},
+		{"nearly full, but the switch point is higher", low(98, 0, state.StrategyBest), out, use(97, 10, later), out, kB},
+		{"not used up yet", low(80, 0, state.StrategyBest), use(99, 10, later), use(75, 10, later), out, none},
+	} {
+		u := map[state.AccountKey]state.Usage{kA: c.cur, kB: c.b, kC: c.c}
+		if d := Decide(now, active(), c.set, accts, u); d.Target != c.want || d.Switch != (c.want != none) || d.NotifyAllExhausted == d.Switch {
+			t.Errorf("%s: %+v, want %v", c.name, d, c.want)
+		}
+		st := state.State{AutoSwitch: true, ActiveCode: &kC, ActiveDesktop: &kA}
+		if to, ok := DecideDesktop(now, st, c.set, accts, u); to != c.want || ok != (c.want != none) {
+			t.Errorf("%s, Desktop: %v %v, want %v", c.name, to, ok, c.want)
+		}
+	}
+	// Desktop can go by itself only where it has a login
+	accts[2].HasDesktop = false
+	st := state.State{AutoSwitch: true, ActiveCode: &kB, ActiveDesktop: &kA}
+	if to, _ := DecideDesktop(now, st, low(80, 0, state.StrategyBest), accts, map[state.AccountKey]state.Usage{kA: out, kB: use(82, 10, later), kC: use(20, 10, later)}); to != kB {
+		t.Errorf("Desktop goes to %v, where it needs a sign-in", to)
+	}
+}
+
 func TestDecideAllExhaustedStays(t *testing.T) {
 	u := map[state.AccountKey]state.Usage{kA: use(99, 0, later), kB: use(96, 0, later), kC: use(90, 0, later)}
 	d := Decide(now, active(), set, accs, u)

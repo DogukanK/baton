@@ -127,7 +127,7 @@ Would you rather decide yourself? With **Settings > Claude Desktop > Ask me befo
 <summary><b>Details that keep it from flapping or stalling</b></summary>
 
 - After a switch baton waits at least 5 minutes before switching again.
-- Below a real limit it only moves to an account under 85%, so it doesn't bounce between two nearly full accounts. Once the active account is actually out, any account under the switch point will do.
+- Below a real limit it only moves to an account under 85%, so it doesn't bounce between two nearly full accounts. Once the active account is actually out, any account under the switch point will do. If you set that lower and every account is over it, one under 95% will do.
 - The usage endpoint answers about 28 requests an hour for an account, then refuses for about an hour. baton asks 20 times, and when it is refused it waits as long as it's told. Until then the last reading counts: usage only grows inside a window, so an account that read 100% stays full until its reset time.
 - After a switch Claude Code may warn that thinking blocks from another organization can't be reused. It goes on without them. The first message also costs more than usual, because the prompt cache starts over and the whole conversation is read again: in a long session that takes a visible bite out of the new account's 5-hour limit.
 </details>

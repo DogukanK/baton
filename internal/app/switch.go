@@ -1266,8 +1266,8 @@ func (a *App) quiet(tab sessions.CodeTab, long bool) bool {
 	return err == nil && n == 0
 }
 
-// BestTarget picks where a manual `baton switch --best` goes: the lowest usage below the threshold,
-// ignoring auto-switch's hysteresis and cooldown.
+// BestTarget picks where `baton switch` goes when the user names no account: the one with the most room, whatever
+// auto-switch's margin and pause.
 func (a *App) BestTarget() (state.AccountKey, error) {
 	st, err := a.Store.State()
 	if err != nil {
@@ -1288,9 +1288,10 @@ func (a *App) BestTarget() (state.AccountKey, error) {
 	if err != nil {
 		return state.AccountKey{}, err
 	}
-	k, ok := engine.Best(accts, usage, *st.ActiveCode, engine.SwitchPoint(set), time.Now())
-	if !ok {
-		return state.AccountKey{}, errNoCandidate
+	for _, limit := range engine.WithRoom(set) {
+		if k, ok := engine.Best(accts, usage, *st.ActiveCode, limit, time.Now()); ok {
+			return k, nil
+		}
 	}
-	return k, nil
+	return state.AccountKey{}, errNoCandidate
 }

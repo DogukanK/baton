@@ -267,13 +267,23 @@ func Next(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude
 	return Best(accts, usage, exclude, limit, now)
 }
 
-// TargetLimit is the most a switch target may have used. Below a real limit the hysteresis margin keeps baton
-// from flapping between two nearly full accounts; at a real limit any account with room beats staying.
-func TargetLimit(cur state.Usage, set state.Settings, now time.Time) Point {
+// nearlyFull is where an account isn't worth a switch any more, unless the switch point is higher.
+const nearlyFull = 95
+
+// WithRoom are the most an account may have used to be worth going to at all, to be tried in this order: the switch
+// point, and if that is low and no account is under it, nearlyFull.
+func WithRoom(set state.Settings) []Point {
+	p := SwitchPoint(set)
+	return []Point{p, {max(p.FiveHour, nearlyFull), max(p.SevenDay, nearlyFull)}}
+}
+
+// targetLimits are WithRoom at a real limit, where any account with room beats staying. Below one the hysteresis margin
+// keeps baton from flapping between two nearly full accounts.
+func targetLimits(cur state.Usage, set state.Settings, now time.Time) []Point {
 	if Limited(cur, now) {
-		return SwitchPoint(set)
+		return WithRoom(set)
 	}
-	return SwitchPoint(set).Under(set.HysteresisPct)
+	return []Point{SwitchPoint(set).Under(set.HysteresisPct)}
 }
 
 // Decide picks a switch target for Claude Code with the strategy in set. An account that is out leaves for any with
@@ -294,8 +304,13 @@ func Decide(now time.Time, st state.State, set state.Settings, accts []state.Acc
 	if !out {
 		accts = slices.DeleteFunc(slices.Clone(accts), func(a state.Account) bool { return !HasRoom(usage[a.Key], model, now) })
 	}
-	limit := TargetLimit(cur, set, now)
-	target, ok := Next(accts, usage, *st.ActiveCode, limit, now, set)
+	var target state.AccountKey
+	ok := false
+	for _, limit := range targetLimits(cur, set, now) {
+		if target, ok = Next(accts, usage, *st.ActiveCode, limit, now, set); ok {
+			break
+		}
+	}
 	if !ok {
 		return Decision{NotifyAllExhausted: out && !st.NotifiedAllExhausted}
 	}
@@ -336,17 +351,22 @@ func DecideDesktop(now time.Time, st state.State, set state.Settings, accts []st
 		slices.ContainsFunc(accts, func(a state.Account) bool { return a.Key == *pending && a.HasDesktop }) {
 		return state.AccountKey{}, false
 	}
-	limit := TargetLimit(cur, set, now)
 	pick := func(saved bool) (state.AccountKey, bool) {
 		from := slices.DeleteFunc(slices.Clone(accts), func(a state.Account) bool {
 			return a.HasDesktop != saved || a.Key.AccountUUID == on.AccountUUID || !HasRoom(usage[a.Key], model, now)
 		})
-		if i := slices.IndexFunc(from, func(a state.Account) bool { return a.Key == *st.ActiveCode }); i >= 0 && !modelFull(usage[from[i].Key], now) {
-			if _, ok := target(from[i], usage[from[i].Key], on, limit, now, true); ok {
-				return from[i].Key, true
+		i := slices.IndexFunc(from, func(a state.Account) bool { return a.Key == *st.ActiveCode })
+		for _, limit := range targetLimits(cur, set, now) {
+			if i >= 0 && !modelFull(usage[from[i].Key], now) {
+				if _, ok := target(from[i], usage[from[i].Key], on, limit, now, true); ok {
+					return from[i].Key, true
+				}
+			}
+			if to, ok := Next(from, usage, on, limit, now, set); ok {
+				return to, true
 			}
 		}
-		return Next(from, usage, on, limit, now, set)
+		return state.AccountKey{}, false
 	}
 	if to, ok := pick(true); ok || pending != nil {
 		return to, ok

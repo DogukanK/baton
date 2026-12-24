@@ -1215,6 +1215,13 @@ func TestBestTargetAgreesWithAutoSwitch(t *testing.T) {
 	if k, err := e.a.BestTarget(); err != nil || k != keyB {
 		t.Fatalf("BestTarget = %v %v", k, err)
 	}
+	e.set(t, "threshold", "80") // the user asked, and home has a fifth left
+	for _, work := range []float64{100, 85} {
+		e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: work, ResetsAt: reset}}, keyB: {FiveHour: &state.Window{Pct: 82, ResetsAt: reset}}})
+		if k, err := e.a.BestTarget(); err != nil || k != keyB {
+			t.Errorf("work at %v%%, over a low switch point: BestTarget = %v %v", work, k, err)
+		}
+	}
 }
 
 // Times saved while the Mac's clock was a day ahead must not hold Desktop back until the clock gets there.
