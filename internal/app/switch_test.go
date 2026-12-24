@@ -949,7 +949,7 @@ func TestSameAccountOtherOrgNeedsNoDesktopSwitch(t *testing.T) {
 }
 
 // Unsaved Desktop login copies go after 30 days; the first-run backup and anything unrecognized stay.
-func TestPruneUnsavedBackups(t *testing.T) {
+func TestPruneBackups(t *testing.T) {
 	newEnv(t)
 	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	dir := filepath.Join(paths.Home(), "backups")
@@ -959,13 +959,15 @@ func TestPruneUnsavedBackups(t *testing.T) {
 		old + "-unsaved-" + acctA:    false,
 		old + "-unsaved-unknown":     false,
 		recent + "-unsaved-" + acctA: true,
+		old + "-chats":               false, // records of deleted chats
+		recent + "-chats":            true,
 		old:                          true, // the first-run backup
 		"notes-unsaved-x":            true,
 	}
 	for n := range names {
 		os.MkdirAll(filepath.Join(dir, n, "Cookies"), 0o700)
 	}
-	if err := pruneUnsavedBackups(now); err != nil {
+	if err := pruneBackups(now); err != nil {
 		t.Fatal(err)
 	}
 	for n, kept := range names {
@@ -974,8 +976,36 @@ func TestPruneUnsavedBackups(t *testing.T) {
 		}
 	}
 	os.RemoveAll(dir)
-	if err := pruneUnsavedBackups(now); err != nil {
+	if err := pruneBackups(now); err != nil {
 		t.Fatalf("no backups dir: %v", err)
+	}
+}
+
+// What a Desktop switch did to the chat list is in the log, without a title or an account name.
+func TestDesktopSwitchLogsTheChatList(t *testing.T) {
+	e := newSwitchEnv(t)
+	buf := e.captureLog()
+	for i := range 20 {
+		p := filepath.Join(paths.DesktopDir(), "claude-code-sessions", acctA, orgA, fmt.Sprintf("local_%d.json", i))
+		writeAll(t, map[string]string{p: `{"lastActivityAt":1,"title":"secret plan"}`})
+	}
+	e.pendingB(t)
+	if switched, _, err := e.a.TryDesktop(context.Background(), true); !switched || err != nil {
+		t.Fatal(switched, err)
+	}
+	b := filepath.Join(paths.DesktopDir(), "claude-code-sessions", acctB, orgB)
+	os.RemoveAll(b) // all 20 at once
+	if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+		t.Fatal(err)
+	}
+	if switched, _, err := e.a.TryDesktop(context.Background(), true); !switched || err != nil {
+		t.Fatal(switched, err)
+	}
+	if n, _ := filepath.Glob(filepath.Join(b, "local_*.json")); len(n) != 20 {
+		t.Fatalf("B's list has %d chats, want 20", len(n))
+	}
+	if got := buf.String(); !strings.Contains(got, "20 chats were missing from one account's Code tab list at once: put them back") || strings.Contains(got, "secret") {
+		t.Fatalf("log = %q", got)
 	}
 }
 

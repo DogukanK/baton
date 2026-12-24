@@ -404,7 +404,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 			if err != nil {
 				return false, "", err
 			}
-			shareErr = shareSessions(accts)
+			shareErr = a.shareSessions(accts)
 		}
 		err = a.updateState(func(s *state.State) {
 			s.ActiveDesktop, s.DesktopBackoffUntil = &target, time.Time{}
@@ -580,7 +580,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		}
 	}
 
-	shareErr := shareSessions(accts)
+	shareErr := a.shareSessions(accts)
 	half = false
 	err = errors.Join(shareErr, a.commitDesktop(target, cur, saved), relaunch())
 	if prev != nil && *prev != target && desktop.HasSnapshot(prev.AccountUUID) {
@@ -605,12 +605,18 @@ func (a *App) ifPending(target state.AccountKey, f func(s *state.State)) (still 
 }
 
 // shareSessions merges the Code tab sessions of every saved account. Desktop must be quit.
-func shareSessions(accts []state.Account) error {
+func (a *App) shareSessions(accts []state.Account) error {
 	keys := make([]state.AccountKey, len(accts))
 	for i, x := range accts {
 		keys[i] = x.Key
 	}
-	_, err := sessions.Share(paths.DesktopDir(), paths.Home(), keys)
+	m, err := sessions.Share(paths.DesktopDir(), paths.Home(), keys)
+	if m.Removed > 0 {
+		a.logf("%d chats deleted on one account are gone from the others too (copies in backups for 30 days)", m.Removed)
+	}
+	if m.PutBack > 0 {
+		a.logf("%d chats were missing from one account's Code tab list at once: put them back", m.PutBack)
+	}
 	return err
 }
 
@@ -687,13 +693,13 @@ func (a *App) backupUnsaved(saved bool, uuid string) error {
 }
 
 const (
-	unsavedTag  = "-unsaved-"
-	unsavedKeep = 30 * 24 * time.Hour
+	unsavedTag = "-unsaved-"
+	backupKeep = 30 * 24 * time.Hour
 )
 
-// pruneUnsavedBackups removes the copies backupUnsaved made more than 30 days before now, going by the time in
-// their names. The first-run backup stays.
-func pruneUnsavedBackups(now time.Time) error {
+// pruneBackups removes the logins backupUnsaved and the chat records sessions.Share put aside more than 30 days before
+// now, going by the time in their names. The first-run backup stays.
+func pruneBackups(now time.Time) error {
 	dir := filepath.Join(paths.Home(), "backups")
 	ents, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -705,7 +711,10 @@ func pruneUnsavedBackups(now time.Time) error {
 	var errs []error
 	for _, e := range ents {
 		ts, _, ok := strings.Cut(e.Name(), unsavedTag)
-		if t, err := time.Parse(time.RFC3339, ts); ok && err == nil && now.Sub(t) > unsavedKeep {
+		if !ok {
+			ts, ok = strings.CutSuffix(e.Name(), sessions.RemovedTag)
+		}
+		if t, err := time.Parse(time.RFC3339, ts); ok && err == nil && now.Sub(t) > backupKeep {
 			errs = append(errs, os.RemoveAll(filepath.Join(dir, e.Name())))
 		}
 	}

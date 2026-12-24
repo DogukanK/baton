@@ -73,9 +73,9 @@ func TestShareNewestWins(t *testing.T) {
 	put(t, desk, kb, "local_1.json", 5, "")
 	put(t, desk, ka, "local_2.json", 3, "")
 	put(t, desk, ka, "account-plugins-sent.json", 0, "{}")
-	n, err := Share(desk, bh, []state.AccountKey{ka, kb})
-	if err != nil || n != 2 {
-		t.Fatal(n, err)
+	m, err := Share(desk, bh, []state.AccountKey{ka, kb})
+	if err != nil || m.Written != 2 {
+		t.Fatal(m, err)
 	}
 	if read(desk, ka, "local_1.json") != `{"lastActivityAt":5}` || read(desk, kb, "local_2.json") == "" || read(desk, kb, "account-plugins-sent.json") != "" {
 		t.Fatal("merge wrong")
@@ -158,5 +158,110 @@ func TestShareCorruptIndexDeletesNothing(t *testing.T) {
 		if !exists(desk, ka, "local_2.json") || !exists(desk, kb, "local_1.json") {
 			t.Fatal("deleted with index", idx)
 		}
+	}
+}
+
+func names(t *testing.T, desk string, k state.AccountKey) []string {
+	t.Helper()
+	m, err := filepath.Glob(filepath.Join(desk, "claude-code-sessions", k.AccountUUID, k.OrgUUID, "local_*.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// Nobody deletes most of a long list between two switches: a reset Desktop, a restored backup or a cleaner app did. The
+// other account's list must not follow it.
+func TestSharePutsBackAListThatVanished(t *testing.T) {
+	for _, c := range []struct {
+		name        string
+		chats, gone int
+		want        int // left on each account
+	}{
+		{"the whole list", 50, 50, 50},
+		{"half of it", 50, 25, 50},
+		{"a dozen of a hundred, by hand", 100, 12, 88},
+		{"ten of a dozen, by hand", 12, 10, 2},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			desk, bh := t.TempDir(), t.TempDir()
+			for i := range c.chats {
+				put(t, desk, ka, fmt.Sprintf("local_%d.json", i), 1000+i, "")
+			}
+			keys := []state.AccountKey{ka, kb}
+			if _, err := Share(desk, bh, keys); err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range names(t, desk, kb)[:c.gone] {
+				os.Remove(p)
+			}
+			m, err := Share(desk, bh, keys)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if a, b := len(names(t, desk, ka)), len(names(t, desk, kb)); a != c.want || b != c.want {
+				t.Fatalf("left with %d and %d chats, want %d", a, b, c.want)
+			}
+			if back := c.want == c.chats; back != (m.PutBack == c.gone) || back == (m.Removed == c.gone) {
+				t.Fatalf("reported %+v", m)
+			}
+		})
+	}
+}
+
+// A chat deleted on one account goes everywhere, but its record is kept aside for a while.
+func TestShareKeepsACopyOfWhatItRemoves(t *testing.T) {
+	desk, bh := t.TempDir(), t.TempDir()
+	put(t, desk, ka, "local_1.json", 0, `{"lastActivityAt":1,"title":"plan"}`)
+	put(t, desk, ka, "local_2.json", 1, "")
+	keys := []state.AccountKey{ka, kb}
+	Share(desk, bh, keys)
+	os.Remove(filepath.Join(desk, "claude-code-sessions", "a", "o", "local_1.json"))
+	if _, err := Share(desk, bh, keys); err != nil || exists(desk, kb, "local_1.json") {
+		t.Fatal("not removed", err)
+	}
+	kept, _ := filepath.Glob(filepath.Join(bh, "backups", "*-chats", "b", "p", "local_1.json"))
+	if len(kept) != 1 {
+		t.Fatalf("copies = %q", kept)
+	}
+	if b, _ := os.ReadFile(kept[0]); string(b) != `{"lastActivityAt":1,"title":"plan"}` {
+		t.Fatalf("copy = %s", b)
+	}
+}
+
+// Archiving, un-archiving and renaming a chat don't count as activity, so lastActivityAt can't tell which account has
+// the later version. Desktop stamps each of them with its own time.
+func TestShareCarriesArchiveAndTitle(t *testing.T) {
+	for _, c := range []struct{ name, a, b, wantA, wantB string }{
+		{"archived on A",
+			`{"lastActivityAt":5,"isArchived":true,"archiveSetAtMs":9,"model":"x"}`, `{"lastActivityAt":5,"isArchived":false,"model":"y"}`,
+			`{"lastActivityAt":5,"isArchived":true,"archiveSetAtMs":9,"model":"x"}`, `{"archiveSetAtMs":9,"isArchived":true,"lastActivityAt":5,"model":"y"}`},
+		{"opened again on B",
+			`{"lastActivityAt":5,"isArchived":true,"archiveSetAtMs":9}`, `{"lastActivityAt":5,"isArchived":false,"archiveSetAtMs":12}`,
+			`{"archiveSetAtMs":12,"isArchived":false,"lastActivityAt":5}`, `{"lastActivityAt":5,"isArchived":false,"archiveSetAtMs":12}`},
+		{"archived on A, then used on B before the archive came over",
+			`{"lastActivityAt":5,"isArchived":true,"archiveSetAtMs":9}`, `{"lastActivityAt":7,"isArchived":false}`,
+			`{"archiveSetAtMs":9,"isArchived":true,"lastActivityAt":7}`, `{"archiveSetAtMs":9,"isArchived":true,"lastActivityAt":7}`},
+		{"used on B after it was archived on A",
+			`{"lastActivityAt":5,"isArchived":true,"archiveSetAtMs":9}`, `{"lastActivityAt":12,"isArchived":false}`,
+			`{"lastActivityAt":12,"isArchived":false}`, `{"lastActivityAt":12,"isArchived":false}`},
+		{"renamed on B",
+			`{"lastActivityAt":5,"title":"<old>","titleSource":"auto","previousTitles":["x"]}`, `{"lastActivityAt":5,"title":"<new> & \"q\"","titleSource":"user","titleSetAtMs":8.5}`,
+			`{"lastActivityAt":5,"title":"<new> & \"q\"","titleSetAtMs":8.5,"titleSource":"user"}`, `{"lastActivityAt":5,"title":"<new> & \"q\"","titleSource":"user","titleSetAtMs":8.5}`},
+		{"no stamps: nobody can tell",
+			`{"lastActivityAt":5,"isArchived":true,"title":"p"}`, `{"lastActivityAt":5,"isArchived":false,"title":"q"}`,
+			`{"lastActivityAt":5,"isArchived":true,"title":"p"}`, `{"lastActivityAt":5,"isArchived":false,"title":"q"}`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			desk, bh := t.TempDir(), t.TempDir()
+			put(t, desk, ka, "local_1.json", 0, c.a)
+			put(t, desk, kb, "local_1.json", 0, c.b)
+			if _, err := Share(desk, bh, []state.AccountKey{ka, kb}); err != nil {
+				t.Fatal(err)
+			}
+			if a, b := read(desk, ka, "local_1.json"), read(desk, kb, "local_1.json"); a != c.wantA || b != c.wantB {
+				t.Fatalf("A = %s\nwant %s\nB = %s\nwant %s", a, c.wantA, b, c.wantB)
+			}
+		})
 	}
 }

@@ -121,7 +121,7 @@ func (a *App) Work(f func() error) error {
 	return err
 }
 
-// pruneOld deletes the login backups and chat transcripts that are over their 30 days, at most once a day: the daemon
+// pruneOld deletes the backups and chat transcripts that are over their 30 days, at most once a day: the daemon
 // can run for weeks.
 func (a *App) pruneOld() {
 	now := a.clock().Round(0) // wall time: the monotonic clock stands still while the Mac sleeps
@@ -129,8 +129,8 @@ func (a *App) pruneOld() {
 		return
 	}
 	a.prunedAt = now
-	if err := pruneUnsavedBackups(now); err != nil {
-		a.logf("prune old Desktop login backups: %v", err)
+	if err := pruneBackups(now); err != nil {
+		a.logf("prune old backups: %v", err)
 	}
 	if err := pruneHandoffs(now); err != nil {
 		a.logf("prune old chat transcripts: %v", err)
