@@ -26,7 +26,7 @@ spctl -a -vv /Applications/baton.app                          # notarized Develo
 
 ## Supported versions
 
-Only the latest release gets security fixes. The app updates itself, so staying current is one click.
+Only the latest release gets security fixes. The app tells you about a new one and installs it with one click, or by itself if you turn that on.
 
 ## What baton touches
 
@@ -38,9 +38,12 @@ What's in scope, so you know where to look:
 | Claude Desktop login snapshots (cookies, local storage) | `~/.baton/desktop/<account>/`, mode 0700 | your user |
 | Backup of the Claude Code login taken on the first `baton add` | login Keychain, service `baton`, item `backup:<time>` | your user, through `/usr/bin/security` |
 | Backups of Claude Desktop's login (cookies, local storage): one on the first `baton add`, and one before baton replaces a Desktop login it has no snapshot of | `~/.baton/backups/<time>/desktop/` and `~/.baton/backups/<time>-unsaved-<account>/`. Unsaved ones are deleted after 30 days | your user |
+| Code tab entries of chats that you deleted on one account and baton removed from the others (title, folder, session id; not the conversation) | `~/.baton/backups/<time>-chats/`, deleted after 30 days | your user |
 | Usage readings, settings, state | `~/.baton/*.json` | your user |
 | Chat handoff text | `~/.baton/handoff/<chat>.md`, mode 0600, deleted after 30 days, and the clipboard | your user and any app that reads the clipboard |
 | Log | `~/.baton/baton.log` | your user. It holds ids and error texts, never tokens, cookies, emails or chat text |
+
+Files of the Claude apps that baton changes besides the logins: the Code tab's session entries in `claude-code-sessions/`, copied between your accounts, and Desktop's list of chats that go on after a limit, in `ccd-limit-auto-resume.json` and `claude_desktop_config.json`. It writes them only while Desktop is quit. It reads the last lines of session transcripts to see which limit stopped them, and Desktop's log to see whether a switch left it signed in. Of these it keeps the limit, its reset time and whether Desktop is signed in, never what a chat says.
 
 `baton uninstall --purge` deletes all of it: `~/.baton`, the saved logins and the `backup:<time>` items in the Keychain.
 

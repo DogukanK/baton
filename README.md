@@ -30,9 +30,9 @@
   &nbsp;·&nbsp; <a href="SECURITY.md">Security</a>
 </p>
 
-- **Auto-switch** at 95% of the 5-hour or 7-day limit, or the moment Claude Code hits it.
+- **Auto-switch** at 95% of the 5-hour or 7-day limit, or the moment Claude Code hits it once you add [its hook](#claude-code-integration).
 - **Claude Code switches in place.** Running sessions can [keep going](#keep-open-sessions-going) on the new account, and one stopped by the limit can [pick up by itself](#auto-continue-optional).
-- **Claude Desktop follows** when it's safe, without stealing focus.
+- **Claude Desktop follows** when it's safe, without stealing focus, and the Code tab chats the limit stopped [can go on there](#auto-continue-optional) by themselves.
 - **Sessions follow you** across accounts, in the terminal and in Desktop's Code tab.
 - **Menu bar and CLI**, signed and notarized, with one-click or automatic updates.
 
@@ -81,7 +81,7 @@ Every update gets the same checks as a download: signed by baton's Developer ID 
 
 Used claude-swap before? Pick **Import from claude-swap**, or quit baton from its menu and run `baton import --disable-others`.
 
-macOS asks for Keychain access twice, for **Claude Code-credentials** and **Claude Safe Storage**. Click **Always Allow** on both.
+macOS asks for Keychain access to **Claude Code-credentials**: click **Always Allow**. It asks for **Claude Safe Storage** too when you first use chat handoff or `baton doctor`.
 
 <br clear="right">
 
@@ -93,21 +93,29 @@ macOS asks for Keychain access twice, for **Claude Code-credentials** and **Clau
 | **Running work** | sessions pick up the new account within about 30 s, once [Claude Code's question](#keep-open-sessions-going) is off | Code tab sessions are copied to every account |
 | **Chats** | `claude --resume` finds every session on any account | Chat history stays per account. Optional handoff copies a chat over |
 
-**When it switches.** Every 3 minutes baton reads each account's 5-hour and 7-day usage, and every minute for the active account once it is at 80%. When the active account reaches the switch point (95% by default), it moves to the account with the most room. Accounts where a single model's weekly limit (like Fable's) is used up come last, but its number alone doesn't make baton leave an account: your other models still work there. If Claude Code hits a limit first, its `StopFailure` hook tells baton at once.
+**When it switches.** Every 3 minutes baton reads each account's 5-hour and 7-day usage. When the active account reaches the switch point (95% by default), it moves to the account with the most room. If Claude Code hits a limit first, its [`StopFailure` hook](#claude-code-integration) tells baton at once which limit that was and when it resets. Accounts where a single model's weekly limit (like Fable's) is used up come last. Its number alone doesn't make baton leave an account, since your other models still work there. When a session stops at it, baton moves to an account that has room for that model, if there is one.
 
-**Before it switches,** at 10 points under the switch point, baton tells you where it will go. **When everything is full,** it tells you once, with the earliest reset time, and again when an account has room. A Claude Code session that stopped at the limit goes on when you send it any message. Turn on [auto-continue](#auto-continue-optional) and it goes on by itself once baton has switched.
+**When it stays.** Claude waits at a limit and goes on by itself after the reset, and a switch would end that wait. So baton doesn't leave an account that has room again within 15 minutes. It tells you when that is.
+
+**Before it switches,** at 10 points under the switch point, baton tells you where it will go. **When everything is full,** it tells you once, with the earliest reset time, and again when an account has room. After a switch, a Claude Code session that had stopped at the limit goes on when you send it any message, or by itself with [auto-continue](#auto-continue-optional).
 
 <details>
 <summary><b>When does Claude Desktop restart?</b></summary>
 
 Only when all of these hold:
 
-- no Code tab session in Desktop is busy or waiting for you,
+- no Code tab session in Desktop is busy,
 - Desktop isn't the app in front, or you haven't touched the keyboard or mouse for 60 seconds,
-- the account Desktop is on has actually run out and the one it would move to hasn't (only for an automatic switch: when you pick an account, Desktop doesn't wait for this),
-- 2 minutes have passed since baton told you the switch is coming.
+- the account Desktop is on has run out and the one it would move to hasn't (only for an automatic switch: when you pick an account, Desktop doesn't wait for this),
+- 2 minutes have passed since baton told you the switch is coming. If a chat is waiting for your answer it is 10 minutes, and baton says so, because its question may not survive the restart.
 
-Until then the menu shows **Desktop switch waiting** and why. **Switch Desktop now** restarts it anyway, **Postpone Desktop switch 30 minutes** holds it back. Desktop reopens in the background, so it never takes focus.
+From the switch point on it doesn't wait until the account is full, if nobody would notice the restart: no keyboard or mouse for 5 minutes, no chat that worked or asked you something in that time, and no command running in the background or in one of Desktop's terminals.
+
+Desktop goes by the account it is on, also when Claude Code is on another one. An automatic switch doesn't take it to an account baton has no working Desktop login for: Desktop would open at its login page. baton tells you instead. Pick **Switch Desktop now** and sign in there once.
+
+The notice has two buttons, **Switch Now** and **Wait 30 Minutes**. Until the switch the menu shows **Desktop switch waiting** and why, with the same two choices: **Switch Desktop now** and **Postpone Desktop switch 30 minutes**. Desktop reopens in the background, so it never takes focus.
+
+A restart ends the commands running in Desktop (the notice counts them) and an open incognito chat, which can't be brought back.
 </details>
 
 <details>
@@ -115,8 +123,8 @@ Until then the menu shows **Desktop switch waiting** and why. **Switch Desktop n
 
 - After a switch baton waits at least 5 minutes before switching again.
 - Below a real limit it only moves to an account under 85%, so it doesn't bounce between two nearly full accounts. Once the active account is actually out, any account under the switch point will do.
-- The usage endpoint often answers HTTP 429. baton then keeps the last reading: usage only grows inside a window, so an account that read 100% stays full until its reset time.
-- After a switch Claude Code may warn that thinking blocks from another organization can't be reused. That's harmless. The first message also costs a little more, because the prompt cache starts over.
+- The usage endpoint answers about 28 requests an hour for an account, then refuses for about an hour. baton asks 20 times, and when it is refused it waits as long as it's told. Until then the last reading counts: usage only grows inside a window, so an account that read 100% stays full until its reset time.
+- After a switch Claude Code may warn that thinking blocks from another organization can't be reused. It goes on without them. The first message also costs more than usual, because the prompt cache starts over and the whole conversation is read again: in a long session that takes a visible bite out of the new account's 5-hour limit.
 </details>
 
 <details>
@@ -136,7 +144,7 @@ Desktop's Chat tab history lives on Anthropic's servers, per account. Turn on **
 | Auto-switch | on | **Auto-switch** in the menu, or `baton config autoswitch off`. Manual switching always works |
 | Chat handoff | off | **Settings > Chat handoff (unofficial)**, or `baton config handoff on` |
 | Keep open sessions going | off; baton asks once | **Settings > Keep open sessions going**, or `baton config sessions on`. [What it does](#keep-open-sessions-going) |
-| Auto-continue | off | **Settings > Continue after a switch**, or `baton config autocontinue on`. Needs the [`--resume` hook](#auto-continue-optional) |
+| Auto-continue | off | **Settings > Continue after a switch**, or `baton config autocontinue on`. Terminal sessions also need a [second hook](#auto-continue-optional) |
 | Automatic updates | off | **Settings > Install updates automatically**, or `baton config autoupdate on` |
 | Account in auto-switch | all | account row > **Disable from auto-switch**, or `baton disable <account>` |
 
@@ -148,10 +156,10 @@ Desktop's Chat tab history lives on Anthropic's servers, per account. Turn on **
 |---|---|
 | `baton list` | accounts with 5-hour and 7-day usage and reset times |
 | `baton status` | which account Code and Desktop are on, any waiting switch or why Desktop switching is paused, and any update |
-| `baton switch [n\|email\|alias]` | switch now. With no account it picks the one with the most room. `--now` restarts Desktop right away |
+| `baton switch [n\|email\|alias]` | switch now. With no account it picks the one with the most room. `--now` restarts Desktop right away. Typed in Desktop's Code tab, the baton in the menu bar does the restart, since it would end this command too |
 | `baton add` / `remove` / `alias` | manage saved accounts |
 | `baton disable` / `enable` | leave an account out of auto-switch |
-| `baton config [threshold <20-100> \| strategy best\|order \| autoswitch on\|off \| handoff on\|off \| autocontinue on\|off \| autoupdate on\|off]` | show or change settings |
+| `baton config [threshold <20-100> \| strategy best\|order \| autoswitch on\|off \| handoff on\|off \| sessions on\|off \| autocontinue on\|off \| autoupdate on\|off]` | show or change settings |
 | `baton order <account>...` | renumber accounts, the ones named first |
 | `baton doctor` | check everything baton relies on |
 | `baton import [--disable-others]` | bring in accounts from claude-swap (quit baton from its menu first) |
@@ -177,7 +185,7 @@ Add to `~/.claude/settings.json`:
 }
 ```
 
-- **The hook** tells baton the moment a turn stops on a usage limit, even one the usage numbers don't show yet. baton switches within a minute. For a session in Desktop's Code tab it is Desktop's account that ran out, so Desktop switches when [it's safe](#how-it-works).
+- **The hook** tells baton the moment a turn stops on a usage limit, even one the usage numbers don't show yet: which limit it was and when it resets, as Claude Code recorded it. baton switches within a minute. For a session in Desktop's Code tab it is Desktop's account that ran out, so Desktop switches when [it's safe](#how-it-works).
 - **The status line** shows the active account and its usage, like `baton: main 5h 42%`. It reads saved data and never touches the network.
 
 Use the full path from `which baton` if Claude Code doesn't find `baton`. `baton doctor` checks the hooks are there.
@@ -194,19 +202,23 @@ It applies to sessions started afterwards. Claude Code asks because going on sha
 
 ### Auto-continue (optional)
 
-Off by default. With it on, a terminal session stopped by a limit goes on by itself once baton has switched, so you don't have to send it a message. It needs [Keep open sessions going](#keep-open-sessions-going) as well. Turn it on with **Settings > Continue after a switch**, or:
+Off by default. With it on, work that a limit stopped goes on by itself once baton has switched, so you don't have to send it a message. Turn it on with **Settings > Continue after a switch**, or:
 
 ```sh
 baton config autocontinue on
 ```
 
-and add a second hook next to `baton hook`:
+**Desktop's Code tab** needs nothing else. Desktop keeps a list of chats that wait for a limit to reset, one per account. While Desktop is quit for a switch, baton moves that list to the new account and adds the chats of the last 24 hours that stopped at a weekly or a single model's limit, which Desktop never lists itself. About a minute and a half after Desktop opens it goes on with them, one after another, and shows a countdown that you can stop. It leaves out chats that are finished, archived or answered.
+
+**Terminal sessions** need [Keep open sessions going](#keep-open-sessions-going) as well, and a second hook next to `baton hook`:
 
 ```json
 { "type": "command", "command": "baton hook --resume", "asyncRewake": true, "timeout": 300 }
 ```
 
-The `--resume` hook waits in the background, up to 4 minutes, for the switch. When baton has moved Claude Code to an account with room, it gives Claude Code about 35 seconds to pick up the new account, then wakes the stopped session and tells it to continue the task. It wakes a session once per switch, so a second limit right after can't loop, and does nothing when no account has room. Sessions in Desktop's Code tab stay stopped: they are on Desktop's account, which changes only when Desktop restarts. `baton config autocontinue off`, or **Settings > Continue after a switch**, turns it off again; the hook then does nothing.
+The `--resume` hook waits in the background, up to 4 minutes, for the switch. When baton has moved Claude Code to an account with room, it gives Claude Code about 35 seconds to pick up the new account, then wakes the stopped session and tells it to continue the task. It wakes a session once per switch, so a second limit right after can't loop, and does nothing when no account has room.
+
+Without auto-continue baton still moves Desktop's own list, so the chats on it go on when the old account's limit would have reset. A message you typed while a chat was stopped stays with the account you typed it on. `baton config autocontinue off`, or **Settings > Continue after a switch**, turns it off again; the hook then does nothing.
 
 <details>
 <summary><b>Run your own script on a switch</b></summary>
@@ -222,7 +234,7 @@ osascript -e "display notification \"now on $BATON_TO\" with title \"baton\""
 
 ## Troubleshooting
 
-- **`baton doctor`** checks Desktop's login files and cookie format, the Keychain items, the Claude Code login, the usage endpoint, the LaunchAgent and other switchers still running.
+- **`baton doctor`** checks Desktop's login files and cookie format, the Keychain items, the Claude Code login and its open sessions, the usage endpoint, the LaunchAgent and other switchers still running.
 - If a Desktop check fails, baton pauses Desktop switching entirely until `baton doctor` passes, and keeps switching Claude Code. The menu says which check failed.
 - If Desktop is newer than baton was tested with, baton still switches it automatically, but only while every `baton doctor` Desktop check passes outright; a warning holds the automatic switch. **Switch Desktop now** and `baton switch --now` still work.
 - The log is at `~/.baton/baton.log` (**Settings > Open log**). It never contains tokens, cookies, emails or chat text.
@@ -263,4 +275,4 @@ Or [watch a sample](https://wrapped.kurnaz.dev/?demo&utm_source=baton) without i
 
 ## Unofficial
 
-baton is not made by or affiliated with Anthropic. It relies on undocumented parts of Claude Code and Claude Desktop, which an update can change; `baton doctor` is there to catch that before baton touches a login. Using several Claude subscriptions is your responsibility under Anthropic's terms. Security reports: [SECURITY.md](SECURITY.md). License: [MIT](LICENSE).
+baton is not made by or affiliated with Anthropic. It relies on undocumented parts of Claude Code and Claude Desktop, which an update can change. `baton doctor` checks them, and baton does the same for Desktop before every Desktop switch. Using several Claude subscriptions is your responsibility under Anthropic's terms. Security reports: [SECURITY.md](SECURITY.md). License: [MIT](LICENSE).

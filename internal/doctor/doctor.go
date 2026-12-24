@@ -135,7 +135,7 @@ func desktopConfig(env Env) Check {
 	return c
 }
 
-// cookieKey only warns: nothing but chat handoff reads Desktop's cookies.
+// cookieKey only warns: nothing but chat handoff decrypts Desktop's cookies.
 func cookieKey(env Env) Check {
 	if _, err := env.KC.Get("Claude Safe Storage", "Claude"); err != nil {
 		return Check{Name: "Desktop cookie key", Warn: true, Detail: "can't read Claude Safe Storage from the Keychain, so chat handoff won't work"}
