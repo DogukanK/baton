@@ -1227,10 +1227,19 @@ func TestDesktopNoticeAgainAfterAReset(t *testing.T) {
 	}
 }
 
-// hookDesktop runs a func once, the first time Desktop is looked at (atLook) or while it quits (atQuit).
+// hookDesktop runs a func once, the first time Desktop is looked at (atLook), while it quits (atQuit) or as it is
+// opened (atLaunch).
 type hookDesktop struct {
 	*fakeDesktop
-	atLook, atQuit func()
+	atLook, atQuit, atLaunch func()
+}
+
+func (h *hookDesktop) Launch() error {
+	if f := h.atLaunch; f != nil {
+		h.atLaunch = nil
+		f()
+	}
+	return h.fakeDesktop.Launch()
 }
 
 func (h *hookDesktop) Running() (bool, error) {

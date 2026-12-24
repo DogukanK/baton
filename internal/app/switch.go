@@ -404,7 +404,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 			if err != nil {
 				return false, "", err
 			}
-			shareErr = a.shareSessions(accts)
+			shareErr = errors.Join(a.shareSessions(accts), a.goOn(st.ActiveDesktop, target))
 		}
 		err = a.updateState(func(s *state.State) {
 			s.ActiveDesktop, s.DesktopBackoffUntil = &target, time.Time{}
@@ -589,7 +589,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		}
 	}
 
-	shareErr := a.shareSessions(accts)
+	shareErr := errors.Join(a.shareSessions(accts), a.goOn(prev, target))
 	half = false
 	err = errors.Join(shareErr, a.commitDesktop(target, cur, saved), relaunch())
 	if prev != nil && *prev != target && desktop.HasSnapshot(prev.AccountUUID) {
@@ -641,6 +641,46 @@ func (a *App) shareSessions(accts []state.Account) error {
 		a.logf("%d chats were missing from one account's Code tab list at once: put them back", m.PutBack)
 	}
 	return err
+}
+
+// goOnSpan is how long ago a limit may have stopped a chat for goOn to pick it up.
+const goOnSpan = 24 * time.Hour
+
+// goOn makes Desktop go on by itself, once it runs again, with the Code tab chats that a usage limit stopped before it
+// moved to another account. With auto-continue that is at once, and every chat the new account has room for. Without
+// it, or without room, it is the chats Desktop would have gone on with anyway, each at its own reset. Desktop must be
+// quit. from is nil when baton doesn't know where Desktop was.
+func (a *App) goOn(from *state.AccountKey, to state.AccountKey) error {
+	set, err := a.Store.Settings()
+	if err != nil {
+		return err
+	}
+	us, err := a.Store.Usage()
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	var at time.Time
+	var also []string
+	if set.AutoContinue && engine.HasRoom(us[to], "", now) {
+		at = now
+		live, _ := sessions.Live(paths.ClaudeHome(), sessions.PidAlive) // unreadable: no chat counts as open in a terminal
+		chats, serr := sessions.Stopped(paths.DesktopDir(), paths.ClaudeHome(), to, live, now.Add(-goOnSpan))
+		err = serr
+		for _, c := range chats {
+			if engine.HasRoom(us[to], c.Limit.Model, now) {
+				also = append(also, c.ID)
+			}
+		}
+	}
+	if from == nil {
+		from = &state.AccountKey{}
+	}
+	n, gerr := sessions.GoOn(paths.DesktopDir(), *from, to, also, at, now)
+	if n > 0 {
+		a.logf("%d chats that a limit stopped go on by themselves under account %s", n, to.AccountUUID)
+	}
+	return errors.Join(err, gerr)
 }
 
 // nothingToSwitch answers TryDesktop when nothing is pending or Desktop switching is paused. A Desktop baton quit
