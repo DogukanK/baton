@@ -189,6 +189,38 @@ func TestSwitchNowIsLeftToTheDaemon(t *testing.T) {
 	}
 }
 
+// The user asked for it now and was told when Desktop is asked again. However long the notices are, that holds.
+func TestSwitchNowIsNotHeldBackByALongNotice(t *testing.T) {
+	for mode, status := range map[string]string{"auto": "idle", "off": "idle", "ask": "waiting"} {
+		e := newSwitchEnv(t)
+		e.set(t, "desktop", mode)
+		e.set(t, "notice", "1h")
+		e.set(t, "chatnotice", "2h")
+		e.pendingB(t)
+		e.chat(t, "1", status, time.Hour)
+		if mode != "off" { // which drops it
+			e.try(t) // the user has the notice, or the question
+		}
+		e.dt.quitErr = desktop.ErrQuitRefused
+		if _, reason, err := e.a.TryDesktop(context.Background(), true); err != nil || !strings.HasPrefix(reason, "retrying at ") {
+			t.Fatalf("%s: %q %v", mode, reason, err)
+		}
+		e.a.updateState(func(s *state.State) { s.NoticeSince = s.NoticeSince.Add(-desktopBackoff) })
+		e.endBackoff()
+		e.dt.quitErr, e.notes, e.a.notified = nil, nil, nil
+		e.chat(t, "2", "waiting", 5*time.Minute) // it has asked something since, and that would be lost
+		e.wantTry(t, "switching at "+time.Now().Add(desktopBackoff).Format("15:04"))
+		if len(e.notes) != 1 || !strings.HasPrefix(e.notes[0], "A chat in Claude Desktop is waiting for your answer.") {
+			t.Fatalf("%s: notes %q", mode, e.notes)
+		}
+		e.chat(t, "2", "idle", time.Minute)
+		e.a.updateState(func(s *state.State) { s.NoticeSince = s.NoticeSince.Add(-desktopBackoff) })
+		if switched, reason := e.try(t); !switched {
+			t.Fatalf("%s: %q", mode, reason)
+		}
+	}
+}
+
 // That yes was for one account. Another one Claude Code moves to meanwhile needs its own.
 func TestSwitchNowIsForOneAccount(t *testing.T) {
 	e := newSwitchEnv(t)
@@ -233,6 +265,46 @@ func TestDesktopAsksFirst(t *testing.T) {
 		t.Fatalf("Switch Desktop now: %v %q %v", switched, reason, err)
 	}
 	e.wantDesktopOn(t, keyB, 1)
+}
+
+// Told "Switch Desktop to home?" the user hasn't been told that it restarts in 2 minutes, nor the other way round. So
+// when the setting changes in between they hear of it anew.
+func TestNoticeFollowsTheDesktopSetting(t *testing.T) {
+	const question, notice = asksToSwitch + " It's Switch Desktop now in the baton menu.", "Claude Desktop will switch to home in about 2 minutes, when you're idle. Postpone it from the baton menu."
+	e := newSwitchEnv(t)
+	e.set(t, "desktop", "ask")
+	e.set(t, "notice", "2m")
+	e.autoPendingB(t)
+	e.notes = nil
+	hourLater := func() {
+		e.a.notified = nil
+		e.a.updateState(func(s *state.State) { s.NoticeSince = s.NoticeSince.Add(-time.Hour) })
+	}
+	e.wantTry(t, "waiting for your OK")
+	hourLater()
+	e.set(t, "desktop", "auto")
+	e.wantTry(t, "switching at ")
+	hourLater()
+	os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte(`{"desktop": "ask"}`), 0o600) // by hand
+	e.wantTry(t, "waiting for your OK")
+	if e.wantTry(t, "waiting for your OK"); !slices.Equal(e.notes, []string{question, notice, question}) || e.dt.quits != 0 {
+		t.Fatalf("quits %d, notes %q", e.dt.quits, e.notes)
+	}
+}
+
+// With a mistake in settings.json baton doesn't know whether it is to leave Desktop alone. So it does, closed or not.
+func TestAMistakeLeavesDesktopAlone(t *testing.T) {
+	for _, running := range []bool{true, false} {
+		e := newSwitchEnv(t)
+		e.pendingB(t)
+		e.dt.running = running
+		before := desktopFiles(t)
+		os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte(`{"desktop": "off", "cooldown": 5}`), 0o600)
+		if switched, _, err := e.a.TryDesktop(context.Background(), false); switched || err == nil || !strings.Contains(err.Error(), "cooldown: 5") ||
+			desktopFiles(t) != before || e.dt.quits != 0 || *e.state(t).PendingDesktop != keyB {
+			t.Fatalf("running %v: switched %v, err %v, quits %d, state %+v", running, switched, err, e.dt.quits, e.state(t))
+		}
+	}
 }
 
 func TestDesktopAsksOnlyWhenItMatters(t *testing.T) {

@@ -73,7 +73,13 @@ func byUUID(accts []state.Account, uuid string, prefer *state.AccountKey) (state
 // The pre-switch hook can refuse the switch; the post-switch hook runs once it is done, after the store lock is
 // released.
 func (a *App) SwitchCode(ctx context.Context, to state.AccountKey) error {
-	return a.switchCode(ctx, to, nil)
+	return a.switchCode(ctx, to, nil, false)
+}
+
+// SwitchNow is SwitchCode for a user who wants Desktop to go along now, with the forced TryDesktop that follows. It is
+// saved with the switch, because a tick can come in between, and would drop it when Desktop is to be left alone.
+func (a *App) SwitchNow(ctx context.Context, to state.AccountKey) error {
+	return a.switchCode(ctx, to, nil, true)
 }
 
 // autoFrom is where an automatic switch saw Claude Code when it decided to leave.
@@ -86,8 +92,8 @@ type autoFrom struct {
 var errMovedMeanwhile = errors.New("Claude Code was switched meanwhile")
 
 // switchCode is SwitchCode, or with auto set an automatic switch: that one goes ahead only if Claude Code is still
-// where auto saw it, and its Desktop switch waits for Desktop's account to run out.
-func (a *App) switchCode(ctx context.Context, to state.AccountKey, auto *autoFrom) error {
+// where auto saw it, and its Desktop switch waits for Desktop's account to run out. now is for SwitchNow.
+func (a *App) switchCode(ctx context.Context, to state.AccountKey, auto *autoFrom, now bool) error {
 	a.learnLogin(ctx, true)
 	a.settleSpares(ctx, to)
 	unlock, err := a.Store.Lock()
@@ -95,7 +101,7 @@ func (a *App) switchCode(ctx context.Context, to state.AccountKey, auto *autoFro
 		return err
 	}
 	var from *state.AccountKey // set once Claude Code has moved
-	err = a.switchCodeLocked(ctx, to, auto, &from)
+	err = a.switchCodeLocked(ctx, to, auto, now, &from)
 	unlock()
 	if err == nil && from != nil {
 		a.runHook("post-switch", *from, to) // logged; the switch already happened
@@ -103,7 +109,7 @@ func (a *App) switchCode(ctx context.Context, to state.AccountKey, auto *autoFro
 	return err
 }
 
-func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *autoFrom, from **state.AccountKey) error {
+func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *autoFrom, now bool, from **state.AccountKey) error {
 	accts, err := a.Store.Accounts()
 	if err != nil {
 		return err
@@ -189,6 +195,9 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 		st.NotifiedAllExhausted = false
 	}
 	desktopFollows(&st, accts, target, auto != nil)
+	if now && st.PendingDesktop != nil {
+		st.PendingAsked = true
+	}
 	return a.Store.SaveState(st)
 }
 
@@ -233,7 +242,7 @@ func desktopFollows(st *state.State, accts []state.Account, target state.Account
 				st.PendingSince = time.Now()
 			}
 			if st.PendingDesktop == nil || *st.PendingDesktop != to { // a new target gets a fresh notice
-				st.PendingManual, st.PendingAsked, st.NoticeSince = false, false, time.Time{}
+				st.PendingManual, st.PendingAsked, st.NoticeSince, st.NoticeAsks = false, false, time.Time{}, false
 			}
 			st.PendingDesktop, st.PendingReason = &to, ""
 			st.PendingManual = st.PendingManual || !auto
@@ -389,14 +398,20 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	if st, err = a.checkHalfRestored(st); err != nil {
 		return false, "", err
 	}
-	if !force && st.PendingDesktop != nil && staysOff(st) && a.leavesDesktop() {
-		if err := a.updateState(func(s *state.State) {
-			if staysOff(*s) { // still
-				s.ClearPending()
-			}
-			st = *s
-		}); err != nil {
+	if !force && st.PendingDesktop != nil && staysOff(st) {
+		set, err := a.Store.Settings()
+		if err != nil { // it may say to leave Desktop alone
 			return false, "", err
+		}
+		if set.Desktop == state.DesktopOff {
+			if err := a.updateState(func(s *state.State) {
+				if staysOff(*s) { // still
+					s.ClearPending()
+				}
+				st = *s
+			}); err != nil {
+				return false, "", err
+			}
 		}
 	}
 	if st.DesktopDisabled || st.PendingDesktop == nil { // the other switch may have just finished
@@ -512,6 +527,9 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		ask := set.Desktop == state.DesktopAsk && !st.PendingAsked && !st.DesktopHalfRestored && !signIn
 		in := a.restartInputs(st, set, target, !signIn && !ask)
 		in.DesktopFront = in.DesktopFront && !ask
+		if st.PendingAsked { // they want it now, and heard when it is tried again. Only a chat that asked since gets time
+			in.Notice = min(in.Notice, desktopBackoff)
+		}
 		early = !in.CurrentLimited
 		// Desktop's account got room back, or the quiet moment passed: the next time the user is told again, not held to
 		// an old notice.
@@ -538,14 +556,14 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		}
 		if ok && (in.Notice > 0 || signIn || ask) {
 			// Only the notice is left. It runs from when the user is told, which can be long after Code switched
-			// (Desktop's account may fill up hours later): tell them now if this pending switch hasn't been, or if a chat
-			// has asked them something since.
+			// (Desktop's account may fill up hours later): tell them now if this pending switch hasn't been, if a chat has
+			// asked them something since, or if it was a question and no longer is, or the other way round.
 			now := time.Now()
 			asked := !ask && in.AskedAt.After(st.NoticeSince) && !in.AskedAt.After(now)
-			if st.NoticeSince.IsZero() || st.NoticeSince.After(now) || asked { // a new target clears it; ahead: the clock was wrong
+			if st.NoticeSince.IsZero() || st.NoticeSince.After(now) || st.NoticeAsks != ask || asked { // a new target clears it; ahead: the clock was wrong
 				if err := a.updateState(func(s *state.State) {
 					if s.PendingDesktop != nil && *s.PendingDesktop == target { // a switch elsewhere may have landed
-						s.NoticeSince = now
+						s.NoticeSince, s.NoticeAsks = now, ask
 					}
 				}); err != nil {
 					return false, "", err
@@ -873,7 +891,7 @@ func (a *App) ifPending(target state.AccountKey, f func(s *state.State)) (still 
 // waits for no limit, no yes and no postponement. reason is why this try can't make it, if that is known already.
 func (a *App) askedFor(target state.AccountKey, reason string) (still bool, err error) {
 	return a.ifPending(target, func(s *state.State) {
-		s.PendingManual, s.PendingAsked, s.PostponedUntil, s.PendingReason = true, true, time.Time{}, reason
+		s.PendingManual, s.PendingAsked, s.NoticeAsks, s.PostponedUntil, s.PendingReason = true, true, false, time.Time{}, reason
 	})
 }
 

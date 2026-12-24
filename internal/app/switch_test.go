@@ -883,7 +883,7 @@ func TestSignedOutDesktopIsNotFollowed(t *testing.T) {
 // autoPendingB is pendingB done by auto-switch rather than the user.
 func (e *switchEnv) autoPendingB(t *testing.T) {
 	t.Helper()
-	if err := e.a.switchCode(context.Background(), keyB, &autoFrom{keyA, e.state(t).LastSwitch}); err != nil {
+	if err := e.a.switchCode(context.Background(), keyB, &autoFrom{keyA, e.state(t).LastSwitch}, false); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -993,7 +993,7 @@ func TestAutoSwitchYieldsToASwitchMadeMeanwhile(t *testing.T) {
 	e := newSwitchEnv(t)
 	before := e.state(t)
 	e.a.updateState(func(s *state.State) { s.LastSwitch = time.Now() }) // a manual switch landed
-	err := e.a.switchCode(context.Background(), keyB, &autoFrom{code: keyA, lastSwitch: before.LastSwitch})
+	err := e.a.switchCode(context.Background(), keyB, &autoFrom{code: keyA, lastSwitch: before.LastSwitch}, false)
 	if !errors.Is(err, errMovedMeanwhile) {
 		t.Fatalf("err = %v", err)
 	}

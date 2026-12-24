@@ -1200,7 +1200,7 @@ func TestAutoSwitchLeavesClaudeJSONToFollowLive(t *testing.T) {
 	e := newSwitchEnv(t)
 	e.staleClaudeJSON(t, acctB, orgB)
 	st := e.state(t)
-	if err := e.a.switchCode(context.Background(), keyB, &autoFrom{code: *st.ActiveCode, lastSwitch: st.LastSwitch}); err == nil {
+	if err := e.a.switchCode(context.Background(), keyB, &autoFrom{code: *st.ActiveCode, lastSwitch: st.LastSwitch}, false); err == nil {
 		t.Fatal("switched over a mismatched login")
 	}
 	if e.configAcct() != acctA {

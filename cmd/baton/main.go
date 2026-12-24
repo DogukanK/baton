@@ -460,7 +460,11 @@ func switchCmd(a *app.App, rest []string, jsonOut bool) error {
 		a.Notify = func(text string) { fmt.Println(text) }
 	}
 	if !finish {
-		if err := a.SwitchCode(ctx, to); err != nil {
+		do := a.SwitchCode
+		if now {
+			do = a.SwitchNow
+		}
+		if err := do(ctx, to); err != nil {
 			return err
 		}
 	}

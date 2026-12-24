@@ -978,7 +978,7 @@ func (a *App) autoSwitch(ctx context.Context) error {
 	case d.Switch:
 		from := *st.ActiveCode
 		a.logf("auto-switch: %s", d.Reason)
-		err := a.switchCode(ctx, d.Target, &autoFrom{from, st.LastSwitch})
+		err := a.switchCode(ctx, d.Target, &autoFrom{from, st.LastSwitch}, false)
 		if errors.Is(err, errMovedMeanwhile) { // a manual switch won the race: it stands
 			a.logf("auto-switch skipped: %v", err)
 			break

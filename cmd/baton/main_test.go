@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -53,8 +54,6 @@ func (closedDesktop) Commands() (int, error)           { return 0, nil }
 func (closedDesktop) Launch() error                    { return nil }
 func (closedDesktop) Activate() error                  { return nil }
 
-// A bare --now finishes the waiting Desktop switch even when Claude Code is on a login baton hasn't saved, and leaves
-// that login alone.
 // printed is what baton prints for args.
 func printed(t *testing.T, jsonOut bool, args ...string) string {
 	t.Helper()
@@ -127,7 +126,9 @@ func TestConfigWithAMistakeInTheFile(t *testing.T) {
 	}
 }
 
-func TestBareNowOnlyMovesDesktop(t *testing.T) {
+// twoAccounts has accounts a (1) and b (2) saved for both apps. Desktop is closed, and on a.
+func twoAccounts(t *testing.T) (x *app.App, kc *keychain.Fake, a, b state.AccountKey) {
+	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("BATON_HOME", filepath.Join(dir, ".baton"))
 	t.Setenv("BATON_CLAUDE_HOME", filepath.Join(dir, ".claude"))
@@ -146,24 +147,69 @@ func TestBareNowOnlyMovesDesktop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := state.AccountKey{AccountUUID: "aaaaaaaa-0000-0000-0000-000000000001", OrgUUID: "org-a"}
-	b := state.AccountKey{AccountUUID: "bbbbbbbb-0000-0000-0000-000000000002", OrgUUID: "org-b"}
+	a = state.AccountKey{AccountUUID: "aaaaaaaa-0000-0000-0000-000000000001", OrgUUID: "org-a"}
+	b = state.AccountKey{AccountUUID: "bbbbbbbb-0000-0000-0000-000000000002", OrgUUID: "org-b"}
 	signIn(b.AccountUUID)
 	if err := desktop.Save(b.AccountUUID); err != nil {
 		t.Fatal(err)
 	}
 	signIn(a.AccountUUID)
-	st.SaveAccounts([]state.Account{{Slot: 1, Key: a, HasCode: true, HasDesktop: true}, {Slot: 2, Key: b, HasCode: true, HasDesktop: true}})
-	st.SaveState(state.State{ActiveCode: &b, ActiveDesktop: &a, PendingDesktop: &b, PendingSince: time.Now()})
-	kc := keychain.NewFake()
-	login := `{"claudeAiOauth":{"accessToken":"at-c","refreshToken":"rt-c","expiresAt":4102444800000}}`
+	oauthAccount := func(k state.AccountKey) map[string]any {
+		return map[string]any{"accountUuid": k.AccountUUID, "organizationUuid": k.OrgUUID}
+	}
+	st.SaveAccounts([]state.Account{{Slot: 1, Key: a, HasCode: true, HasDesktop: true, OAuthAccount: oauthAccount(a)}, {Slot: 2, Key: b, HasCode: true, HasDesktop: true, OAuthAccount: oauthAccount(b)}})
+	kc = keychain.NewFake()
+	srv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	x = app.NewForTest(st, kc, &oauth.Client{HTTP: srv.Client(), APIBase: srv.URL, TokenURL: srv.URL})
+	x.Desktop = closedDesktop{}
+	return x, kc, a, b
+}
+
+const loginOf = `{"claudeAiOauth":{"accessToken":"at-%[1]s","refreshToken":"rt-%[1]s","expiresAt":4102444800000}}`
+
+// With --now the user wants Desktop moved too, also when baton leaves it alone otherwise. That is known from the switch on:
+// a tick of the menu bar app comes in between when the post-switch hook takes its time.
+func TestSwitchNowIsNotedWithTheSwitch(t *testing.T) {
+	for _, now := range []bool{true, false} {
+		x, kc, a, b := twoAccounts(t)
+		x.Store.SaveState(state.State{ActiveCode: &a, ActiveDesktop: &a})
+		kc.Set("Claude Code-credentials", "tester", []byte(fmt.Sprintf(loginOf, "a")))
+		kc.Set("baton", b.AccountUUID+":"+b.OrgUUID+":code", []byte(`{"accessToken":"at-b","refreshToken":"rt-b","expiresAt":4102444800000}`))
+		os.WriteFile(paths.ClaudeJSON(), []byte(`{"oauthAccount":{"accountUuid":"`+a.AccountUUID+`","organizationUuid":"org-a"}}`), 0o600)
+		if err := x.Configure("desktop", "off"); err != nil {
+			t.Fatal(err)
+		}
+		os.MkdirAll(filepath.Join(paths.Home(), "hooks"), 0o700)
+		os.WriteFile(filepath.Join(paths.Home(), "hooks", "post-switch"), []byte("#!/bin/sh\ncp \"$BATON_HOME/state.json\" \"$BATON_HOME/then.json\"\n"), 0o700)
+		args, want := []string{"2"}, a
+		if now {
+			args, want = append(args, "--now"), b
+		}
+		if err := switchCmd(x, args, false); err != nil {
+			t.Fatal(err)
+		}
+		var then state.State
+		if f, err := os.ReadFile(filepath.Join(paths.Home(), "then.json")); err != nil || json.Unmarshal(f, &then) != nil {
+			t.Fatalf("the hook didn't run: %v", err)
+		}
+		if then.PendingDesktop == nil || *then.PendingDesktop != b || then.PendingAsked != now {
+			t.Errorf("now %v: while the hook ran: %+v", now, then)
+		}
+		if cur, _ := desktop.CurrentAccountUUID(); cur != want.AccountUUID {
+			t.Errorf("now %v: Desktop is on %q", now, cur)
+		}
+	}
+}
+
+// A bare --now finishes the waiting Desktop switch even when Claude Code is on a login baton hasn't saved, and leaves
+// that login alone.
+func TestBareNowOnlyMovesDesktop(t *testing.T) {
+	x, kc, a, b := twoAccounts(t)
+	x.Store.SaveState(state.State{ActiveCode: &b, ActiveDesktop: &a, PendingDesktop: &b, PendingSince: time.Now()})
+	login := fmt.Sprintf(loginOf, "c")
 	kc.Set("Claude Code-credentials", "tester", []byte(login))
 	os.WriteFile(paths.ClaudeJSON(), []byte(`{"oauthAccount":{"accountUuid":"cccccccc-0000-0000-0000-000000000003","organizationUuid":"org-c"}}`), 0o600)
-
-	srv := httptest.NewServer(http.NotFoundHandler())
-	defer srv.Close()
-	x := app.NewForTest(st, kc, &oauth.Client{HTTP: srv.Client(), APIBase: srv.URL, TokenURL: srv.URL})
-	x.Desktop = closedDesktop{}
 	if err := switchCmd(x, []string{"--now"}, false); err != nil {
 		t.Fatal(err)
 	}
