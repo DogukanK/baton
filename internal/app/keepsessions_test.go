@@ -156,6 +156,21 @@ func TestKeepSessionsLeavesTheUsersChoice(t *testing.T) {
 	}
 }
 
+// Without Claude Code's folder there is nowhere to put it. The user has to hear that, and hasn't chosen yet.
+func TestKeepSessionsWithoutClaudeCode(t *testing.T) {
+	e := newSwitchEnv(t)
+	os.RemoveAll(paths.ClaudeHome())
+	if err := e.a.SetKeepSessions(true); err == nil || e.state(t).SessionsAsked || e.state(t).SessionsKept {
+		t.Errorf("on: err %v, state %+v", err, e.state(t))
+	}
+	if err := e.a.SetKeepSessions(false); err != nil || !e.state(t).SessionsAsked {
+		t.Errorf("off: err %v, state %+v", err, e.state(t))
+	}
+	if _, err := os.Stat(paths.ClaudeHome()); err == nil {
+		t.Error("baton made the folder")
+	}
+}
+
 func TestUninstallTakesTheSettingOut(t *testing.T) {
 	e := newSwitchEnv(t)
 	recordRuns(e.a, true)

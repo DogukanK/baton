@@ -101,6 +101,9 @@ func (a *App) setKeepSessions(on, answer bool) error {
 	if err != nil || answer && st.SessionsAsked {
 		return err
 	}
+	if _, err := os.Stat(paths.ClaudeHome()); on && errors.Is(err, fs.ErrNotExist) { // nowhere to put it
+		return errors.New("there is no ~/.claude folder yet. Open Claude Code once, then try again.")
+	}
 	if on || !answer {
 		if err := dontAskInClaude(on); err != nil {
 			return err
