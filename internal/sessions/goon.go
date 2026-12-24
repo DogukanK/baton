@@ -120,6 +120,8 @@ func GoOn(desktopDir string, from, to state.AccountKey, also []StoppedChat, live
 	}
 	choices, windows, preferences := list.child("choices"), list.child("windows"), prefs.child("preferences")
 	page := preferences.child("epitaxyPrefs")
+	var migrated []string // the accounts whose list Desktop moved to listFile: what only the page's has is old
+	_ = json.Unmarshal(list.vals["migrated"], &migrated)
 	off := func(account string) bool {
 		return string(choices.vals[account]) == "false" || string(page.vals[prefsOn+account]) == "false"
 	}
@@ -129,7 +131,8 @@ func GoOn(desktopDir string, from, to state.AccountKey, also []StoppedChat, live
 
 	going := map[string]waiting{}
 	refused := map[string]float64{} // unticked, or Desktop gave up on it: the last reset that was about
-	mine, listed := to.AccountUUID+"/"+to.OrgUUID, map[string]bool{}
+	listed := map[string]float64{}  // the last reset in listFile
+	mine := to.AccountUUID + "/" + to.OrgUUID
 	look := func(id string, w waiting, moves bool) {
 		switch {
 		case !*w.OptedIn || w.Capped:
@@ -143,7 +146,7 @@ func GoOn(desktopDir string, from, to state.AccountKey, also []StoppedChat, live
 		account, _, _ := strings.Cut(k, "/")
 		for _, id := range chats.keys {
 			if w, ok := parseWaiting(chats.vals[id]); ok {
-				listed[id] = listed[id] || kept(w.ResetsAt, now)
+				listed[id] = max(listed[id], w.ResetsAt)
 				look(id, w, w.Armed && k != mine && !off(account))
 			}
 		}
@@ -155,7 +158,8 @@ func GoOn(desktopDir string, from, to state.AccountKey, also []StoppedChat, live
 		}
 		chats := page.child(k)
 		for _, id := range chats.keys {
-			if w, ok := parseWaiting(chats.vals[id]); ok && !listed[id] { // Desktop doesn't keep both up to date
+			// Desktop keeps only one of the lists up to date: the later stop is the true one, and an untick counts in either
+			if w, ok := parseWaiting(chats.vals[id]); ok && (!*w.OptedIn || w.ResetsAt > listed[id] && !slices.Contains(migrated, account)) {
 				look(id, w, account != to.AccountUUID && !off(account))
 			}
 		}

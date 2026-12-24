@@ -333,3 +333,22 @@ func TestShareCarriesArchiveAndTitle(t *testing.T) {
 		})
 	}
 }
+
+// A record that can't be read has no copy to keep, so it stays where it is.
+func TestShareKeepsADeletedChatItCannotCopy(t *testing.T) {
+	desk, home := t.TempDir(), t.TempDir()
+	put(t, desk, ka, "local_x.json", 1, `{}`)
+	put(t, desk, kb, "local_x.json", 1, `{}`)
+	if _, err := Share(desk, home, []state.AccountKey{ka, kb}); err != nil {
+		t.Fatal(err)
+	}
+	dir := func(k state.AccountKey) string {
+		return filepath.Join(desk, "claude-code-sessions", k.AccountUUID, k.OrgUUID, "local_x.json")
+	}
+	os.Remove(dir(ka)) // the user deletes it
+	os.Chmod(dir(kb), 0)
+	m, err := Share(desk, home, []state.AccountKey{ka, kb})
+	if _, serr := os.Stat(dir(kb)); serr != nil || err != nil {
+		t.Fatalf("%+v %v, record: %v", m, err, serr)
+	}
+}
