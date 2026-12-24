@@ -178,7 +178,7 @@ func TestDesktopQuitRefusedLeavesFilesAndBacksOff(t *testing.T) {
 	if d := time.Until(st.DesktopBackoffUntil); d < 9*time.Minute || d > 10*time.Minute {
 		t.Fatalf("backoff = %v", d)
 	}
-	want := "Claude Desktop didn't quit. Will retry at " + st.DesktopBackoffUntil.Local().Format("15:04") + "."
+	want := "Claude Desktop didn't quit. The switch goes on once it has, and baton asks it again at " + st.DesktopBackoffUntil.Local().Format("15:04") + "."
 	if !slices.Contains(e.notes, want) {
 		t.Fatalf("notes = %q, want %q", e.notes, want)
 	}
@@ -197,27 +197,28 @@ func TestDesktopQuitRefusedLeavesFilesAndBacksOff(t *testing.T) {
 	}
 }
 
-// Desktop quits only after baton's timeout (its dialog was answered late): the retry still reopens it. One that never
-// quit and that the user closed later, after a retry saw it running, stays closed.
+// Desktop quits only after baton's timeout (its dialog was answered late): the next tick finishes the switch and reopens
+// it, without waiting for the retry. One that never quit and that the user closed later, after a retry saw it running,
+// stays closed.
 func TestDesktopThatQuitsLateIsReopened(t *testing.T) {
 	e := newSwitchEnv(t)
 	e.pendingB(t)
 	e.dt.quitErr = desktop.ErrQuitRefused
 	e.a.TryDesktop(context.Background(), false)
 	e.dt.running, e.dt.quitErr = false, nil // it quits now
-	e.a.updateState(func(s *state.State) { s.DesktopBackoffUntil = time.Time{} })
-	if switched, _, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
-		t.Fatalf("TryDesktop = %v %v", switched, err)
+	if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
 	}
-	if e.dt.launches != 1 || e.state(t).RelaunchDesktop {
-		t.Fatalf("launches = %d, state = %+v", e.dt.launches, e.state(t))
+	e.wantDesktopOn(t, keyB, 1)
+	if st := e.state(t); st.RelaunchDesktop || st.QuitUnfinished {
+		t.Fatalf("state = %+v", st)
 	}
 
 	e = newSwitchEnv(t)
 	e.pendingB(t)
 	e.dt.quitErr = desktop.ErrQuitRefused
 	e.a.TryDesktop(context.Background(), false)
-	e.a.updateState(func(s *state.State) { s.DesktopBackoffUntil = time.Time{} })
+	e.endBackoff()
 	e.a.idle = func() (time.Duration, error) { return 0, nil } // still running, and in use
 	if switched, reason, _ := e.a.TryDesktop(context.Background(), false); switched || reason != "you're active" {
 		t.Fatalf("TryDesktop = %v %q", switched, reason)
@@ -226,6 +227,47 @@ func TestDesktopThatQuitsLateIsReopened(t *testing.T) {
 	if switched, _, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil || e.dt.launches != 0 {
 		t.Fatalf("TryDesktop = %v %v, launches %d", switched, err, e.dt.launches)
 	}
+}
+
+// Only the wait for a quit is over once Desktop has quit. A step that fails after that is retried after its own backoff.
+func TestFailureAfterALateQuitBacksOff(t *testing.T) {
+	e := newSwitchEnv(t)
+	repair := e.breakRestoreB(t)
+	e.pendingB(t)
+	e.dt.quitErr = desktop.ErrQuitRefused
+	e.a.TryDesktop(context.Background(), false)
+	e.dt.running, e.dt.quitErr = false, nil
+	if switched, reason, _ := e.a.TryDesktop(context.Background(), false); switched || reason != "Claude Desktop's switch failed" {
+		t.Fatalf("TryDesktop = %v %q", switched, reason)
+	}
+	repair()
+	if switched, reason, _ := e.a.TryDesktop(context.Background(), false); switched || !strings.HasPrefix(reason, "retrying at ") {
+		t.Fatalf("no backoff after a failed restore: %v %q", switched, reason)
+	}
+	e.endBackoff()
+	if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
+	}
+	e.wantDesktopOn(t, keyB, 1)
+}
+
+// baton is told to stop (a logout, an update) while Desktop is still quitting. The next baton picks the switch up.
+func TestBatonStopsWhileDesktopQuits(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	ctx, stop := context.WithCancel(context.Background())
+	e.a.Desktop = &hookDesktop{fakeDesktop: e.dt, atQuit: stop}
+	if switched, _, err := e.a.TryDesktop(ctx, false); switched || err != nil {
+		t.Fatalf("TryDesktop = %v %v", switched, err)
+	}
+	if !e.dt.running || e.state(t).PendingDesktop == nil {
+		t.Fatalf("running %v, state %+v", e.dt.running, e.state(t))
+	}
+	e.dt.running = false // it was nearly done
+	if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("the next baton: %v %q %v", switched, reason, err)
+	}
+	e.wantDesktopOn(t, keyB, 1)
 }
 
 func TestDesktopNotRunningSwapsWithoutLaunch(t *testing.T) {
@@ -1250,12 +1292,12 @@ func (h *hookDesktop) Running() (bool, error) {
 	return h.fakeDesktop.Running()
 }
 
-func (h *hookDesktop) Quit(d time.Duration) error {
+func (h *hookDesktop) Quit(ctx context.Context, force bool) error {
 	if f := h.atQuit; f != nil {
 		h.atQuit = nil
 		f()
 	}
-	return h.fakeDesktop.Quit(d)
+	return h.fakeDesktop.Quit(ctx, force)
 }
 
 // A Desktop switch the user takes back while it is starting, or while Desktop quits, doesn't go through any more.

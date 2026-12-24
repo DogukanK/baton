@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/DogukanK/baton/internal/chats"
+	"github.com/DogukanK/baton/internal/desktop"
 	"github.com/DogukanK/baton/internal/keychain"
 	"github.com/DogukanK/baton/internal/paths"
 	"github.com/DogukanK/baton/internal/state"
@@ -68,10 +69,13 @@ type fakeDesktop struct {
 
 func (f *fakeDesktop) Running() (bool, error) { return f.running, f.runErr }
 func (f *fakeDesktop) Inside() (bool, error)  { return f.inside, nil }
-func (f *fakeDesktop) Quit(time.Duration) error {
+func (f *fakeDesktop) Quit(ctx context.Context, _ bool) error {
 	f.quits++
 	if f.quitErr != nil {
 		return f.quitErr
+	}
+	if ctx.Err() != nil {
+		return desktop.ErrQuitRefused
 	}
 	f.running = false
 	return nil

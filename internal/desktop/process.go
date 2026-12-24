@@ -15,9 +15,11 @@ import (
 var ErrQuitRefused = errors.New("Claude Desktop did not quit")
 
 type Process interface {
-	Running() (bool, error)           // error when pgrep itself fails; only its "no match" exit means not running
-	Inside() (bool, error)            // whether Desktop started this process: then quitting it ends this process too
-	Quit(timeout time.Duration) error // waits for exit, then 1 s more so cookies flush
+	Running() (bool, error) // error when pgrep itself fails; only its "no match" exit means not running
+	Inside() (bool, error)  // whether Desktop started this process: then quitting it ends this process too
+	// Quit asks Desktop to quit and waits until it has, then 1 s more so cookies flush. Desktop asks the user first when
+	// it still has work; force skips that question. Once ctx ends, because baton itself has to, it gives up after QuitGrace.
+	Quit(ctx context.Context, force bool) error
 	Launch() error
 	Activate() error
 }
@@ -28,7 +30,13 @@ type sysProcess struct {
 	sleep func(time.Duration)
 }
 
-const termAfter = 3 * time.Second // how long the AppleScript quit gets before SIGTERM
+const (
+	termAfter   = 3 * time.Second // how long the AppleScript quit gets before SIGTERM
+	quitTimeout = 2 * time.Minute // what Desktop finishes before it is gone can take it 100 s
+	// QuitGrace is how much longer a quit may take once baton has to end too. launchd gives it a minute for that and for
+	// the rest of the switch.
+	QuitGrace = 30 * time.Second
+)
 
 func SystemProcess() Process {
 	return sysProcess{
@@ -64,7 +72,7 @@ func (p sysProcess) pgrep(opts ...string) (bool, error) {
 	return false, fmt.Errorf("pgrep: %w", err)
 }
 
-func (p sysProcess) Quit(timeout time.Duration) error {
+func (p sysProcess) Quit(ctx context.Context, force bool) error {
 	running, err := p.Running()
 	if err != nil || !running {
 		return err // never send quit to an app that is not running
@@ -72,10 +80,10 @@ func (p sysProcess) Quit(timeout time.Duration) error {
 	// Desktop may answer the Apple Event with -128 (user canceled) when Code sessions are open; SIGTERM then quits it gracefully.
 	// osascript waits for Desktop's answer (a dialog) or for macOS's permission prompt, so it is cut off after termAfter.
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), min(termAfter, timeout))
-	osErr := p.run(ctx, "/usr/bin/osascript", "-e", `quit app "Claude"`)
+	ask, cancel := context.WithTimeout(context.Background(), termAfter)
+	osErr := p.run(ask, "/usr/bin/osascript", "-e", `quit app "Claude"`)
 	cancel()
-	termed := false
+	termed, limit := false, quitTimeout
 	for waited := time.Since(start).Truncate(time.Second); ; waited += time.Second {
 		if running, err = p.Running(); err != nil {
 			return err
@@ -84,12 +92,15 @@ func (p sysProcess) Quit(timeout time.Duration) error {
 			p.sleep(time.Second)
 			return nil
 		}
-		if !termed && (osErr != nil || waited >= termAfter) {
+		if force && !termed && (osErr != nil || waited >= termAfter) {
 			termed = true
 			// same exact-name, current-uid match as Running(): main process only, never helpers or other users; plain TERM, never KILL
 			p.run(context.Background(), "/usr/bin/pkill", "-TERM", "-a", "-U", strconv.Itoa(os.Getuid()), "-x", "Claude")
 		}
-		if waited >= timeout {
+		if ctx.Err() != nil {
+			limit = min(limit, waited+QuitGrace) // the first round after ctx ended counts: later ones only give more
+		}
+		if waited >= limit {
 			return ErrQuitRefused
 		}
 		p.sleep(time.Second)

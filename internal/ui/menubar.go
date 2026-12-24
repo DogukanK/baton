@@ -168,7 +168,7 @@ func (m *Menu) Refresh() {
 		systray.AddMenuItem(waiting, "").Disable()
 		m.on(systray.AddMenuItem("Switch Desktop now", ""), "switch Desktop now", func() error {
 			return m.a.Work(func() error {
-				_, _, err := m.a.TryDesktop(ctx, true)
+				_, _, err := m.a.TryDesktop(m.ctx, true) // m.ctx: Desktop gets less time to quit once baton has to
 				return err
 			})
 		})
@@ -309,7 +309,7 @@ func (m *Menu) switchTo(ctx context.Context, k state.AccountKey) error {
 		if m.ctx.Err() != nil { // baton quit meanwhile; the Desktop switch stays pending for the next start
 			return nil
 		}
-		_, _, err := m.a.TryDesktop(ctx, false)
+		_, _, err := m.a.TryDesktop(m.ctx, false)
 		return err
 	})
 }

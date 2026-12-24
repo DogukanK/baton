@@ -95,6 +95,7 @@ type State struct {
 	DesktopHalfRestored   bool        `json:"desktopHalfRestored,omitempty"` // a restore of Desktop's login began and didn't finish: never start Desktop on it
 	LastSwitch            time.Time   `json:"lastSwitch"`
 	DesktopBackoffUntil   time.Time   `json:"desktopBackoffUntil"`
+	QuitUnfinished        bool        `json:"quitUnfinished,omitempty"` // baton gave up waiting for Desktop to quit: that backoff ends once it has
 	AutoSwitch            bool        `json:"autoSwitch"`
 	NotifiedAllExhausted  bool        `json:"notifiedAllExhausted"`
 	DesktopDisabled       bool        `json:"desktopDisabled"`
@@ -126,7 +127,7 @@ type Settings struct {
 // ClearPending drops the pending Desktop switch and everything that times it.
 func (st *State) ClearPending() {
 	st.PendingDesktop, st.PendingReason, st.PendingSince, st.PostponedUntil, st.PendingManual = nil, "", time.Time{}, time.Time{}, false
-	st.NoticeSince = time.Time{}
+	st.NoticeSince, st.QuitUnfinished = time.Time{}, false
 }
 
 // settingsFile stores durations as readable strings like "5m0s".

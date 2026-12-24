@@ -21,8 +21,7 @@ import (
 )
 
 const (
-	desktopQuitTimeout = 30 * time.Second
-	desktopBackoff     = 10 * time.Minute
+	desktopBackoff = 10 * time.Minute
 	// DesktopPostpone is how long the menu's Postpone holds a Desktop switch back.
 	DesktopPostpone   = 30 * time.Minute
 	foreignDesktopMsg = "Desktop is signed in to an account baton doesn't manage. Log in to Claude Code with that account too, then run baton add."
@@ -423,7 +422,9 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		if why := a.DesktopUntested(); why != "" && !st.DesktopHalfRestored { // a half-restored login itself makes checks warn
 			return wait(why, nil)
 		}
-		if ahead(st.DesktopBackoffUntil, time.Now(), desktopBackoff) { // also while Desktop is quit, so a failing step isn't retried every tick
+		// The backoff holds while Desktop is quit too, so a failing step isn't retried every tick. But a Desktop that only
+		// took longer to quit is ready now, and closed until the switch is done.
+		if ahead(st.DesktopBackoffUntil, time.Now(), desktopBackoff) && !a.quitLate(st) {
 			return wait("retrying at "+st.DesktopBackoffUntil.Local().Format("15:04"), nil)
 		}
 	}
@@ -510,17 +511,17 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 			return false, changedMeanwhile, nil
 		}
 		a.notify("Switching Claude Desktop to " + a.displayName(target))
-		if err := a.Desktop.Quit(desktopQuitTimeout); err != nil {
+		if err := a.Desktop.Quit(ctx, true); err != nil {
 			// back off on any failure, so a daemon poll doesn't re-announce the switch every minute
 			until := time.Now().Add(desktopBackoff)
 			at := until.Local().Format("15:04")
 			serr := a.updateState(func(s *state.State) {
-				s.DesktopBackoffUntil = until
+				s.DesktopBackoffUntil, s.QuitUnfinished = until, true
 				if s.PendingDesktop != nil && *s.PendingDesktop == target {
 					s.PendingReason = "retrying at " + at
 				}
 			})
-			a.notify("Claude Desktop didn't quit. Will retry at " + at + ".")
+			a.notify("Claude Desktop didn't quit. The switch goes on once it has, and baton asks it again at " + at + ".")
 			if errors.Is(err, desktop.ErrQuitRefused) {
 				err = nil // expected outcome (a dialog is open), not a failure
 			}
@@ -541,7 +542,9 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	// abort ends a try before Desktop's files are touched. It backs off, so a step that keeps failing doesn't quit and
 	// reopen Desktop on every tick.
 	abort := func(reason string, err error) (bool, string, error) {
-		serr := a.updateState(func(s *state.State) { s.DesktopBackoffUntil = time.Now().Add(desktopBackoff) })
+		serr := a.updateState(func(s *state.State) {
+			s.DesktopBackoffUntil, s.QuitUnfinished = time.Now().Add(desktopBackoff), false
+		})
 		return wait(reason, errors.Join(err, serr, relaunch()))
 	}
 	if err != nil {
@@ -581,7 +584,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		if _, err = desktop.Restore(target.AccountUUID); err != nil {
 			// Desktop stays quit, never relaunched half-restored; the next try waits out a backoff
 			serr := a.updateState(func(s *state.State) {
-				s.DesktopBackoffUntil = time.Now().Add(desktopBackoff)
+				s.DesktopBackoffUntil, s.QuitUnfinished = time.Now().Add(desktopBackoff), false
 				s.DesktopHalfRestored = halfRestored() // Restore can also refuse before it changes anything
 			})
 			a.notify("Claude Desktop's switch failed. baton will retry.")
@@ -596,6 +599,15 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		a.OfferHandoff(*prev)
 	}
 	return true, "", err
+}
+
+// quitLate reports whether Desktop, which didn't quit in time when a switch asked it to, has quit since.
+func (a *App) quitLate(st state.State) bool {
+	if !st.QuitUnfinished {
+		return false
+	}
+	running, err := a.Desktop.Running()
+	return err == nil && !running
 }
 
 // leaveToDaemon answers TryDesktop when Desktop would have to quit, but started this baton itself (`baton switch` in a

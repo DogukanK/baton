@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/DogukanK/baton/internal/codeauth"
+	"github.com/DogukanK/baton/internal/desktop"
 	"github.com/DogukanK/baton/internal/oauth"
 	"github.com/DogukanK/baton/internal/paths"
 )
@@ -146,8 +147,8 @@ func TestPurgeWaitsForTheDaemon(t *testing.T) {
 
 // Everything that waits for launchd to end baton must wait longer than launchd does, and launchd longer than a switch.
 func TestWaitsOutlastTheExitTimeout(t *testing.T) {
-	if purgeWait <= exitTimeout || exitTimeout < 2*desktopQuitTimeout {
-		t.Fatalf("purge waits %v, launchd %v, Desktop's quit %v", purgeWait, exitTimeout, desktopQuitTimeout)
+	if purgeWait <= exitTimeout || exitTimeout < 2*desktop.QuitGrace {
+		t.Fatalf("purge waits %v, launchd %v, Desktop's quit %v", purgeWait, exitTimeout, desktop.QuitGrace)
 	}
 	for _, p := range []string{"../../install.sh", "../../scripts/install.sh"} {
 		m := regexp.MustCompile(`for _ in \{1\.\.(\d+)\}; do\n\t+launchctl print "\$domain/dev\.baton" [^\n]*\n\t+sleep 0\.2\n`).FindStringSubmatch(readFile(t, p))

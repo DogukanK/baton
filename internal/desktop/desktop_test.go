@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/DogukanK/baton/internal/fsx"
@@ -383,8 +384,9 @@ func (f *fakeRunner) proc() sysProcess {
 }
 
 func TestQuitWaitsThenFlushes(t *testing.T) {
+	ctx := context.Background()
 	f := &fakeRunner{alive: 4} // one pre-check, then 3 polls while alive
-	if err := f.proc().Quit(30 * time.Second); err != nil {
+	if err := f.proc().Quit(ctx, true); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(f.calls[1], `quit app "Claude"`) {
@@ -394,26 +396,49 @@ func TestQuitWaitsThenFlushes(t *testing.T) {
 		t.Fatalf("slept %v", f.slept)
 	}
 
+	// what Desktop finishes before it is gone can take it 100 s
 	f = &fakeRunner{alive: 1000}
-	if err := f.proc().Quit(5 * time.Second); !errors.Is(err, ErrQuitRefused) {
+	if err := f.proc().Quit(ctx, true); !errors.Is(err, ErrQuitRefused) {
 		t.Fatalf("err = %v", err)
 	}
-	if f.slept != 5*time.Second {
+	if f.slept != 2*time.Minute {
 		t.Fatalf("slept %v on refusal", f.slept)
 	}
 
 	// exits right at the deadline: the final check must see it
-	f = &fakeRunner{alive: 1 + 5}
-	if err := f.proc().Quit(5 * time.Second); err != nil {
+	f = &fakeRunner{alive: 1 + 120}
+	if err := f.proc().Quit(ctx, true); err != nil {
 		t.Fatalf("exit at deadline: %v", err)
 	}
-	if f.slept != 6*time.Second {
+	if f.slept != 121*time.Second {
 		t.Fatalf("slept %v", f.slept)
 	}
 
 	f = &fakeRunner{}
-	if err := f.proc().Quit(5 * time.Second); err != nil || len(f.calls) != 1 || f.slept != 0 {
+	if err := f.proc().Quit(ctx, true); err != nil || len(f.calls) != 1 || f.slept != 0 {
 		t.Fatalf("not running: err=%v calls=%v slept=%v", err, f.calls, f.slept)
+	}
+}
+
+// launchd kills a baton that was told to stop after a minute, and the switch still has to be finished by then.
+func TestQuitGivesUpSoonerWhenBatonHasToEnd(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	f := &fakeRunner{alive: 1000}
+	p := f.proc()
+	p.sleep = func(d time.Duration) {
+		if f.slept += d; f.slept == 45*time.Second {
+			cancel()
+		}
+	}
+	if err := p.Quit(ctx, true); !errors.Is(err, ErrQuitRefused) {
+		t.Fatalf("err = %v", err)
+	}
+	if f.slept != 75*time.Second {
+		t.Fatalf("slept %v, want 30 s more than the 45 before baton had to end", f.slept)
+	}
+	f = &fakeRunner{alive: 1000} // told to stop just before the quit
+	if err := f.proc().Quit(ctx, true); !errors.Is(err, ErrQuitRefused) || f.slept != 30*time.Second {
+		t.Fatalf("err = %v, slept %v", err, f.slept)
 	}
 }
 
@@ -435,7 +460,7 @@ func TestQuitSendsTermWhenAppleScriptFails(t *testing.T) {
 		},
 		sleep: func(time.Duration) {},
 	}
-	if err := p.Quit(10 * time.Second); err != nil {
+	if err := p.Quit(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
 	want := "/usr/bin/pkill -TERM -a -U " + strconv.Itoa(os.Getuid()) + " -x Claude"
@@ -446,7 +471,7 @@ func TestQuitSendsTermWhenAppleScriptFails(t *testing.T) {
 
 func TestQuitSendsTermAfterGracePeriod(t *testing.T) {
 	f := &fakeRunner{alive: 1000}
-	f.proc().Quit(10 * time.Second)
+	f.proc().Quit(context.Background(), true)
 	n := 0
 	for _, c := range f.calls {
 		if strings.Contains(c, "pkill -TERM") {
@@ -458,38 +483,62 @@ func TestQuitSendsTermAfterGracePeriod(t *testing.T) {
 	}
 }
 
+// Without force Desktop decides: it asks the user when something is running, and SIGTERM would skip that question.
+func TestQuitWithoutForceOnlyAsks(t *testing.T) {
+	for name, script := range map[string]error{"asked": nil, "answered with an error": exitErr(1)} {
+		f := &fakeRunner{alive: 1000}
+		p := f.proc()
+		run := p.run
+		p.run = func(ctx context.Context, name string, args ...string) error {
+			if err := run(ctx, name, args...); err != nil || !strings.HasSuffix(name, "osascript") {
+				return err
+			}
+			return script
+		}
+		if err := p.Quit(context.Background(), false); !errors.Is(err, ErrQuitRefused) || f.slept != 2*time.Minute {
+			t.Errorf("%s: err = %v after %v", name, err, f.slept)
+		}
+		if slices.ContainsFunc(f.calls, func(c string) bool { return strings.Contains(c, "pkill") }) {
+			t.Errorf("%s: SIGTERM sent", name)
+		}
+	}
+	f := &fakeRunner{alive: 20} // it quits by itself: nothing was running, or the user said yes
+	if err := f.proc().Quit(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // osascript blocks while Desktop shows a dialog or macOS asks for permission: that time counts too, and SIGTERM
 // still goes out.
 func TestQuitDoesNotWaitForAStuckAppleScript(t *testing.T) {
-	termed := false
-	p := sysProcess{
-		run: func(ctx context.Context, name string, args ...string) error {
-			switch {
-			case strings.HasSuffix(name, "osascript"):
-				select {
-				case <-ctx.Done():
+	synctest.Test(t, func(t *testing.T) {
+		var termed time.Duration
+		start := time.Now()
+		p := sysProcess{
+			run: func(ctx context.Context, name string, args ...string) error {
+				switch {
+				case strings.HasSuffix(name, "osascript"):
+					<-ctx.Done()
 					return ctx.Err()
-				case <-time.After(10 * time.Second):
+				case strings.HasSuffix(name, "pkill"):
+					termed = time.Since(start)
 				}
-			case strings.HasSuffix(name, "pkill"):
-				termed = true
-			}
-			return nil
-		},
-		sleep: func(time.Duration) {},
-	}
-	start := time.Now()
-	if err := p.Quit(time.Second); !errors.Is(err, ErrQuitRefused) {
-		t.Fatalf("err = %v", err)
-	}
-	if d := time.Since(start); d > 5*time.Second || !termed {
-		t.Fatalf("Quit(1s) took %v, SIGTERM sent: %v", d, termed)
-	}
+				return nil
+			},
+			sleep: time.Sleep,
+		}
+		if err := p.Quit(t.Context(), true); !errors.Is(err, ErrQuitRefused) {
+			t.Fatalf("err = %v", err)
+		}
+		if d := time.Since(start); d != 2*time.Minute || termed != 3*time.Second {
+			t.Fatalf("Quit took %v, SIGTERM after %v", d, termed)
+		}
+	})
 }
 
 func TestQuitNoTermWhenAppleScriptWorks(t *testing.T) {
 	f := &fakeRunner{alive: 3} // pre-check + 2 polls, gone before the 3 s grace ends
-	if err := f.proc().Quit(30 * time.Second); err != nil {
+	if err := f.proc().Quit(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range f.calls {
@@ -505,11 +554,11 @@ func TestRunningErrorIsNotSuccess(t *testing.T) {
 	if running, err := f.proc().Running(); err == nil || running {
 		t.Fatalf("pgrep failure: running=%v err=%v", running, err)
 	}
-	if err := f.proc().Quit(5 * time.Second); !errors.Is(err, boom) {
+	if err := f.proc().Quit(context.Background(), true); !errors.Is(err, boom) {
 		t.Fatalf("Quit before: err = %v", err)
 	}
 	f = &fakeRunner{alive: 2, fail: errors.New("pgrep missing")} // fails mid-poll
-	if err := f.proc().Quit(5 * time.Second); err == nil || errors.Is(err, ErrQuitRefused) {
+	if err := f.proc().Quit(context.Background(), true); err == nil || errors.Is(err, ErrQuitRefused) {
 		t.Fatalf("Quit mid-poll: err = %v", err)
 	}
 }
