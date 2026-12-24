@@ -77,6 +77,9 @@ func (a *App) saveConfig(c state.Config) error {
 		return err
 	}
 	st.AutoSwitch = c.AutoSwitch
+	if c.Desktop == state.DesktopOff && staysOff(st) { // now, not with the next tick: the menu would still offer it
+		st.ClearPending()
+	}
 	return errors.Join(a.Store.SaveSettings(c.Settings), a.Store.SaveState(st))
 }
 

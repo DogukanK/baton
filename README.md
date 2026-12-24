@@ -167,7 +167,7 @@ Rest the pointer on a setting in the menu to read what it does. Where the menu o
 | **Room the next account needs**: how many points below the switch point it has to be, so baton doesn't bounce between two nearly full accounts | `margin` | 10 |
 | **Pause between switches** | `cooldown` | 5m |
 | **Stay if there is room again within**: Claude waits at a limit and goes on after the reset, and a switch would end that wait | `stay` | 15m |
-| **Look every**: how often baton looks whether there is something to do | `poll` | 1m |
+| **Look whether to switch every**. Longer than 3 minutes would be too late for [auto-continue](#auto-continue-optional) in a terminal | `poll` | 1m |
 | **Read each account's usage every**. With a longer time baton notices later. 3 minutes is the least: asked more often, the usage endpoint stops answering for an hour | `refresh` | 3m |
 </details>
 

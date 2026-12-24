@@ -336,6 +336,10 @@ func (a *App) leavesDesktop() bool {
 	return err == nil && set.Desktop == state.DesktopOff
 }
 
+// staysOff reports whether the pending Desktop switch goes away when baton is to leave Desktop alone. One the user asked for
+// by name doesn't, nor one that puts back a login.
+func staysOff(st state.State) bool { return !st.PendingAsked && !st.DesktopHalfRestored }
+
 // TryDesktop moves Claude Desktop to the pending account if the restart rule allows it now (force skips the rule,
 // the backoff, the notice, a postpone and the version gate). Desktop's files are only touched while it is quit,
 // and it is never relaunched half-restored. While a doctor check pauses Desktop switching, the reason says so
@@ -385,9 +389,9 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	if st, err = a.checkHalfRestored(st); err != nil {
 		return false, "", err
 	}
-	if !force && !st.PendingAsked && !st.DesktopHalfRestored && st.PendingDesktop != nil && a.leavesDesktop() {
+	if !force && st.PendingDesktop != nil && staysOff(st) && a.leavesDesktop() {
 		if err := a.updateState(func(s *state.State) {
-			if !s.PendingAsked { // still
+			if staysOff(*s) { // still
 				s.ClearPending()
 			}
 			st = *s

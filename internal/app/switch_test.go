@@ -1384,12 +1384,12 @@ func TestAnswerIsWaitedForWhileThereIsRoom(t *testing.T) {
 // nearLimit leaves Desktop's account at the switch point with an automatic switch to B waiting, and nothing going on.
 func (e *switchEnv) nearLimit(t *testing.T) {
 	t.Helper()
+	e.set(t, "notice", "2m")
 	e.autoSwitch(t)
 	e.autoPendingB(t)
 	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 97, ResetsAt: hour().Add(time.Hour)}},
 		keyB: {FiveHour: &state.Window{Pct: 20}}})
 	e.chat(t, "1", "idle", 10*time.Minute)
-	e.set(t, "notice", "2m")
 	e.notes = nil
 }
 

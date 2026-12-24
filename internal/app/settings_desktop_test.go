@@ -48,13 +48,25 @@ func TestDesktopIsLeftAlone(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// also when a switch was waiting already
+	// also when a switch was waiting already: the menu, which is built anew after the click, shows none any more
 	e.dt.running = true
-	e.set(t, "desktop", "auto")
 	e.set(t, "notice", "5m")
+	for _, asked := range []bool{false, true} { // asked: by name, and Desktop is still to quit
+		e.set(t, "desktop", "auto")
+		e.pendingB(t)
+		e.wantTry(t, "switching at ")
+		e.a.updateState(func(s *state.State) { s.PendingAsked = asked })
+		if e.set(t, "desktop", "off"); (e.state(t).PendingDesktop != nil) != asked {
+			t.Fatalf("asked %v: state %+v", asked, e.state(t))
+		}
+		e.a.updateState(func(s *state.State) { s.ClearPending() })
+	}
+	if err := os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte(`{"desktop": "auto", "desktopNotice": "5m"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	e.pendingB(t)
 	e.wantTry(t, "switching at ")
-	e.set(t, "desktop", "off")
+	os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte(`{"desktop": "off"}`), 0o600) // by hand: the next tick sees to it
 	if e.wantTry(t, ""); e.state(t).PendingDesktop != nil {
 		t.Fatalf("state %+v", e.state(t))
 	}
@@ -112,8 +124,8 @@ func TestDesktopLeftAloneIsPutRightFirst(t *testing.T) {
 func TestSwitchNowIsRememberedWhenDesktopRefuses(t *testing.T) {
 	for _, mode := range []string{"auto", "ask", "off"} {
 		e := newSwitchEnv(t)
-		e.nearLimit(t) // baton's own switch, which has time until the account is full
 		e.set(t, "desktop", mode)
+		e.nearLimit(t) // baton's own switch, which has time until the account is full
 		e.dt.quitErr = desktop.ErrQuitRefused
 		if switched, reason, err := e.a.TryDesktop(context.Background(), true); switched || err != nil || !strings.HasPrefix(reason, "retrying at ") {
 			t.Fatalf("%s: %v %q %v", mode, switched, reason, err)
