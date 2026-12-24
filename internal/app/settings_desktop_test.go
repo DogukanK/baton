@@ -162,6 +162,34 @@ func TestSwitchNowIsRememberedWhenDesktopRefuses(t *testing.T) {
 	}
 }
 
+// While Desktop switching is paused the user asks for the switch that waits since before. When the pause ends that is what
+// they asked for, not baton's own: it waits for no limit, no yes and no postponement.
+func TestSwitchNowOutlastsAPause(t *testing.T) {
+	for _, mode := range []string{"auto", "ask", "off"} {
+		e := newSwitchEnv(t)
+		e.set(t, "desktop", mode)
+		e.nearLimit(t)
+		e.a.updateState(func(s *state.State) { s.PostponedUntil = time.Now().Add(time.Hour) })
+		os.WriteFile(filepath.Join(paths.DesktopDir(), "config.json"), []byte(`{"oauth:tokenCache":"enc"}`), 0o600)
+		if e.try(t); !e.state(t).DesktopDisabled {
+			t.Fatal("not paused")
+		}
+		if err := e.a.SwitchNow(context.Background(), keyB); err != nil {
+			t.Fatal(err)
+		}
+		if switched, _, err := e.a.TryDesktop(context.Background(), true); switched || err == nil {
+			t.Fatalf("%s: switched %v, err %v", mode, switched, err)
+		}
+		e.desktopLogin(t, acctA) // readable again
+		e.try(t)                 // that can be hours later, so they are told first
+		e.a.updateState(func(s *state.State) { s.NoticeSince = s.NoticeSince.Add(-2 * time.Minute) })
+		if switched, reason := e.try(t); !switched {
+			t.Fatalf("%s: %q, notes %q", mode, reason, e.notes)
+		}
+		e.wantDesktopOn(t, keyB, 1)
+	}
+}
+
 // Typed in Desktop's Code tab, or while another switch runs, it is left to the daemon, which has to know it was asked for.
 func TestSwitchNowIsLeftToTheDaemon(t *testing.T) {
 	defer func(d time.Duration) { desktopLockWait = d }(desktopLockWait)

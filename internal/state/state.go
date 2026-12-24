@@ -139,6 +139,11 @@ func (st State) DesktopSignedOut(uuid string) bool {
 	return st.LoginCheck != nil && st.LoginCheck.SignedOut && st.LoginCheck.To.AccountUUID == uuid
 }
 
+// WantNow marks the pending Desktop switch as one the user wants now: it waits for no limit, no yes and no postponement.
+func (st *State) WantNow() {
+	st.PendingManual, st.PendingAsked, st.NoticeAsks, st.PostponedUntil = true, true, false, time.Time{}
+}
+
 // ClearPending drops the pending Desktop switch and everything that times it.
 func (st *State) ClearPending() {
 	st.PendingDesktop, st.PendingReason, st.PendingSince, st.PostponedUntil, st.PendingManual = nil, "", time.Time{}, time.Time{}, false

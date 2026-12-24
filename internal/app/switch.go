@@ -196,7 +196,7 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 	}
 	desktopFollows(&st, accts, target, auto != nil)
 	if now && st.PendingDesktop != nil {
-		st.PendingAsked = true
+		st.WantNow()
 	}
 	return a.Store.SaveState(st)
 }
@@ -887,11 +887,12 @@ func (a *App) ifPending(target state.AccountKey, f func(s *state.State)) (still 
 	return still, err
 }
 
-// askedFor records that the user wants the pending switch to target now, for the tries after this one: from then on it
-// waits for no limit, no yes and no postponement. reason is why this try can't make it, if that is known already.
+// askedFor records that the user wants the pending switch to target now, for the tries after this one. reason is why this
+// try can't make it, if that is known already.
 func (a *App) askedFor(target state.AccountKey, reason string) (still bool, err error) {
 	return a.ifPending(target, func(s *state.State) {
-		s.PendingManual, s.PendingAsked, s.NoticeAsks, s.PostponedUntil, s.PendingReason = true, true, false, time.Time{}, reason
+		s.WantNow()
+		s.PendingReason = reason
 	})
 }
 
