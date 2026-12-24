@@ -103,7 +103,12 @@ func usageErr(hint string) error { return fmt.Errorf("%s: %w", hint, errUsage) }
 
 // configCmd shows the settings, or shows or changes the one in rest. With --json it always prints them all.
 func configCmd(a *app.App, rest []string, jsonOut bool) error {
-	text := func(c state.Config) string { return app.ConfigText(c) }
+	text := func(c state.Config) string {
+		if names := a.Store.UnknownSettings(); len(names) > 0 {
+			return app.ConfigText(c) + "\nNothing reads this in settings.json: " + strings.Join(names, ", ") + "\n"
+		}
+		return app.ConfigText(c)
+	}
 	if len(rest) == 1 && rest[0] == "reset" {
 		if err := a.ResetConfig(); err != nil {
 			return err

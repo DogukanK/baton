@@ -41,6 +41,7 @@ type Env struct {
 	BinDirs                []string                // where the baton command is linked, for a bare `baton` off PATH
 	AutoContinue           bool                    // auto-continue is on, so the `--resume` hook is expected
 	SettingsErr            error                   // why baton can't read its settings.json
+	UnknownSettings        []string                // the names in it that nothing reads
 }
 
 func (env Env) live() (codeauth.Live, error) {
@@ -64,6 +65,9 @@ func Run(env Env) []Check {
 func settings(env Env) Check {
 	if env.SettingsErr != nil {
 		return Check{Name: "Settings", Detail: env.SettingsErr.Error() + ". baton does nothing by itself until this is fixed"}
+	}
+	if len(env.UnknownSettings) > 0 {
+		return Check{Name: "Settings", Warn: true, Detail: "nothing reads this in settings.json: " + strings.Join(env.UnknownSettings, ", ")}
 	}
 	return Check{Name: "Settings", OK: true}
 }

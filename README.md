@@ -214,7 +214,9 @@ Rest the pointer on a setting in the menu to read what it does. Where the menu o
 | **Install automatically** | `autoupdate` | off |
 </details>
 
-Times are written like `90s`, `5m` or `1h30m`, and most waits can be `off`. The settings are saved in `~/.baton/settings.json`. If you edit it by hand and make a mistake, baton does nothing by itself until it is fixed, and says so in the menu.
+Times are written like `90s`, `5m` or `1h30m`, and most waits can be `off`.
+
+The settings are saved in `~/.baton/settings.json`, except for auto-switch and **Keep open sessions going**, which is a setting of Claude Code's own. You can edit the file by hand. If baton can't read a value, it does nothing by itself until that is fixed, and says so in the menu. A name it doesn't know has no effect, and baton tells you.
 
 ### Accounts
 

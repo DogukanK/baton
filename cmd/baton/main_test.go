@@ -90,13 +90,21 @@ func TestConfigCommand(t *testing.T) {
 			t.Errorf("baton %s printed\n%s\nwant\n%s", c.args, got, c.want)
 		}
 	}
-	// what a reset leaves is said
+	// what a reset leaves is said, and so is what baton can't do anything with
 	os.MkdirAll(paths.ClaudeHome(), 0o700)
 	os.WriteFile(filepath.Join(paths.ClaudeHome(), "settings.json"), []byte(`{"env":{"`+doctor.AccountDialogEnv+`":"1"}}`), 0o600)
 	if got, want := printed(t, false, "config", "reset"), "Every setting is back to its default, except sessions: you turned that on in Claude Code's settings yourself.\n"; got != want {
 		t.Errorf("reset printed %q, want %q", got, want)
 	}
 	os.Remove(filepath.Join(paths.ClaudeHome(), "settings.json"))
+	const note = "\nNothing reads this in settings.json: dekstop, foo\n"
+	if got := printed(t, false, "config"); strings.Contains(got, "Nothing reads") {
+		t.Errorf("nothing is wrong, but it says\n%s", got)
+	}
+	os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte(`{"foo": 1, "dekstop": "off"}`), 0o600)
+	if got := printed(t, false, "config"); !strings.HasSuffix(got, note) {
+		t.Errorf("no %q in\n%s", note, got)
+	}
 	for _, args := range []string{"config", "config threshold", "config threshold 80"} { // for a script it is always all of them
 		var got map[string]any
 		if err := json.Unmarshal([]byte(printed(t, true, strings.Fields(args)...)), &got); err != nil || len(got) != len(state.AllSettings) {

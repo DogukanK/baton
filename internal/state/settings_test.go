@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -66,6 +67,53 @@ func TestSettingsByHand(t *testing.T) {
 	}
 }
 
+// Capitals never mattered in it, and someone who knows a setting from `baton config` uses the name it has there.
+func TestSettingNamesByHand(t *testing.T) {
+	got, err := settingsFrom(t, `{"ThresholdPct": 80, "strategY": "order", "quiet": "off", "Notice": "5m"}`)
+	want := DefaultConfig().Settings
+	want.ThresholdPct, want.Strategy, want.Quiet, want.DesktopNotice = 80, StrategyOrder, 0, 5*time.Minute
+	if err != nil || got != want {
+		t.Fatalf("got %+v, err %v, want %+v", got, err, want)
+	}
+	for json, want := range map[string]string{ // which of them is meant, nobody knows
+		`{"quietFor": "5m", "quiet": "off"}`:        "quiet and quietFor are the same setting",
+		`{"desktop": "auto", "Desktop": "off"}`:     "Desktop and desktop are the same setting",
+		`{"quiet": "off", "quietFor": "off"}`:       "quiet and quietFor are the same setting",
+		`{"quietFor": "of", "quiet": "off"}`:        "quiet and quietFor are the same setting",
+		`{"desktop": "of", "x": 1, "quiet": "off"}`: `desktop: "of" is not auto, ask or off`,
+		`{"menubar": "big"}`:                        `menubar: "big" is not account, both, usage or icon`, // named as in the file
+	} {
+		if got, err := settingsFrom(t, json); err == nil || err.Error() != "settings.json: "+want || got != DefaultConfig().Settings {
+			t.Errorf("%s: %+v, err %v, want %s", json, got, err, want)
+		}
+	}
+}
+
+// A name nothing reads is no mistake that stops baton, since a newer version may have written it. But the user has to know.
+func TestUnknownSettings(t *testing.T) {
+	s := open(t)
+	for json, want := range map[string][]string{
+		`{"dekstop": "off", "autoswitch": "off", "desktop": "ask", "x": {"y": 1}}`: {"autoswitch", "dekstop", "x"}, // auto-switch isn't in this file
+		`{"thresholdPct": 80, "quiet": "off", "keepSessions": true}`:               nil,                            // the last one is from baton 0.3.0
+		`{"dekstop": "off", "desktop": "of"}`:                                      nil,                            // first the mistake
+	} {
+		os.WriteFile(filepath.Join(s.dir, "settings.json"), []byte(json), 0o600)
+		if got := s.UnknownSettings(); !slices.Equal(got, want) {
+			t.Errorf("%s: %q, want %q", json, got, want)
+		}
+	}
+	os.Remove(filepath.Join(s.dir, "settings.json"))
+	if got := s.UnknownSettings(); got != nil {
+		t.Errorf("without a file: %q", got)
+	}
+	if err := s.SaveSettings(DefaultConfig().Settings); err != nil || s.UnknownSettings() != nil {
+		t.Errorf("what baton writes: %q, err %v", s.UnknownSettings(), err)
+	}
+	if got, err := settingsFrom(t, `{"dekstop": "off", "desktop": "ask"}`); err != nil || got.Desktop != DesktopAsk {
+		t.Errorf("the rest doesn't count: %+v, err %v", got, err)
+	}
+}
+
 // A number or a time out of range counts as the nearest one in it.
 func TestSettingsOutOfRange(t *testing.T) {
 	got, err := settingsFrom(t, `{"thresholdPct": 0, "hysteresisPct": -5, "pollEvery": "1s", "readEvery": "1m0s", "cooldown": "0s", "inputIdle": "90 days"}`)
@@ -119,6 +167,11 @@ func TestEverySettingIsListed(t *testing.T) {
 			t.Errorf("%s: key %q is taken", x.Name, x.key)
 		}
 		names[x.Name], keys[x.key] = true, true
+		for _, y := range AllSettings { // both can stand in settings.json
+			if y.Name != x.Name && strings.EqualFold(y.Name, x.key) {
+				t.Errorf("%s is the key of %s", y.Name, x.Name)
+			}
+		}
 		if x.Label == "" || x.Help == "" {
 			t.Errorf("%s has no label or no help", x.Name)
 		}

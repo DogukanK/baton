@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
 	"regexp"
@@ -257,21 +258,49 @@ func (x Setting) Open() bool { return len(x.Offer) > 0 }
 
 // Settings reads settings.json. What isn't in it is at its default. With an error every setting is.
 func (s *Store) Settings() (Settings, error) {
-	c := DefaultConfig()
+	set, _, err := s.settings()
+	return set, err
+}
+
+// UnknownSettings are the names in settings.json that nothing reads. They are no error: another version of baton may have
+// put them there.
+func (s *Store) UnknownSettings() []string {
+	_, unknown, _ := s.settings()
+	return unknown
+}
+
+// settings is Settings and UnknownSettings. Someone who edits the file can use a setting's name in `baton config` too, and
+// capitals don't matter.
+func (s *Store) settings() (set Settings, unknown []string, err error) {
+	c, as := DefaultConfig(), map[string]string{}
 	var file map[string]json.RawMessage
 	if err := s.load("settings.json", &file); err != nil {
-		return c.Settings, err
+		return c.Settings, nil, err
 	}
-	for _, x := range AllSettings {
-		b, there := file[x.key]
-		if !there || x.key == "" {
+	for _, name := range slices.Sorted(maps.Keys(file)) {
+		i := slices.IndexFunc(AllSettings, func(x Setting) bool {
+			return x.key != "" && (strings.EqualFold(name, x.key) || strings.EqualFold(name, x.Name))
+		})
+		if i < 0 {
+			if name != "keepSessions" { // baton 0.3.0 had it here; now it is in Claude Code's settings alone
+				unknown = append(unknown, name)
+			}
 			continue
 		}
-		if err := x.load(&c, b); err != nil {
-			return DefaultConfig().Settings, fmt.Errorf("settings.json: %s: %w", x.key, err)
+		x := AllSettings[i]
+		err := x.load(&c, file[name])
+		if err != nil {
+			err = fmt.Errorf("%s: %w", name, err)
 		}
+		if as[x.Name] != "" {
+			err = fmt.Errorf("%s and %s are the same setting", as[x.Name], name)
+		}
+		if err != nil {
+			return DefaultConfig().Settings, nil, fmt.Errorf("settings.json: %w", err)
+		}
+		as[x.Name] = name
 	}
-	return c.Settings, nil
+	return c.Settings, unknown, nil
 }
 
 // load sets x to what settings.json has for it: what Set takes, or what SaveSettings writes. A number or a time out of

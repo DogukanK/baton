@@ -171,17 +171,13 @@ func TestAMistakeInTheSettingsIsTold(t *testing.T) {
 		t.Errorf("opened %q, err %v", opened, err)
 	}
 
-	check := func() doctor.Check {
-		all := doctor.Run(e.a.DoctorEnv())
-		return all[slices.IndexFunc(all, func(c doctor.Check) bool { return c.Name == "Settings" })]
-	}
-	if c := check(); c.OK || c.Warn || !strings.HasPrefix(c.Detail, "settings.json: cooldown: 5 is not") {
+	if c := e.settingsCheck(); c.OK || c.Warn || !strings.HasPrefix(c.Detail, "settings.json: cooldown: 5 is not") {
 		t.Errorf("doctor: %+v", c)
 	}
 
 	e.notes = nil
 	os.Remove(filepath.Join(paths.Home(), "settings.json"))
-	if c := check(); !c.OK {
+	if c := e.settingsCheck(); !c.OK {
 		t.Errorf("doctor: %+v", c)
 	}
 	e.skew += 3 * time.Minute
@@ -191,6 +187,33 @@ func TestAMistakeInTheSettingsIsTold(t *testing.T) {
 	mistake(`{"cooldown": 5}`)
 	if countOf(e.notes, second) != 1 {
 		t.Errorf("made again: %q", e.notes)
+	}
+}
+
+// settingsCheck is what baton doctor says about settings.json.
+func (e *env) settingsCheck() doctor.Check {
+	all := doctor.Run(e.a.DoctorEnv())
+	return all[slices.IndexFunc(all, func(c doctor.Check) bool { return c.Name == "Settings" })]
+}
+
+// A name nothing reads doesn't stop baton, but what the user meant with it doesn't happen. So they hear of it, once.
+func TestAnUnknownSettingIsTold(t *testing.T) {
+	e := newSwitchEnv(t)
+	(&fakeAPI{usage: map[string]int{"at-" + acctA: 97, "at-B": 10}}).serve(t, e)
+	e.autoSwitch(t)
+	os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte(`{"notifications": "important", "tresholdPct": 99, "foo": 1}`), 0o600)
+	for range 3 {
+		e.a.notified = nil
+		e.skew += 3 * time.Minute
+		if err := e.a.Tick(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if want := "Nothing reads this in settings.json: foo, tresholdPct. baton config shows every setting."; countOf(e.notes, want) != 1 || *e.state(t).ActiveCode != keyB {
+		t.Errorf("Claude Code on %v, notes %q, want %q", *e.state(t).ActiveCode, e.notes, want)
+	}
+	if c := e.settingsCheck(); c.OK || !c.Warn || c.Detail != "nothing reads this in settings.json: foo, tresholdPct" {
+		t.Errorf("doctor: %+v", c)
 	}
 }
 

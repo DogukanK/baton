@@ -87,7 +87,7 @@ func (a *App) bootout(label, plist string) error {
 func (a *App) DoctorEnv() doctor.Env {
 	exe, _ := os.Executable()
 	set, err := a.Store.Settings()
-	return doctor.Env{SettingsErr: err, AutoContinue: set.AutoContinue, DesktopDir: paths.DesktopDir(), DesktopPlist: paths.DesktopInfoPlist(), ClaudeHome: paths.ClaudeHome(), KC: a.KC, Live: a.readLive, Client: a.Client, Loaded: a.agentLoaded, Exe: exe, BinDirs: a.cliDirs()}
+	return doctor.Env{SettingsErr: err, UnknownSettings: a.Store.UnknownSettings(), AutoContinue: set.AutoContinue, DesktopDir: paths.DesktopDir(), DesktopPlist: paths.DesktopInfoPlist(), ClaudeHome: paths.ClaudeHome(), KC: a.KC, Live: a.readLive, Client: a.Client, Loaded: a.agentLoaded, Exe: exe, BinDirs: a.cliDirs()}
 }
 
 // unstableBinary: exe sits in a temp or `go run` build dir that will vanish, so a LaunchAgent can't point at it.

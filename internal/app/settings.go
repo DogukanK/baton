@@ -20,12 +20,14 @@ func (a *App) Config() (state.Config, error) {
 	return state.Config{Settings: set, AutoSwitch: st.AutoSwitch, KeepSessions: sessionsGoOn()}, cmp.Or(err, serr)
 }
 
-// tellMistake tells the user, once for each, that baton can't read settings.json. Until it can it does nothing by
-// itself, as it doesn't know what they want.
+// tellMistake tells the user, once for each, what baton can't read in settings.json. With err, the one from Settings, it
+// does nothing by itself, as it doesn't know what they want.
 func (a *App) tellMistake(err error) {
 	msg := ""
 	if err != nil {
 		msg = "baton does nothing by itself until this is fixed: " + err.Error() + "."
+	} else if names := a.Store.UnknownSettings(); len(names) > 0 {
+		msg = "Nothing reads this in settings.json: " + strings.Join(names, ", ") + ". baton config shows every setting."
 	}
 	if msg != "" && msg != a.mistake {
 		a.notify(msg)
