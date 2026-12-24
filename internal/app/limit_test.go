@@ -509,3 +509,46 @@ func TestDesktopFollowsAtOneModelsLimit(t *testing.T) {
 		}
 	}
 }
+
+// A switch at a model's limit can be held back for long, by the user or by a busy chat. The chat that stopped still waits
+// for it then, however old the stop is.
+func TestDesktopStillLeavesAModelsLimitLater(t *testing.T) {
+	keyC := state.AccountKey{AccountUUID: "cccccccc-0000-0000-0000-000000000003", OrgUUID: "org-c"}
+	week := time.Now().Add(50 * time.Hour)
+	with := func(five, fable float64) state.Usage {
+		return state.Usage{FiveHour: &state.Window{Pct: five, ResetsAt: week}, Models: []state.Model{{Name: "Fable", Window: state.Window{Pct: fable, ResetsAt: week}}}}
+	}
+	for name, c := range map[string]struct {
+		stop, pending time.Duration // how long ago
+		a, b          state.Usage   // as read since
+		on            state.AccountKey
+		reason        string
+	}{
+		"Fable is still used up":              {40 * time.Minute, 39 * time.Minute, with(40, 100), with(10, 10), keyB, ""},
+		"the switch was pending before":       {40 * time.Minute, 3 * time.Hour, with(40, 100), with(10, 10), keyB, ""},
+		"Fable has room again":                {40 * time.Minute, 39 * time.Minute, with(40, 0), with(10, 10), keyA, "account still has room"},
+		"the switch came long after the stop": {40 * time.Minute, 5 * time.Minute, with(40, 100), with(10, 10), keyA, "account still has room"}, // the user went on with another model
+		"it stopped the day before yesterday": {48 * time.Hour, 49 * time.Hour, with(40, 100), with(10, 10), keyA, "account still has room"},
+		"the other account ran out of Fable":  {40 * time.Minute, 39 * time.Minute, with(40, 100), with(10, 100), keyC, ""},
+		"the whole account is out by now":     {10 * time.Minute, 9 * time.Minute, with(100, 100), with(10, 100), keyB, ""}, // B has room for the other models
+	} {
+		e := newSwitchEnv(t)
+		e.threeAccounts(t)
+		e.setPct(keyC, 40)
+		stopped := with(40, 100)
+		stopped.HitModel, stopped.HitUntil = "Fable", time.Now().Add(staleAfter-c.stop)
+		us := e.usage(t)
+		us[keyA] = stopped
+		e.a.Store.SaveUsage(us)
+		e.a.updateState(func(s *state.State) { s.PendingDesktop, s.PendingSince = &keyB, time.Now().Add(-c.pending) })
+		if _, err := e.a.saveReadings([]pollResult{{key: keyA, usage: c.a}, {key: keyB, usage: c.b}}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.a.autoSwitch(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if st := e.state(t); *st.ActiveDesktop != c.on || st.PendingReason != c.reason {
+			t.Errorf("%s: Desktop on %s, %q", name, st.ActiveDesktop.AccountUUID, st.PendingReason)
+		}
+	}
+}

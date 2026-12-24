@@ -500,6 +500,8 @@ func TestDecideDesktop(t *testing.T) {
 	}
 	stopped := use(40, 30, later)
 	stopped.HitModel, stopped.HitUntil = "Fable", now.Add(30*time.Minute)
+	stoppedAndOut := stopped
+	stoppedAndOut.FiveHour = &state.Window{Pct: 100, ResetsAt: later}
 	with := func(f func(as []state.Account)) []state.Account { as := slices.Clone(all); f(as); return as }
 	for _, c := range []struct {
 		name    string
@@ -520,12 +522,16 @@ func TestDecideDesktop(t *testing.T) {
 		{name: "Claude Code's account is left out of auto-switch", accts: with(func(as []state.Account) { as[1].Disabled = true }), a: near, b: use(1, 0, later), c: use(20, 0, later), want: kC},
 		{name: "stopped at Fable", a: stopped, b: fable(use(1, 0, later), 97), c: fable(use(20, 0, later), 10), want: kC},
 		{name: "stopped at Fable, no room for it anywhere", a: stopped, b: fable(use(1, 0, later), 97), c: fable(use(20, 0, later), 99)},
+		{name: "out altogether by now: any account with room will do", a: stoppedAndOut, b: fable(use(1, 0, later), 100), c: fable(use(20, 0, later), 100), want: kB},
 		{name: "same account as Claude Code", st: func(s *state.State) { s.ActiveCode = &kA }, a: near, b: use(1, 0, later)},
 		{name: "same account, another organization", st: func(s *state.State) { s.ActiveCode = &kA2 }, a: near, b: use(1, 0, later)},
 		{name: "a switch is pending already", st: func(s *state.State) { s.PendingDesktop = &kC }, a: near, b: use(1, 0, later)},
 		{name: "one that waits for a sign-in gives way to one that needs none", st: func(s *state.State) { s.PendingDesktop = &kB }, accts: with(func(as []state.Account) { as[1].HasDesktop = false }), a: near, b: use(1, 0, later), c: use(20, 0, later), want: kC},
 		{name: "but not to another that needs one", st: func(s *state.State) { s.PendingDesktop = &kB }, accts: with(func(as []state.Account) { as[1].HasDesktop, as[2].HasDesktop = false, false }), a: near, b: use(40, 0, later), c: use(20, 0, later)},
 		{name: "nor when the user asked for it", st: func(s *state.State) { s.PendingDesktop, s.PendingManual = &kB, true }, accts: with(func(as []state.Account) { as[1].HasDesktop = false }), a: near, b: use(1, 0, later), c: use(20, 0, later)},
+		{name: "one to an account that is out as well gives way", st: func(s *state.State) { s.PendingDesktop = &kB }, a: use(100, 0, later), b: use(100, 0, later), c: use(20, 0, later), want: kC},
+		{name: "or that is out of the same model", st: func(s *state.State) { s.PendingDesktop = &kB }, a: stopped, b: fable(use(1, 0, later), 100), c: fable(use(20, 0, later), 10), want: kC},
+		{name: "but not when only another model is out there", st: func(s *state.State) { s.PendingDesktop = &kB }, a: use(100, 0, later), b: fable(use(1, 0, later), 100), c: use(20, 0, later)},
 		{name: "auto-switch off", st: func(s *state.State) { s.AutoSwitch = false }, a: near, b: use(1, 0, later)},
 		{name: "Desktop switching paused", st: func(s *state.State) { s.DesktopDisabled = true }, a: near, b: use(1, 0, later)},
 		{name: "Desktop on no account baton knows", st: func(s *state.State) { s.ActiveDesktop = nil }, a: near, b: use(1, 0, later)},
@@ -541,6 +547,33 @@ func TestDecideDesktop(t *testing.T) {
 		got, ok := DecideDesktop(now, st, set, accts, map[state.AccountKey]state.Usage{kA: c.a, kB: c.b, kC: c.c})
 		if got != c.want || ok != (c.want != state.AccountKey{}) {
 			t.Errorf("%s: %v %v, want %v", c.name, got, ok, c.want)
+		}
+	}
+}
+
+// A stop at a model's limit counts for longer when a switch waits because of it.
+func TestStillStopped(t *testing.T) {
+	before := now.Add(-39 * time.Minute)
+	for _, c := range []struct {
+		name       string
+		until      time.Time // HitUntil: half an hour after the stop
+		since      time.Time
+		pct        float64
+		reset      time.Time
+		stillFable bool
+	}{
+		{"just stopped", now.Add(20 * time.Minute), now, 40, later, true}, // the readings lag behind
+		{"a switch waits since then", now.Add(-10 * time.Minute), before, 100, later, true},
+		{"none waited then", now.Add(-10 * time.Minute), now, 100, later, false},
+		{"Fable has room", now.Add(-10 * time.Minute), before, 40, later, false},
+		{"its limit reset since the last reading", now.Add(-10 * time.Minute), before, 100, now.Add(-time.Minute), false},
+		{"over a day ago", now.Add(-25 * time.Hour), now.Add(-26 * time.Hour), 100, later, false},
+	} {
+		u := use(40, 30, later)
+		u.HitModel, u.HitUntil = "Fable", c.until
+		u.Models = []state.Model{{Name: "Fable", Window: state.Window{Pct: c.pct, ResetsAt: c.reset}}}
+		if got := StillStopped(u, c.since, now) == "Fable"; got != c.stillFable {
+			t.Errorf("%s: %v", c.name, got)
 		}
 	}
 }

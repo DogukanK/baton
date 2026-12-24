@@ -1580,10 +1580,10 @@ func TestDesktopIsntTakenToItsLoginPage(t *testing.T) {
 	}
 }
 
-// Desktop's own account ran out, and Desktop goes to one it can come up signed in to.
-func TestDesktopGoesWhereItsLoginWorks(t *testing.T) {
-	keyC := state.AccountKey{AccountUUID: "cccccccc-0000-0000-0000-000000000003", OrgUUID: "org-c"}
-	e := newSwitchEnv(t)
+// threeAccounts puts Desktop on A, which is full, and Claude Code on B. C has room, and Desktop has a login for it.
+func (e *switchEnv) threeAccounts(t *testing.T) (keyC state.AccountKey) {
+	t.Helper()
+	keyC = state.AccountKey{AccountUUID: "cccccccc-0000-0000-0000-000000000003", OrgUUID: "org-c"}
 	e.autoSwitch(t)
 	e.desktopLogin(t, keyC.AccountUUID)
 	desktop.Save(keyC.AccountUUID)
@@ -1593,11 +1593,24 @@ func TestDesktopGoesWhereItsLoginWorks(t *testing.T) {
 	e.setPct(keyB, 10)
 	e.setPct(keyC, 40)
 	e.a.updateState(func(s *state.State) { s.ActiveCode = &keyB }) // Claude Code moved on, Desktop was put back on A
-	e.signInEnds(t, acctB, time.Now().Add(-time.Hour))
-	if err := e.a.autoSwitch(context.Background()); err != nil {
-		t.Fatal(err)
+	return keyC
+}
+
+// Desktop's own account ran out, and Desktop goes to one it can come up signed in to. So does a switch that was waiting
+// for another one, whose login has ended since.
+func TestDesktopGoesWhereItsLoginWorks(t *testing.T) {
+	for _, waiting := range []bool{false, true} {
+		e := newSwitchEnv(t)
+		keyC := e.threeAccounts(t)
+		if waiting {
+			e.a.updateState(func(s *state.State) { s.PendingDesktop, s.PendingSince = &keyB, time.Now().Add(-time.Hour) })
+		}
+		e.signInEnds(t, acctB, time.Now().Add(-time.Hour))
+		if err := e.a.autoSwitch(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		e.wantDesktopOn(t, keyC, 1)
 	}
-	e.wantDesktopOn(t, keyC, 1)
 }
 
 const (

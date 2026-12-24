@@ -67,7 +67,7 @@ type Usage struct {
 	Limited         bool      `json:"limited"`
 	FetchedAt       time.Time `json:"fetchedAt"`
 	HitUntil        time.Time `json:"hitUntil,omitempty"` // Claude Code reported a limit: full until then, whatever readings say
-	HitModel        string    `json:"hitModel,omitempty"` // that limit was only this model's, named as in Models
+	HitModel        string    `json:"hitModel,omitempty"` // that limit was only this model's, named as in Models. Kept until it resets
 	Err             string    `json:"err,omitempty"`
 	// ReadFailed: Err came from the usage request itself (429, 5xx, offline) while the saved login worked, so the
 	// last numbers are only old, not untrustworthy
@@ -95,7 +95,7 @@ type State struct {
 	ActiveDesktop         *AccountKey `json:"activeDesktop,omitempty"`
 	PendingDesktop        *AccountKey `json:"pendingDesktop,omitempty"`
 	PendingReason         string      `json:"pendingReason,omitempty"`
-	PendingSince          time.Time   `json:"pendingSince"`                  // when PendingDesktop was set: the notice period runs from here
+	PendingSince          time.Time   `json:"pendingSince"`                  // since when Desktop is meant to leave its account, whichever way
 	PostponedUntil        time.Time   `json:"postponedUntil"`                // the user postponed the pending Desktop switch until then
 	PendingManual         bool        `json:"pendingManual,omitempty"`       // the user asked for the pending switch: Desktop needn't wait for its account to run out
 	NoticeSince           time.Time   `json:"noticeSince"`                   // when the user was told Desktop would restart: the notice runs from here

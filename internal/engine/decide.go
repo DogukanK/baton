@@ -43,12 +43,26 @@ func Exhausted(u state.Usage, set state.Settings, now time.Time) bool {
 }
 
 // StoppedModel is the model whose own weekly limit just stopped Claude Code on the account, "" when none did. The
-// account's other models still work.
+// account's other models still work, and the user may go on with one of them, so a stop counts only for a while.
 func StoppedModel(u state.Usage, now time.Time) string {
 	if now.Before(u.HitUntil) {
 		return u.HitModel
 	}
 	return ""
+}
+
+// StillStopped is StoppedModel for a switch that has been waiting since then. A stop that counted at that time, or came
+// later, does while that limit is used up, for a day: the chat it stopped waits for the switch.
+func StillStopped(u state.Usage, since, now time.Time) string {
+	if now.Before(u.HitUntil) || u.HitUntil.After(since) && now.Sub(u.HitUntil) < 24*time.Hour && ModelOut(u, u.HitModel, now) {
+		return u.HitModel
+	}
+	return ""
+}
+
+// ModelOut reports whether the readings say that model's own weekly limit is used up at now.
+func ModelOut(u state.Usage, model string, now time.Time) bool {
+	return slices.ContainsFunc(u.Models, func(m state.Model) bool { return m.Name == model && full(m, now) })
 }
 
 // stayMargin is how near a reset must be for baton not to leave an account that is out.
@@ -100,8 +114,7 @@ func HasRoom(u state.Usage, model string, now time.Time) bool {
 	if Limited(u, now) {
 		return false
 	}
-	return model == "" || StoppedModel(u, now) != model &&
-		!slices.ContainsFunc(u.Models, func(m state.Model) bool { return m.Name == model && full(m, now) })
+	return model == "" || StoppedModel(u, now) != model && !ModelOut(u, model, now)
 }
 
 // staleMargin is how far below the target limit a failed reading's last numbers must be for the fallback in
@@ -272,26 +285,33 @@ func Decide(now time.Time, st state.State, set state.Settings, accts []state.Acc
 // DecideDesktop is Decide for a Claude Desktop that is on another account than Claude Code. Desktop follows Claude Code,
 // so nothing else would move it when its own account runs out. It goes to Claude Code's account when that has room,
 // else where the strategy says. An account Desktop has no saved login for comes last, since the user has to sign in
-// there first, and a switch that waits for that gives way to one that needs nobody.
+// there first. A switch that is pending already gives way to a better one when it waits for such a sign-in, or when its
+// own account is out as well.
 func DecideDesktop(now time.Time, st state.State, set state.Settings, accts []state.Account, usage map[state.AccountKey]state.Usage) (state.AccountKey, bool) {
-	if !st.AutoSwitch || st.DesktopDisabled || st.ActiveDesktop == nil || st.ActiveCode == nil ||
+	if !st.AutoSwitch || st.DesktopDisabled || st.ActiveDesktop == nil || st.ActiveCode == nil || st.PendingDesktop != nil && st.PendingManual ||
 		st.ActiveDesktop.AccountUUID == st.ActiveCode.AccountUUID { // Desktop's login is per account, not per organization
 		return state.AccountKey{}, false
 	}
-	pending := st.PendingDesktop
-	if pending != nil && (st.PendingManual || slices.ContainsFunc(accts, func(a state.Account) bool { return a.Key == *pending && a.HasDesktop })) {
+	on, pending, since := *st.ActiveDesktop, st.PendingDesktop, now
+	if pending != nil {
+		since = st.PendingSince
+	}
+	cur := usage[on]
+	out, model := Exhausted(cur, set, now), StillStopped(cur, since, now)
+	if !out && model == "" || out && !BackSoon(cur, set.ThresholdPct, now).IsZero() {
 		return state.AccountKey{}, false
 	}
-	on := *st.ActiveDesktop
-	cur := usage[on]
-	out, model := Exhausted(cur, set, now), StoppedModel(cur, now)
-	if !out && model == "" || out && !BackSoon(cur, set.ThresholdPct, now).IsZero() {
+	if out {
+		model = "" // any account with room beats this one
+	}
+	if pending != nil && HasRoom(usage[*pending], model, now) &&
+		slices.ContainsFunc(accts, func(a state.Account) bool { return a.Key == *pending && a.HasDesktop }) {
 		return state.AccountKey{}, false
 	}
 	limit := TargetLimit(cur, set, now)
 	pick := func(saved bool) (state.AccountKey, bool) {
 		from := slices.DeleteFunc(slices.Clone(accts), func(a state.Account) bool {
-			return a.HasDesktop != saved || a.Key.AccountUUID == on.AccountUUID || !out && !HasRoom(usage[a.Key], model, now)
+			return a.HasDesktop != saved || a.Key.AccountUUID == on.AccountUUID || !HasRoom(usage[a.Key], model, now)
 		})
 		if i := slices.IndexFunc(from, func(a state.Account) bool { return a.Key == *st.ActiveCode }); i >= 0 && !modelFull(usage[from[i].Key], now) {
 			if _, ok := target(from[i], usage[from[i].Key], on, limit, now, true); ok {

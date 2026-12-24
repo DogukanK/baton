@@ -912,8 +912,10 @@ func (a *App) saveReadings(rs []pollResult, now time.Time) (sick []state.Account
 			// A fresh reading under 100% doesn't undo a limit Claude Code just hit. A mark further ahead than LimitHit
 			// ever sets one was made while the clock was wrong. The clock is read here, not when the tick began, since
 			// the limit may have been hit in between.
-			if left := us[r.key].HitUntil.Sub(a.clock()); left > 0 && left <= staleAfter {
-				nu.HitUntil, nu.HitModel = us[r.key].HitUntil, us[r.key].HitModel
+			// A model's stop stays known while its limit is used up: a switch may still be waiting because of it.
+			hit := us[r.key]
+			if left := hit.HitUntil.Sub(a.clock()); left > 0 && left <= staleAfter || left <= 0 && engine.ModelOut(nu, hit.HitModel, now) {
+				nu.HitUntil, nu.HitModel = hit.HitUntil, hit.HitModel
 			}
 			us[r.key] = nu
 		}
@@ -1012,20 +1014,23 @@ func (a *App) autoSwitch(ctx context.Context) error {
 // decideDesktop makes a Desktop switch pending when Desktop is on another account than Claude Code and runs out there.
 func (a *App) decideDesktop(accts []state.Account, us map[state.AccountKey]state.Usage, set state.Settings, now time.Time) error {
 	st, err := a.Store.State() // read again: Claude Code may have switched just now, and Desktop follows it then
-	if err != nil {
+	if err != nil || st.ActiveDesktop == nil || noDesktop() {
 		return err
 	}
-	if _, ok := engine.DecideDesktop(now, st, set, accts, us); !ok || noDesktop() {
+	saved := slices.Clone(accts)
+	for i, x := range accts {
+		saved[i].HasDesktop = savedDesktop(accts, x.Key) // a saved login can have ended since
+	}
+	if _, ok := engine.DecideDesktop(now, st, set, saved, us); !ok {
 		return nil
 	}
-	accts = slices.Clone(accts)
-	for i := range accts {
-		accts[i].HasDesktop = savedDesktop(accts, accts[i].Key)
-	}
 	return a.updateState(func(s *state.State) {
-		if to, ok := engine.DecideDesktop(now, *s, set, accts, us); ok { // still: the user may have switched
+		if to, ok := engine.DecideDesktop(now, *s, set, saved, us); ok { // still: the user may have switched
 			a.logf("auto-switch: Claude Desktop's account %s is nearly full", s.ActiveDesktop.AccountUUID)
-			s.PendingDesktop, s.PendingReason, s.PendingSince, s.NoticeSince = &to, "", time.Now(), time.Time{}
+			if s.PendingDesktop == nil {
+				s.PendingSince = time.Now()
+			}
+			s.PendingDesktop, s.PendingReason, s.NoticeSince = &to, "", time.Time{}
 		}
 	})
 }

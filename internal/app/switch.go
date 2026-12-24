@@ -232,8 +232,11 @@ func desktopFollows(st *state.State, accts []state.Account, target state.Account
 		case st.ActiveDesktop != nil && st.ActiveDesktop.AccountUUID == to.AccountUUID && !st.RelaunchDesktop && !half:
 			st.ClearPending()
 		case target.HasDesktop || used:
+			if st.PendingDesktop == nil {
+				st.PendingSince = time.Now()
+			}
 			if st.PendingDesktop == nil || *st.PendingDesktop != to { // a new target gets a fresh notice
-				st.PendingSince, st.PendingManual, st.NoticeSince = time.Now(), false, time.Time{}
+				st.PendingManual, st.NoticeSince = false, time.Time{}
 			}
 			st.PendingDesktop, st.PendingReason = &to, ""
 			st.PendingManual = st.PendingManual || !auto
@@ -483,8 +486,8 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		if ok && !st.PendingManual && !st.DesktopHalfRestored {
 			if us, err := a.Store.Usage(); err == nil {
 				model := "" // the one whose limit Desktop's account is out of, when it isn't the whole account
-				if st.ActiveDesktop != nil {
-					model = engine.StoppedModel(us[*st.ActiveDesktop], in.Now)
+				if on := st.ActiveDesktop; on != nil && !engine.Limited(us[*on], in.Now) {
+					model = engine.StillStopped(us[*on], st.PendingSince, in.Now)
 				}
 				if !engine.HasRoom(us[target], model, in.Now) {
 					return wait("the other account is out of room too", nil) // a restart would gain nothing
@@ -1017,7 +1020,7 @@ func (a *App) restartInputs(st state.State, set state.Settings, target state.Acc
 		// only a real limit, not the 95% threshold: a Desktop restart is disruptive
 		us, err := a.Store.Usage()
 		u := us[*st.ActiveDesktop]
-		in.CurrentLimited = err == nil && (engine.Limited(u, in.Now) || engine.StoppedModel(u, in.Now) != "")
+		in.CurrentLimited = err == nil && (engine.Limited(u, in.Now) || engine.StillStopped(u, st.PendingSince, in.Now) != "")
 		full := 100.0
 		// Before that it may go too, if nobody notices. Once it wouldn't quit for that, it isn't asked again.
 		if early && !in.CurrentLimited && st.AutoSwitch && !st.QuitUnfinished && engine.LeavesEarly(u, us[target], set, in.Now) {
