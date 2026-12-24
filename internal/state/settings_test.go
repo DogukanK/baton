@@ -14,7 +14,8 @@ func TestSettingsDefaults(t *testing.T) {
 	got, err := open(t).Settings()
 	want := Settings{ThresholdPct: 95, HysteresisPct: 10, WarnPct: 10, Strategy: "best", Cooldown: 5 * time.Minute, StayWithin: 15 * time.Minute,
 		PollEvery: time.Minute, ReadEvery: 3 * time.Minute, InputIdle: time.Minute, Desktop: "auto", DesktopNotice: 2 * time.Minute, ChatNotice: 10 * time.Minute,
-		Postpone: 30 * time.Minute, Quiet: 5 * time.Minute, Notifications: "all", MenuBar: "account"}
+		Postpone: 30 * time.Minute, Quiet: 5 * time.Minute, Notifications: "all", MenuBar: "account",
+		CatchUp: 24 * time.Hour, KeepCopies: 30 * 24 * time.Hour, UpdateCheck: 24 * time.Hour}
 	if err != nil || got != want {
 		t.Fatalf("got %+v, err %v, want %+v", got, err, want)
 	}
@@ -24,7 +25,8 @@ func TestSettingsRoundTrip(t *testing.T) {
 	s := open(t)
 	in := Settings{ThresholdPct: 87.5, HysteresisPct: 5, WeeklyPct: 90, WarnPct: 3, Strategy: "order", Cooldown: 150 * time.Second, StayWithin: time.Hour,
 		PollEvery: 30 * time.Second, ReadEvery: 10 * time.Minute, InputIdle: 15 * time.Second, Desktop: "ask", DesktopNotice: time.Minute, ChatNotice: time.Hour,
-		Postpone: 2 * time.Hour, Quiet: 20 * time.Minute, Notifications: "important", MenuBar: "icon", ChatHandoff: true, AutoUpdate: true, KeepSessions: true}
+		Postpone: 2 * time.Hour, Quiet: 20 * time.Minute, Notifications: "important", MenuBar: "icon",
+		CatchUp: 12 * time.Hour, KeepCopies: 90 * 24 * time.Hour, UpdateCheck: 6 * time.Hour, ChatHandoff: true, AutoUpdate: true, KeepSessions: true}
 	if err := s.SaveSettings(in); err != nil {
 		t.Fatal(err)
 	}
@@ -156,6 +158,7 @@ func TestSettingRefusals(t *testing.T) {
 		"threshold":  "Pick a number from 20 to 100.",
 		"cooldown":   "Pick a time from 10s to 1d, like 5m, or off.",
 		"poll":       "Pick a time from 20s to 3m, like 1m.",
+		"keep":       "Pick a time from 1d to 365d, like 30d.",
 		"strategy":   "Pick best or order.",
 		"autoupdate": "Pick on or off.",
 	} {

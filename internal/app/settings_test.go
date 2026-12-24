@@ -117,6 +117,14 @@ func TestConfigText(t *testing.T) {
 	if got, want := SettingText(x, c), "threshold is 90% (default 95%).\nHow full an account gets before baton switches.\nIt takes a number from 20 to 100.\n"; got != want {
 		t.Errorf("got  %q\nwant %q", got, want)
 	}
+	// what a word stands for is told too
+	if want := "strategy      best    which account comes next: best or order\n"; !strings.Contains(text, want) {
+		t.Errorf("no %q in\n%s", want, text)
+	}
+	x, _ = state.FindSetting("strategy")
+	if got, want := SettingText(x, c), "strategy is best.\nWhich account comes next.\nIt takes best (the one with the most room) or order (the next one in order).\n"; got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
 }
 
 // Scripts read these names since 0.2.
@@ -160,7 +168,7 @@ func TestSettingsMenuSetsEverySetting(t *testing.T) {
 		}
 		for _, v := range values {
 			at := func() (path string, it MenuItem) {
-				for p, i := range leaves(e.a.SettingsMenu(e.config(t)), "") {
+				for p, i := range leaves(e.a.SettingsMenu(e.config(t), e.state(t)), "") {
 					if i.Name == x.Name && i.Label == v.Label && i.Ask == "" {
 						if path != "" {
 							t.Errorf("%s: %q is there twice", x.Name, v.Label)
@@ -187,10 +195,54 @@ func TestSettingsMenuSetsEverySetting(t *testing.T) {
 	}
 }
 
+// What there is to pick from isn't deeper in the menu than it has to be, and every setting says what it does.
+func TestSettingsMenuShape(t *testing.T) {
+	e := newEnv(t)
+	menu := e.a.SettingsMenu(e.config(t), e.state(t))
+	all := leaves(menu, "")
+	for path, checked := range map[string]bool{
+		"Next account: The one with the most room > The next one in order": false, // without a group it needs its name
+		"Claude Desktop > Switch it when it's safe":                        true,  // the group is about it
+		"Claude Desktop > Leave it alone":                                  false,
+		"Notifications > Tell me about every step":                         true,
+		"Updates > Install automatically":                                  false,
+	} {
+		if it, ok := all[path]; !ok || it.Checked != checked {
+			t.Errorf("%s: there %v, checked %v", path, ok, it.Checked)
+		}
+	}
+	for _, g := range menu {
+		if g.Label != "Claude Desktop" {
+			continue
+		}
+		var labels []string
+		for _, it := range g.Sub {
+			labels = append(labels, it.Label)
+		}
+		if len(labels) < 5 || labels[3] != "" || !strings.HasPrefix(labels[4], "Tell me before it restarts") {
+			t.Errorf("no line below the first three: %q", labels)
+		}
+	}
+	tips := map[string]bool{}
+	var walk func([]MenuItem)
+	walk = func(items []MenuItem) {
+		for _, it := range items {
+			tips[it.Tip] = true
+			walk(it.Sub)
+		}
+	}
+	walk(append(menu, e.a.AutoSwitchItem(e.config(t))))
+	for _, x := range state.AllSettings {
+		if !tips[strings.ToUpper(x.Help[:1])+x.Help[1:]+"."] {
+			t.Errorf("%s doesn't say what it does", x.Name)
+		}
+	}
+}
+
 func TestSettingsMenuCustomValue(t *testing.T) {
 	e := newEnv(t)
 	custom := func() (label string, it MenuItem) {
-		for path, it := range leaves(e.a.SettingsMenu(e.config(t)), "") {
+		for path, it := range leaves(e.a.SettingsMenu(e.config(t), e.state(t)), "") {
 			if it.Name == "cooldown" && it.Ask != "" {
 				return path, it
 			}

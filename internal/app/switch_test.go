@@ -72,7 +72,7 @@ func (e *switchEnv) pendingB(t *testing.T) {
 	}
 }
 
-func (e *switchEnv) state(t *testing.T) state.State {
+func (e *env) state(t *testing.T) state.State {
 	t.Helper()
 	st, err := e.a.Store.State()
 	if err != nil {
@@ -1046,7 +1046,7 @@ func TestPruneBackups(t *testing.T) {
 	for n := range names {
 		os.MkdirAll(filepath.Join(dir, n, "Cookies"), 0o700)
 	}
-	if err := pruneBackups(now); err != nil {
+	if err := pruneBackups(now, 30*24*time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	for n, kept := range names {
@@ -1055,7 +1055,7 @@ func TestPruneBackups(t *testing.T) {
 		}
 	}
 	os.RemoveAll(dir)
-	if err := pruneBackups(now); err != nil {
+	if err := pruneBackups(now, 30*24*time.Hour); err != nil {
 		t.Fatalf("no backups dir: %v", err)
 	}
 }

@@ -29,7 +29,10 @@ type Settings struct {
 	MenuBar                        string        // BarAccount, BarBoth, BarUsage or BarIcon
 	KeepSessions                   bool
 	AutoContinue                   bool
+	CatchUp                        time.Duration // how long ago a limit may have stopped a chat for AutoContinue to take it up
 	ChatHandoff                    bool
+	KeepCopies                     time.Duration // the copies baton puts aside
+	UpdateCheck                    time.Duration // how often baton looks for a new version; 0: only when asked
 	AutoUpdate                     bool
 }
 
@@ -60,8 +63,10 @@ const (
 	BarIcon    = "icon"
 )
 
-// MaxPostpone is the longest a Desktop switch can be postponed at once.
-const MaxPostpone = 24 * time.Hour
+const (
+	MaxPostpone = 24 * time.Hour     // the longest a Desktop switch can be postponed at once
+	MaxCatchUp  = 7 * 24 * time.Hour // the most CatchUp can be
+)
 
 // Config is all that `baton config` shows: the Settings, and auto-switch, which is in state.json because adding the
 // first account turns it on.
@@ -95,10 +100,10 @@ var AllSettings = []Setting{
 		Help: "the switch point of the 7-day limit, if it should have its own",
 		key:  "weeklyPct", at: func(c *Config) any { return &c.WeeklyPct }},
 	{Name: "strategy", Label: "Next account", Default: StrategyBest, values: oneOf{{StrategyBest, "The one with the most room"}, {StrategyOrder, "The next one in order"}},
-		Help: "best: the one with the most room; order: the first one with room, in your order",
+		Help: "which account comes next",
 		key:  "strategy", at: func(c *Config) any { return &c.Strategy }},
 	{Name: "menubar", Label: "Menu bar", Default: BarAccount, values: oneOf{{BarAccount, "Account and 5-hour usage"}, {BarBoth, "Account, 5-hour and weekly usage"}, {BarUsage, "5-hour usage"}, {BarIcon, "Only the icon"}},
-		Help: "account: its name and 5-hour usage; both: the weekly usage too; usage: no name; icon: only the icon",
+		Help: "what the menu bar shows",
 		key:  "menuBar", at: func(c *Config) any { return &c.MenuBar }},
 
 	{Name: "margin", Group: "Switching", Label: "Room the next account needs", Default: "10", values: points(0, 50, "", ""), Offer: []string{"5", "10", "20", "30"},
@@ -118,7 +123,7 @@ var AllSettings = []Setting{
 		key:  "readEvery", at: func(c *Config) any { return &c.ReadEvery }},
 
 	{Name: "desktop", Group: "Claude Desktop", Label: "Claude Desktop", Default: DesktopAuto, values: oneOf{{DesktopAuto, "Switch it when it's safe"}, {DesktopAsk, "Ask me before restarting it"}, {DesktopOff, "Leave it alone"}},
-		Help: "auto: switch it when it's safe; ask: only once you say yes; off: leave it alone",
+		Help: "what baton does with Claude Desktop",
 		key:  "desktop", at: func(c *Config) any { return &c.Desktop }},
 	{Name: "notice", Group: "Claude Desktop", Label: "Tell me before it restarts", Default: "2m", values: span(30*time.Second, 24*time.Hour, "off", "Don't tell me"), Offer: []string{"off", "1m", "2m", "5m", "10m"},
 		Help: "how long before a restart baton tells you",
@@ -137,7 +142,7 @@ var AllSettings = []Setting{
 		key:  "inputIdle", at: func(c *Config) any { return &c.InputIdle }},
 
 	{Name: "notifications", Group: "Notifications", Label: "Notifications", Default: NotifyAll, values: oneOf{{NotifyAll, "Tell me about every step"}, {NotifyImportant, "Only what needs me or went wrong"}},
-		Help: "all: every step baton takes; important: only what needs you or went wrong",
+		Help: "what baton tells you",
 		key:  "notifications", at: func(c *Config) any { return &c.Notifications }},
 	{Name: "warn", Group: "Notifications", Label: "Warn before the switch point", Default: "10", values: points(1, 50, "off", "Don't warn"), Offer: []string{"off", "5", "10", "20"},
 		Help: "how many points before the switch point baton tells you",
@@ -149,10 +154,20 @@ var AllSettings = []Setting{
 	{Name: "autocontinue", Group: "Chats and sessions", Label: "Continue after a switch", Default: "off", values: onOff{},
 		Help: "work that a limit stopped goes on by itself after a switch",
 		key:  "autoContinue", at: func(c *Config) any { return &c.AutoContinue }},
+	{Name: "catchup", Group: "Chats and sessions", Label: "Continue chats stopped within", Default: "1d", values: span(time.Hour, MaxCatchUp, "", ""), Offer: []string{"6h", "12h", "1d", "3d", "7d"},
+		Help: "how long ago a limit may have stopped a Code tab chat for it to go on after a switch",
+		key:  "catchUp", at: func(c *Config) any { return &c.CatchUp }},
 	{Name: "handoff", Group: "Chats and sessions", Label: "Chat handoff (unofficial)", Default: "off", values: onOff{},
 		Help: "offer to take along a chat from the Chat tab, through claude.ai's undocumented API",
 		key:  "chatHandoff", at: func(c *Config) any { return &c.ChatHandoff }},
 
+	{Name: "keep", Group: "Chats and sessions", Label: "Keep copies for", Default: "30d", values: span(24*time.Hour, 365*24*time.Hour, "", ""), Offer: []string{"7d", "30d", "90d", "365d"},
+		Help: "how long baton keeps what it puts aside: a Desktop login it didn't know, entries of deleted chats, chats you took along",
+		key:  "keepCopies", at: func(c *Config) any { return &c.KeepCopies }},
+
+	{Name: "updatecheck", Group: "Updates", Label: "Check every", Default: "1d", values: span(time.Hour, 30*24*time.Hour, "off", "Never"), Offer: []string{"off", "1h", "6h", "1d", "7d"},
+		Help: "how often baton looks for a new version by itself",
+		key:  "updateCheck", at: func(c *Config) any { return &c.UpdateCheck }},
 	{Name: "autoupdate", Group: "Updates", Label: "Install automatically", Default: "off", values: onOff{},
 		Help: "install new versions of baton by itself",
 		key:  "autoUpdate", at: func(c *Config) any { return &c.AutoUpdate }},
@@ -220,6 +235,15 @@ func (x Setting) Choices() (cs []Choice) {
 		cs = append(cs, Choice{v, x.Shown(c)})
 	}
 	return cs
+}
+
+// Means is Takes with what each word stands for.
+func (x Setting) Means() string {
+	w, ok := x.values.(oneOf)
+	if !ok {
+		return x.Takes()
+	}
+	return w.list(func(c Choice) string { return c.Value + " (" + strings.ToLower(c.Label[:1]) + c.Label[1:] + ")" })
 }
 
 // Shown is the setting's value in c as the menu shows it.
@@ -319,10 +343,11 @@ func (o oneOf) fit(v any) any {
 	}
 	return v
 }
-func (o oneOf) Takes() string {
+func (o oneOf) Takes() string { return o.list(func(c Choice) string { return c.Value }) }
+func (o oneOf) list(show func(Choice) string) string {
 	var all []string
 	for _, c := range o {
-		all = append(all, c.Value)
+		all = append(all, show(c))
 	}
 	last := len(all) - 1
 	return strings.Join(all[:last], ", ") + " or " + all[last]

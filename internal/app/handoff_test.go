@@ -289,6 +289,42 @@ func TestDaemonStartPrunesOldHandoffs(t *testing.T) {
 	}
 }
 
+// How long baton keeps the copies it puts aside is the user's choice.
+func TestCopiesAreKeptAsLongAsSet(t *testing.T) {
+	e := newEnv(t)
+	handoff := filepath.Join(paths.Home(), "handoff", "c1.md")
+	chats := filepath.Join(paths.Home(), "backups", time.Now().Add(-10*24*time.Hour).UTC().Format(time.RFC3339)+"-chats", "local_1.json")
+	writeAll(t, map[string]string{handoff: "x", chats: "{}"})
+	when := time.Now().Add(-10 * 24 * time.Hour)
+	if err := os.Chtimes(handoff, when, when); err != nil {
+		t.Fatal(err)
+	}
+	pruned := func() (gone int) {
+		e.a.prunedAt = time.Time{} // a day later
+		e.a.pruneOld()
+		for _, p := range []string{handoff, chats} {
+			if _, err := os.Stat(p); os.IsNotExist(err) {
+				gone++
+			}
+		}
+		return gone
+	}
+	if n := pruned(); n != 0 {
+		t.Fatalf("%d copies gone after 10 days", n)
+	}
+	e.set(t, "keep", "7d")
+	settings := filepath.Join(paths.Home(), "settings.json")
+	good := readFile(t, settings)
+	os.WriteFile(settings, []byte("{"), 0o600) // it may say a year
+	if n := pruned(); n != 0 {
+		t.Fatalf("%d copies gone without knowing the setting", n)
+	}
+	os.WriteFile(settings, []byte(good), 0o600)
+	if e.a.pruneOld(); pruned() != 2 {
+		t.Fatal("copies kept for longer than 7 days")
+	}
+}
+
 // A daemon that stays up for weeks prunes from its poll loop, once a day.
 func TestLoopPrunesOldHandoffsDaily(t *testing.T) {
 	e := newEnv(t)

@@ -116,6 +116,7 @@ type State struct {
 	WarnedAccount         *AccountKey `json:"warnedAccount,omitempty"`       // the active account baton last warned was nearly full
 	WarnedUntil           time.Time   `json:"warnedUntil"`                   // until that warning's window resets
 	UpdateCheckedAt       time.Time   `json:"updateCheckedAt"`               // last check for a baton update
+	UpdateCheckFailed     bool        `json:"updateCheckFailed,omitempty"`   // that one got no answer
 	UpdateVersion         string      `json:"updateVersion,omitempty"`       // newer release that check found, like "1.2.3"
 	UpdateNotes           string      `json:"updateNotes,omitempty"`         // one line about UpdateVersion: its release name or first note
 	UpdateFailedVersion   string      `json:"updateFailedVersion,omitempty"` // a version auto-update failed to install: told once, retried daily

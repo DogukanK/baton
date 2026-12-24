@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -266,15 +267,6 @@ func TestCheckUpdate(t *testing.T) {
 	}
 }
 
-func (e *updateEnv) state(t *testing.T) state.State {
-	t.Helper()
-	st, err := e.a.Store.State()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return st
-}
-
 // A release that was found and then withdrawn is no longer offered; the notes of the running version stay.
 func TestCheckUpdateForgetsAWithdrawnRelease(t *testing.T) {
 	ctx := context.Background()
@@ -316,6 +308,84 @@ func TestAutoCheckUpdateOncePerDay(t *testing.T) {
 	e.a.autoCheckUpdate(context.Background())
 	if len(e.hosts) != 3 {
 		t.Fatalf("no check after the clock moved back: %d", len(e.hosts))
+	}
+}
+
+// How often baton looks for a new version by itself is the user's choice. Off, only they do.
+func TestUpdateCheckFollowsItsSetting(t *testing.T) {
+	e := newUpdateEnv(t)
+	now := time.Now()
+	e.a.now = func() time.Time { return now }
+	after := func(d time.Duration, want int) {
+		t.Helper()
+		now = now.Add(d)
+		if e.a.autoCheckUpdate(e.ctx); len(e.hosts) != want {
+			t.Fatalf("%d checks, want %d", len(e.hosts), want)
+		}
+	}
+	after(0, 1)
+	e.set(t, "updatecheck", "6h")
+	after(5*time.Hour, 1)
+	after(time.Hour, 2)
+	e.set(t, "updatecheck", "off")
+	after(40*24*time.Hour, 2)
+	if err := e.a.CheckUpdate(e.ctx, true); err != nil || len(e.hosts) != 3 {
+		t.Fatalf("asked: %d checks, err %v", len(e.hosts), err)
+	}
+	os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte("{"), 0o600)
+	after(40*24*time.Hour, 3) // it may say off
+}
+
+// The Mac often has no network yet when it wakes. That isn't worth a day, or a week, without checks.
+func TestFailedUpdateCheckIsTriedAgainSoon(t *testing.T) {
+	e := newUpdateEnv(t)
+	now := time.Now()
+	e.a.now = func() time.Time { return now }
+	e.set(t, "updatecheck", "7d")
+	works, tries := e.a.updateTransport, 0
+	e.a.updateTransport = roundTrip(func(*http.Request) (*http.Response, error) { tries++; return nil, errors.New("offline") })
+	after := func(d time.Duration, want int) {
+		t.Helper()
+		now = now.Add(d)
+		if e.a.autoCheckUpdate(e.ctx); tries != want {
+			t.Fatalf("%d tries, want %d", tries, want)
+		}
+	}
+	after(0, 1)
+	after(59*time.Minute, 1)
+	after(time.Minute, 2)
+	if got := lastCheck(e.state(t), now); got != "Last check: "+now.Format("15:04")+", failed" {
+		t.Errorf("%q", got)
+	}
+	e.a.updateTransport = works
+	after(time.Hour, 2)
+	if len(e.hosts) != 1 || lastCheck(e.state(t), now) != "Last check: "+now.Format("15:04") {
+		t.Fatalf("%d checks, %q", len(e.hosts), lastCheck(e.state(t), now))
+	}
+	after(6*24*time.Hour, 2)
+	if len(e.hosts) != 1 {
+		t.Fatalf("%d checks", len(e.hosts))
+	}
+}
+
+// What the user wants to know about updates is in one place: whether baton looks, when it last did, and how to look now.
+func TestUpdatesMenu(t *testing.T) {
+	e := newUpdateEnv(t)
+	now := time.Date(2026, 12, 25, 12, 22, 0, 0, time.Local)
+	e.a.now = func() time.Time { return now }
+	menu := func() map[string]MenuItem { return leaves(e.a.SettingsMenu(e.config(t), e.state(t)), "") }
+	if it, ok := menu()["Updates > Not checked yet"]; !ok || it.Click != nil {
+		t.Fatalf("%v", slices.Sorted(maps.Keys(menu())))
+	}
+	if err := menu()["Updates > Check now"].Click(""); err != nil || !slices.Equal(e.notes, []string{"baton 1.3.0 is available."}) {
+		t.Fatalf("notes %q, err %v", e.notes, err)
+	}
+	if it, ok := menu()["Updates > Last check: 12:22"]; !ok || it.Click != nil {
+		t.Fatalf("%v", slices.Sorted(maps.Keys(menu())))
+	}
+	now = now.Add(24 * time.Hour)
+	if _, ok := menu()["Updates > Last check: Dec 25 12:22"]; !ok {
+		t.Fatalf("%v", slices.Sorted(maps.Keys(menu())))
 	}
 }
 
@@ -737,7 +807,13 @@ func TestAutoInstallUpdateFailsOnce(t *testing.T) {
 	if e.state(t).UpdateFailedVersion != "1.3.0" || e.a.UpdateAvailable(e.state(t)) != "1.3.0" {
 		t.Fatal("the menu should still offer the update")
 	}
-	now = now.Add(25 * time.Hour) // a day later it tries again, without telling again
+	e.set(t, "updatecheck", "1h") // looking more often is no reason to download it more often
+	now = now.Add(23 * time.Hour)
+	e.a.autoInstallUpdate(ctx)
+	if len(e.hosts) != asked {
+		t.Fatal("tried a failed version again within a day")
+	}
+	now = now.Add(2 * time.Hour) // a day later it tries again, without telling again
 	e.a.autoInstallUpdate(ctx)
 	if len(e.hosts) == asked || len(e.notes) != 1 {
 		t.Fatalf("daily retry: hosts %d -> %d, notes %q", asked, len(e.hosts), e.notes)

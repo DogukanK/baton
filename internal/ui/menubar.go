@@ -205,15 +205,14 @@ func (m *Menu) Refresh() {
 
 	systray.AddSeparator()
 	auto := m.a.AutoSwitchItem(cfg)
-	m.click(systray.AddMenuItemCheckbox(auto.Label, "", auto.Checked), auto)
+	m.click(systray.AddMenuItemCheckbox(auto.Label, auto.Tip, auto.Checked), auto)
 	settings := systray.AddMenuItem("Settings", "")
-	m.add(settings, m.a.SettingsMenu(cfg))
+	m.add(settings, m.a.SettingsMenu(cfg, st))
 	settings.AddSeparator()
 	m.on(settings.AddSubMenuItem("Open log", ""), "open log", func() error {
 		return exec.Command("/usr/bin/open", app.LogPath()).Run()
 	})
 	m.on(settings.AddSubMenuItem("Run doctor", ""), "run doctor", runDoctor)
-	m.on(settings.AddSubMenuItem("Check for updates", ""), "check for updates", func() error { return m.a.CheckUpdate(ctx, true) })
 	m.on(settings.AddSubMenuItem("Reset all settings…", ""), "reset settings", func() error {
 		if !askYes("Put every setting back to its default? Your accounts stay as they are.", "Reset") {
 			return nil
@@ -232,9 +231,11 @@ func (m *Menu) add(to *systray.MenuItem, items []app.MenuItem) {
 		case it.Label == "":
 			to.AddSeparator()
 		case it.Sub != nil:
-			m.add(to.AddSubMenuItem(it.Label, ""), it.Sub)
+			m.add(to.AddSubMenuItem(it.Label, it.Tip), it.Sub)
+		case it.Click == nil:
+			to.AddSubMenuItem(it.Label, it.Tip).Disable()
 		default:
-			m.click(to.AddSubMenuItemCheckbox(it.Label, "", it.Checked), it)
+			m.click(to.AddSubMenuItemCheckbox(it.Label, it.Tip, it.Checked), it)
 		}
 	}
 }

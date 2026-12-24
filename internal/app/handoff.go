@@ -189,10 +189,8 @@ func pbcopyCmd(text string) *exec.Cmd {
 	return cmd
 }
 
-const handoffKeep = 30 * 24 * time.Hour
-
-// pruneHandoffs removes the transcripts Handoff wrote more than 30 days before now.
-func pruneHandoffs(now time.Time) error {
+// pruneHandoffs removes the transcripts Handoff wrote longer than keep before now.
+func pruneHandoffs(now time.Time, keep time.Duration) error {
 	dir := filepath.Join(paths.Home(), "handoff")
 	ents, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -203,7 +201,7 @@ func pruneHandoffs(now time.Time) error {
 	}
 	var errs []error
 	for _, e := range ents {
-		if fi, err := e.Info(); err == nil && fi.Mode().IsRegular() && now.Sub(fi.ModTime()) > handoffKeep {
+		if fi, err := e.Info(); err == nil && fi.Mode().IsRegular() && now.Sub(fi.ModTime()) > keep {
 			errs = append(errs, os.Remove(filepath.Join(dir, e.Name())))
 		}
 	}

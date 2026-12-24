@@ -881,7 +881,8 @@ func (a *App) shareSessions(accts []state.Account) error {
 	}
 	m, err := sessions.Share(paths.DesktopDir(), paths.Home(), keys)
 	if m.Removed > 0 {
-		a.logf("%d chats deleted on one account are gone from the others too (copies in backups for 30 days)", m.Removed)
+		set, _ := a.Store.Settings()
+		a.logf("%d chats deleted on one account are gone from the others too (copies in backups for %s)", m.Removed, state.Words(set.KeepCopies))
 	}
 	if m.PutBack > 0 {
 		a.logf("%d chats were missing from one account's Code tab list at once: put them back", m.PutBack)
@@ -889,10 +890,7 @@ func (a *App) shareSessions(accts []state.Account) error {
 	return err
 }
 
-const (
-	goOnSpan  = 24 * time.Hour // how long ago a limit may have stopped a chat for goOn to pick it up
-	goOnAgain = 5 * time.Hour  // see keepGoingOn
-)
+const goOnAgain = 5 * time.Hour // see keepGoingOn
 
 // goOn makes Desktop go on by itself, once it runs again, with the Code tab chats that a usage limit stopped before it
 // moved to another account. With auto-continue that is at once, and every chat the new account has room for, but only
@@ -917,7 +915,7 @@ func (a *App) goOn(from *state.AccountKey, to state.AccountKey, only map[string]
 	var also []sessions.StoppedChat
 	if set.AutoContinue && engine.HasRoom(us[to], "", now) {
 		at = now
-		also, err = sessions.Stopped(paths.DesktopDir(), paths.ClaudeHome(), to, now.Add(-goOnSpan))
+		also, err = sessions.Stopped(paths.DesktopDir(), paths.ClaudeHome(), to, now.Add(-set.CatchUp))
 		also = slices.DeleteFunc(also, func(c sessions.StoppedChat) bool {
 			skip := st.WentOn[c.ID].Equal(c.Limit.At)
 			if only != nil {
@@ -957,7 +955,7 @@ func hadTurn(s *state.State) {
 	if s.WentOn == nil {
 		s.WentOn = map[string]time.Time{}
 	}
-	maps.DeleteFunc(s.WentOn, func(_ string, at time.Time) bool { return time.Since(at) >= goOnSpan })
+	maps.DeleteFunc(s.WentOn, func(_ string, at time.Time) bool { return time.Since(at) >= state.MaxCatchUp })
 	maps.Copy(s.WentOn, c.Chats)
 }
 
@@ -1071,14 +1069,11 @@ func (a *App) backupUnsaved(saved bool, uuid string) error {
 	return desktop.BackupLogin(filepath.Join(paths.Home(), "backups", ts+unsavedTag+uuid))
 }
 
-const (
-	unsavedTag = "-unsaved-"
-	backupKeep = 30 * 24 * time.Hour
-)
+const unsavedTag = "-unsaved-"
 
-// pruneBackups removes the logins backupUnsaved and the chat records sessions.Share put aside more than 30 days before
+// pruneBackups removes the logins backupUnsaved and the chat records sessions.Share put aside longer than keep before
 // now, going by the time in their names. The first-run backup stays.
-func pruneBackups(now time.Time) error {
+func pruneBackups(now time.Time, keep time.Duration) error {
 	dir := filepath.Join(paths.Home(), "backups")
 	ents, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -1093,7 +1088,7 @@ func pruneBackups(now time.Time) error {
 		if !ok {
 			ts, ok = strings.CutSuffix(e.Name(), sessions.RemovedTag)
 		}
-		if t, err := time.Parse(time.RFC3339, ts); ok && err == nil && now.Sub(t) > backupKeep {
+		if t, err := time.Parse(time.RFC3339, ts); ok && err == nil && now.Sub(t) > keep {
 			errs = append(errs, os.RemoveAll(filepath.Join(dir, e.Name())))
 		}
 	}

@@ -116,18 +116,22 @@ func (a *App) Work(f func() error) error {
 	return err
 }
 
-// pruneOld deletes the backups and chat transcripts that are over their 30 days, at most once a day: the daemon
-// can run for weeks.
+// pruneOld deletes the backups and chat transcripts that are older than the keep setting, at most once a day: the
+// daemon can run for weeks. While settings.json can't be read it keeps them all: the user may want them for longer.
 func (a *App) pruneOld() {
 	now := a.clock().Round(0) // wall time: the monotonic clock stands still while the Mac sleeps
 	if now.Sub(a.prunedAt) < 24*time.Hour {
 		return
 	}
+	set, err := a.Store.Settings()
+	if err != nil {
+		return
+	}
 	a.prunedAt = now
-	if err := pruneBackups(now); err != nil {
+	if err := pruneBackups(now, set.KeepCopies); err != nil {
 		a.logf("prune old backups: %v", err)
 	}
-	if err := pruneHandoffs(now); err != nil {
+	if err := pruneHandoffs(now, set.KeepCopies); err != nil {
 		a.logf("prune old chat transcripts: %v", err)
 	}
 }
