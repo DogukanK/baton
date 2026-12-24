@@ -1150,13 +1150,13 @@ func (a *App) restartInputs(st state.State, set state.Settings, target state.Acc
 		us, err := a.Store.Usage()
 		u := us[*st.ActiveDesktop]
 		in.CurrentLimited = err == nil && (engine.Limited(u, in.Now) || engine.StillStopped(u, st.PendingSince, in.Now) != "")
-		full := 100.0
+		full := engine.RealLimit
 		// Before that it may go too, if nobody notices. Once it wouldn't quit for that, it isn't asked again.
 		if early && !in.CurrentLimited && st.AutoSwitch && !st.QuitUnfinished && engine.LeavesEarly(u, us[target], set, in.Now) {
-			in.NearLimit, full = true, set.ThresholdPct
+			in.NearLimit, full = true, engine.SwitchPoint(set)
 			in.Quiet = a.quiet(tab, d, in.Now)
 		}
-		in.BackAt = engine.BackSoon(u, full, in.Now)
+		in.BackAt = engine.BackSoon(u, full, set.StayWithin, in.Now)
 	}
 	if !ahead(in.PostponedUntil, in.Now, DesktopPostpone) {
 		in.PostponedUntil = time.Time{}
@@ -1196,7 +1196,7 @@ func (a *App) BestTarget() (state.AccountKey, error) {
 	if err != nil {
 		return state.AccountKey{}, err
 	}
-	k, ok := engine.Best(accts, usage, *st.ActiveCode, set.ThresholdPct, time.Now())
+	k, ok := engine.Best(accts, usage, *st.ActiveCode, engine.SwitchPoint(set), time.Now())
 	if !ok {
 		return state.AccountKey{}, errNoCandidate
 	}

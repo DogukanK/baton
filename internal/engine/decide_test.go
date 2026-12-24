@@ -11,7 +11,7 @@ import (
 var (
 	now   = time.Date(2026, 12, 6, 12, 0, 0, 0, time.Local)
 	later = now.Add(4 * time.Hour)
-	set   = state.Settings{ThresholdPct: 95, HysteresisPct: 10, Cooldown: 5 * time.Minute, InputIdle: 60 * time.Second, Strategy: "best"}
+	set   = state.DefaultConfig().Settings
 	kA    = state.AccountKey{AccountUUID: "a", OrgUUID: "o"}
 	kB    = state.AccountKey{AccountUUID: "b", OrgUUID: "o"}
 	kC    = state.AccountKey{AccountUUID: "c", OrgUUID: "o"}
@@ -169,10 +169,10 @@ func TestParseHIDIdleTime(t *testing.T) {
 
 func TestBestIgnoresHysteresisWhenAskedTo(t *testing.T) {
 	u := map[state.AccountKey]state.Usage{kA: use(10, 10, later), kB: use(90, 10, later), kC: {Limited: true, FiveHour: &state.Window{Pct: 100}}}
-	if k, ok := Best(accs, u, kA, set.ThresholdPct, now); !ok || k != kB {
+	if k, ok := Best(accs, u, kA, SwitchPoint(set), now); !ok || k != kB {
 		t.Fatalf("Best = %v %v", k, ok)
 	}
-	if _, ok := Best(accs, u, kA, set.ThresholdPct-set.HysteresisPct, now); ok {
+	if _, ok := Best(accs, u, kA, SwitchPoint(set).Under(set.HysteresisPct), now); ok {
 		t.Fatal("90% passed the hysteresis limit")
 	}
 	if !Exhausted(use(95, 0, later), set, now) || Exhausted(use(94, 0, later), set, now) || Exhausted(state.Usage{Limited: true, Err: "x"}, set, now) {
@@ -218,7 +218,7 @@ func TestBestThreeAccountsSkipsLimitedAndDisabled(t *testing.T) {
 			kA, kC, true},
 	}
 	for _, c := range cases {
-		if k, ok := Best(c.accts, c.u, c.exclude, set.ThresholdPct-set.HysteresisPct, now); k != c.want || ok != c.ok {
+		if k, ok := Best(c.accts, c.u, c.exclude, SwitchPoint(set).Under(set.HysteresisPct), now); k != c.want || ok != c.ok {
 			t.Errorf("%s: Best = %v %v", c.name, k, ok)
 		}
 	}
@@ -247,10 +247,10 @@ func TestBestSkipsStaleTargetUntilItResets(t *testing.T) {
 	later := now.Add(time.Hour)
 	staleLow := state.Usage{FiveHour: &state.Window{Pct: 20, ResetsAt: later}, FetchedAt: now.Add(-3 * time.Hour), Err: "HTTP 500", ReadFailed: true}
 	u := map[state.AccountKey]state.Usage{kA: use(100, 0, later), kB: staleLow}
-	if _, ok := Best(accs[:2], u, kA, set.ThresholdPct, now); ok {
+	if _, ok := Best(accs[:2], u, kA, SwitchPoint(set), now); ok {
 		t.Fatal("a stale 20% may be far higher by now")
 	}
-	if k, ok := Best(accs[:2], u, kA, set.ThresholdPct, later.Add(time.Second)); !ok || k != kB {
+	if k, ok := Best(accs[:2], u, kA, SwitchPoint(set), later.Add(time.Second)); !ok || k != kB {
 		t.Fatalf("after its reset it has room: %v %v", k, ok)
 	}
 }
@@ -258,9 +258,103 @@ func TestBestSkipsStaleTargetUntilItResets(t *testing.T) {
 func TestNearingWarnsOnlyJustBelowTheThreshold(t *testing.T) {
 	reset := now.Add(2 * time.Hour)
 	for pct, want := range map[float64]bool{84: false, 85: true, 94: true, 95: false} {
-		if near, until := Nearing(use(pct, 0, reset), set, now); near != want || (near && !until.Equal(reset)) {
-			t.Errorf("%v%%: near %v until %v", pct, near, until)
+		if w, until, near := Nearing(use(pct, 0, reset), set, now); near != want || (near && (!until.Equal(reset) || w.Name != "5-hour" || w.Pct != pct)) {
+			t.Errorf("%v%%: near %v until %v, %+v", pct, near, until, w)
 		}
+	}
+}
+
+func TestNearingFollowsTheSetting(t *testing.T) {
+	week := func(pct float64) state.Usage {
+		return state.Usage{FiveHour: &state.Window{Pct: 10, ResetsAt: now.Add(time.Hour)}, SevenDay: &state.Window{Pct: pct, ResetsAt: later}}
+	}
+	for _, c := range []struct {
+		warn, pct float64
+		want      bool
+	}{{20, 76, true}, {20, 74, false}, {5, 89, false}, {5, 91, true}, {0, 94, false}} {
+		s := set
+		s.WarnPct = c.warn
+		if w, until, near := Nearing(week(c.pct), s, now); near != c.want || near && (w.Name != "weekly" || w.Pct != c.pct || w.Full != 95 || !until.Equal(later)) {
+			t.Errorf("%v points before, at %v%%: near %v until %v, %+v", c.warn, c.pct, near, until, w)
+		}
+	}
+	// both are near: it is about the one with less room left
+	if w, until, near := Nearing(state.Usage{FiveHour: &state.Window{Pct: 92, ResetsAt: now.Add(time.Hour)}, SevenDay: &state.Window{Pct: 86, ResetsAt: later}}, set, now); !near || w.Name != "5-hour" || !until.Equal(later) {
+		t.Errorf("near %v until %v, %+v", near, until, w)
+	}
+}
+
+// The weekly limit can have a switch point of its own, higher or lower than the 5-hour one's.
+func TestWeeklySwitchPoint(t *testing.T) {
+	s := set
+	s.WeeklyPct = 80
+	for _, c := range []struct {
+		five, week float64
+		want       bool
+	}{{94, 79, false}, {95, 10, true}, {10, 80, true}} {
+		if got := Exhausted(use(c.five, c.week, later), s, now); got != c.want {
+			t.Errorf("%v%% and %v%%: full %v", c.five, c.week, got)
+		}
+	}
+	// the next account has to be under both points, by the margin
+	for _, c := range []struct {
+		five, week float64
+		want       bool
+	}{{84, 69, true}, {86, 10, false}, {10, 71, false}} {
+		u := map[state.AccountKey]state.Usage{kA: use(10, 81, later), kB: use(c.five, c.week, later)}
+		if d := Decide(now, active(), s, accs, u); d.Switch != c.want {
+			t.Errorf("to an account at %v%% and %v%%: %+v", c.five, c.week, d)
+		}
+		if got := LeavesEarly(u[kA], u[kB], s, now); got != c.want {
+			t.Errorf("Desktop, to an account at %v%% and %v%%: %v", c.five, c.week, got)
+		}
+	}
+	s.ThresholdPct, s.WeeklyPct = 80, 100
+	if Exhausted(use(79, 99, later), s, now) || !Exhausted(use(10, 100, later), s, now) || !Exhausted(use(80, 0, later), s, now) {
+		t.Error("the weekly limit can be used up while the 5-hour one keeps a reserve")
+	}
+	// at a real limit any account with room will do
+	u := map[state.AccountKey]state.Usage{kA: use(100, 10, later), kB: use(75, 99, later)}
+	if d := Decide(now, active(), s, accs, u); !d.Switch || d.Target != kB {
+		t.Errorf("at a real limit: %+v", d)
+	}
+}
+
+// How soon an account must have room again for baton to stay on it is the user's choice.
+func TestStayWithin(t *testing.T) {
+	in := func(d time.Duration) map[state.AccountKey]state.Usage {
+		return map[state.AccountKey]state.Usage{kA: use(97, 0, now.Add(d)), kB: use(10, 0, later)}
+	}
+	for _, c := range []struct {
+		within, reset time.Duration
+		stays         bool
+	}{{15 * time.Minute, 14 * time.Minute, true}, {15 * time.Minute, 16 * time.Minute, false}, {time.Hour, 50 * time.Minute, true}, {0, time.Minute, false}, {0, 0, false}} {
+		s := set
+		s.StayWithin = c.within
+		if d := Decide(now, active(), s, accs, in(c.reset)); d.Switch == c.stays || d.StayUntil.IsZero() == c.stays {
+			t.Errorf("stay %v, room again in %v: %+v", c.within, c.reset, d)
+		}
+		st := active()
+		st.ActiveCode, st.ActiveDesktop = &kB, &kA
+		if _, ok := DecideDesktop(now, st, s, accs, in(c.reset)); ok == c.stays {
+			t.Errorf("Desktop, stay %v, room again in %v: leaves %v", c.within, c.reset, ok)
+		}
+	}
+}
+
+// A margin or a warning larger than what is below the switch point would rule out every account, or never end.
+func TestMarginLeavesRoom(t *testing.T) {
+	s := set
+	s.ThresholdPct, s.HysteresisPct, s.WarnPct = 20, 50, 50
+	u := map[state.AccountKey]state.Usage{kA: use(20, 0, later), kB: use(9, 0, later)}
+	if d := Decide(now, active(), s, accs, u); !d.Switch || d.Target != kB {
+		t.Errorf("%+v", d)
+	}
+	if u[kB] = use(11, 0, later); Decide(now, active(), s, accs, u).Switch {
+		t.Error("the margin is gone")
+	}
+	if _, _, near := Nearing(use(0, 0, later), s, now); near {
+		t.Error("warned about an unused account")
 	}
 }
 
@@ -333,11 +427,11 @@ func TestBestFallsBackToAFailedReadingWithRoom(t *testing.T) {
 	b := use(3, 0, later)
 	b.FetchedAt, b.Err, b.ReadFailed = now.Add(-40*time.Minute), "HTTP 429", true
 	u := map[state.AccountKey]state.Usage{kA: use(100, 0, later), kB: b, kC: use(40, 0, later)}
-	if k, ok := Best(accs, u, kA, set.ThresholdPct, now); !ok || k != kC {
+	if k, ok := Best(accs, u, kA, SwitchPoint(set), now); !ok || k != kC {
 		t.Fatalf("a good reading must win over a failed one: %v %v", k, ok)
 	}
 	delete(u, kC)
-	if k, ok := Best(accs, u, kA, set.ThresholdPct, now); !ok || k != kB {
+	if k, ok := Best(accs, u, kA, SwitchPoint(set), now); !ok || k != kB {
 		t.Fatalf("Best refuses what Decide switches to: %v %v", k, ok)
 	}
 }
@@ -369,14 +463,14 @@ func TestAFullModelLimitComesLast(t *testing.T) {
 	us := map[state.AccountKey]state.Usage{kA: use(99, 0, now.Add(time.Hour)), kB: full(now.Add(time.Hour)), kC: use(50, 50, now.Add(time.Hour))}
 	for _, s := range []string{state.StrategyBest, state.StrategyOrder} {
 		set := state.Settings{Strategy: s}
-		if k, ok := Next(accts, us, kA, 90, now, set); !ok || k != kC {
+		if k, ok := Next(accts, us, kA, Point{90, 90}, now, set); !ok || k != kC {
 			t.Errorf("%s: %v %v, want C", s, k, ok)
 		}
-		if k, ok := Next(accts[:2], us, kA, 90, now, set); !ok || k != kB {
+		if k, ok := Next(accts[:2], us, kA, Point{90, 90}, now, set); !ok || k != kB {
 			t.Errorf("%s, no other: %v %v, want B", s, k, ok)
 		}
 		reset := map[state.AccountKey]state.Usage{kB: full(now.Add(-time.Minute)), kC: us[kC]}
-		if k, ok := Next(accts, reset, kA, 90, now, set); !ok || k != kB {
+		if k, ok := Next(accts, reset, kA, Point{90, 90}, now, set); !ok || k != kB {
 			t.Errorf("%s, limit reset: %v %v, want B", s, k, ok)
 		}
 	}

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/DogukanK/baton/internal/codeauth"
+	"github.com/DogukanK/baton/internal/engine"
 	"github.com/DogukanK/baton/internal/keychain"
 	"github.com/DogukanK/baton/internal/oauth"
 	"github.com/DogukanK/baton/internal/paths"
@@ -657,20 +658,20 @@ func TestEarliestReset(t *testing.T) {
 		keyB:               {FiveHour: &state.Window{Pct: 99, ResetsAt: at(3)}, SevenDay: &state.Window{Pct: 10, ResetsAt: at(2)}},
 		{AccountUUID: "c"}: {FiveHour: &state.Window{Pct: 99, ResetsAt: at(0)}},
 	}
-	if got := earliestReset(accts, us, 85, now0); !got.Equal(at(3)) {
+	if got := earliestReset(accts, us, engine.Point{FiveHour: 85, SevenDay: 85}, now0); !got.Equal(at(3)) {
 		t.Fatalf("got %v", got)
 	}
 	// a rate-limited account is still blocked only by its windows over the limit, not by a low one
 	us[keyB] = state.Usage{Limited: true, FiveHour: &state.Window{Pct: 100, ResetsAt: at(4)}, SevenDay: &state.Window{Pct: 10, ResetsAt: at(9)}}
-	if got := earliestReset(accts, us, 85, now0); !got.Equal(at(4)) {
+	if got := earliestReset(accts, us, engine.Point{FiveHour: 85, SevenDay: 85}, now0); !got.Equal(at(4)) {
 		t.Fatalf("limited: got %v", got)
 	}
-	if got := earliestReset(accts, nil, 85, now0); !got.IsZero() {
+	if got := earliestReset(accts, nil, engine.Point{FiveHour: 85, SevenDay: 85}, now0); !got.IsZero() {
 		t.Fatalf("no readings: %v", got)
 	}
 	// a reset that has already passed is no answer: B's 5h window reset an hour ago, so A's 7d one is next
 	us[keyB] = state.Usage{FiveHour: &state.Window{Pct: 100, ResetsAt: at(-1)}}
-	if got := earliestReset(accts, us, 85, now0); !got.Equal(at(50)) {
+	if got := earliestReset(accts, us, engine.Point{FiveHour: 85, SevenDay: 85}, now0); !got.Equal(at(50)) {
 		t.Fatalf("past reset: got %v", got)
 	}
 }
@@ -974,7 +975,7 @@ func TestTickWarnsOnceBeforeTheSwitchPoint(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	msg := "work is at 88%. baton moves Claude Code to home at 95%."
+	msg := "work is at 88% of its 5-hour limit. baton moves Claude Code to home at 95%."
 	if n := countOf(e.notes, msg); n != 1 {
 		t.Fatalf("warning sent %d times; notes = %q", n, e.notes)
 	}
@@ -1279,6 +1280,32 @@ func TestSwitchAndAddFixClaudeJSONFirst(t *testing.T) {
 	})
 }
 
+// The limit that is nearly used up can be the weekly one, with a switch point of its own.
+func TestWarningNamesTheLimit(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.autoSwitch(t)
+	e.set(t, "weekly", "87.5")
+	warn := func() {
+		t.Helper()
+		accts, _ := e.a.Store.Accounts()
+		us := map[state.AccountKey]state.Usage{
+			keyA: {FiveHour: &state.Window{Pct: 30, ResetsAt: now0.Add(time.Hour)}, SevenDay: &state.Window{Pct: 79, ResetsAt: now0.Add(50 * time.Hour)}},
+			keyB: {FiveHour: &state.Window{Pct: 10, ResetsAt: now0.Add(time.Hour)}, SevenDay: &state.Window{Pct: 20, ResetsAt: now0.Add(50 * time.Hour)}},
+		}
+		if err := e.a.warnNearing(accts, e.state(t), us, e.config(t).Settings, now0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.set(t, "warn", "off")
+	if warn(); len(e.notes) != 0 {
+		t.Fatalf("notes = %q", e.notes)
+	}
+	e.set(t, "warn", "10")
+	if warn(); !slices.Equal(e.notes, []string{"work is at 79% of its weekly limit. baton moves Claude Code to home at 87.5%."}) {
+		t.Fatalf("notes = %q", e.notes)
+	}
+}
+
 func TestWarningNamesTheAccountAutoSwitchWouldPick(t *testing.T) {
 	e := newSwitchEnv(t)
 	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 90}, limit: map[string]string{"at-B": ""}}
@@ -1286,7 +1313,7 @@ func TestWarningNamesTheAccountAutoSwitchWouldPick(t *testing.T) {
 	e.autoSwitch(t)
 	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyB: {FiveHour: &state.Window{Pct: 3, ResetsAt: hour()}, FetchedAt: time.Now().Add(-40 * time.Minute)}})
 	e.tickAt(t, 0)
-	if !slices.Contains(e.notes, "work is at 90%. baton moves Claude Code to home at 95%.") {
+	if !slices.Contains(e.notes, "work is at 90% of its 5-hour limit. baton moves Claude Code to home at 95%.") {
 		t.Fatalf("notes = %q", e.notes)
 	}
 }

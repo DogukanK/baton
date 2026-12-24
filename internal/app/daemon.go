@@ -996,7 +996,7 @@ func (a *App) autoSwitch(ctx context.Context) error {
 	case d.NotifyAllExhausted:
 		a.logf("all accounts are near their limit")
 		msg := "All accounts are near their limit. Staying on " + a.displayName(*st.ActiveCode) + "."
-		if at := earliestReset(accts, us, set.ThresholdPct, now); !at.IsZero() {
+		if at := earliestReset(accts, us, engine.SwitchPoint(set), now); !at.IsZero() {
 			msg += " Earliest reset: " + clockLabel(at, now) + "."
 		}
 		a.notify(msg)
@@ -1052,23 +1052,16 @@ func (a *App) decideDesktop(accts []state.Account, us map[state.AccountKey]state
 // will go.
 func (a *App) warnNearing(accts []state.Account, st state.State, us map[state.AccountKey]state.Usage, set state.Settings, now time.Time) error {
 	cur := *st.ActiveCode
-	near, until := engine.Nearing(us[cur], set, now)
+	w, until, near := engine.Nearing(us[cur], set, now)
 	if !near || (st.WarnedAccount != nil && *st.WarnedAccount == cur && now.Before(st.WarnedUntil)) {
 		return nil
 	}
 	if until.IsZero() {
 		until = now.Add(time.Hour)
 	}
-	u := us[cur]
-	pct := 0.0
-	for _, w := range []*state.Window{u.FiveHour, u.SevenDay} {
-		if w != nil && w.ResetsAt.After(now) {
-			pct = max(pct, w.Pct)
-		}
-	}
-	msg := fmt.Sprintf("%s is at %.0f%%. ", a.displayName(cur), pct)
-	if next, ok := engine.Next(accts, us, cur, set.ThresholdPct-set.HysteresisPct, now, set); ok {
-		msg += fmt.Sprintf("baton moves Claude Code to %s at %.0f%%.", a.displayName(next), set.ThresholdPct)
+	msg := fmt.Sprintf("%s is at %.0f%% of its %s limit. ", a.displayName(cur), w.Pct, w.Name)
+	if next, ok := engine.Next(accts, us, cur, engine.SwitchPoint(set).Under(set.HysteresisPct), now, set); ok {
+		msg += fmt.Sprintf("baton moves Claude Code to %s at %g%%.", a.displayName(next), w.Full)
 	} else {
 		msg += "Every other account is nearly full too."
 	}
@@ -1076,18 +1069,17 @@ func (a *App) warnNearing(accts []state.Account, st state.State, us map[state.Ac
 	return a.updateState(func(s *state.State) { s.WarnedAccount, s.WarnedUntil = &cur, until })
 }
 
-// earliestReset is when the first account gets room again: per account, the last reset among its windows at or
-// over limitPct that are still ahead of now. Zero when no reset time is known.
-func earliestReset(accts []state.Account, us map[state.AccountKey]state.Usage, limitPct float64, now time.Time) time.Time {
+// earliestReset is when the first account gets room again: per account, the last reset among its limits that are full by
+// p at now. Zero when no reset time is known.
+func earliestReset(accts []state.Account, us map[state.AccountKey]state.Usage, p engine.Point, now time.Time) time.Time {
 	var first time.Time
 	for _, x := range accts {
 		if x.Disabled || x.Unhealthy {
 			continue
 		}
-		u := us[x.Key]
 		var at time.Time
-		for _, w := range []*state.Window{u.FiveHour, u.SevenDay} {
-			if w != nil && w.Pct >= limitPct && w.ResetsAt.After(now) && w.ResetsAt.After(at) {
+		for _, w := range p.Windows(us[x.Key], now) {
+			if w.Pct >= w.Full && w.ResetsAt.After(at) {
 				at = w.ResetsAt
 			}
 		}

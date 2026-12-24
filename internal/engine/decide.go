@@ -17,29 +17,68 @@ type Decision struct {
 	StayUntil          time.Time // the account in use is out, but has room again so soon that leaving it gains nothing
 }
 
-// maxPct is the higher of the 5h and 7d percentages at now; ok is false when usage has no numbers. A window whose
-// reset time has passed counts as 0. A failed or rate-limited reading keeps its last numbers: usage only grows
-// inside a window, so they are a floor until the reset.
-func maxPct(u state.Usage, now time.Time) (pct float64, ok bool) {
-	if now.Before(u.HitUntil) && u.HitModel == "" { // a limit the usage endpoint doesn't show yet, or doesn't report at all
-		return 100, true
+// Point is the usage of each of an account's limits from which on that limit counts as full.
+type Point struct{ FiveHour, SevenDay float64 }
+
+// RealLimit is where Claude refuses requests.
+var RealLimit = Point{100, 100}
+
+// SwitchPoint is where auto-switch leaves an account.
+func SwitchPoint(set state.Settings) Point {
+	if set.WeeklyPct == 0 {
+		return Point{set.ThresholdPct, set.ThresholdPct}
 	}
-	for _, w := range []*state.Window{u.FiveHour, u.SevenDay} {
-		if w == nil {
-			continue
-		}
-		ok = true
-		if w.ResetsAt.IsZero() || !w.ResetsAt.Before(now) {
-			pct = max(pct, w.Pct)
-		}
-	}
-	return pct, ok
+	return Point{set.ThresholdPct, set.WeeklyPct}
 }
 
-// Exhausted reports whether usage has numbers at or over the threshold at now.
+// Under is p, lower by so many percentage points, but by half of it at most: below a low switch point something has to
+// be left.
+func (p Point) Under(points float64) Point {
+	return Point{p.FiveHour - min(points, p.FiveHour/2), p.SevenDay - min(points, p.SevenDay/2)}
+}
+
+// Window is one of an account's limits.
+type Window struct {
+	Name string // as in "its weekly limit"
+	state.Window
+	Full float64 // the usage from which on it counts as full
+}
+
+// Windows are the limits u has numbers for, without those whose reset time has passed at now: they count as 0. A failed
+// or rate-limited reading keeps its last numbers: usage only grows inside a window, so they are a floor until the reset.
+func (p Point) Windows(u state.Usage, now time.Time) (ws []Window) {
+	add := func(name string, w *state.Window, full float64) {
+		if w != nil && (w.ResetsAt.IsZero() || !w.ResetsAt.Before(now)) {
+			ws = append(ws, Window{name, *w, full})
+		}
+	}
+	add("5-hour", u.FiveHour, p.FiveHour)
+	add("weekly", u.SevenDay, p.SevenDay)
+	return ws
+}
+
+// hit reports whether Claude Code ran into a limit at now that the usage endpoint doesn't show yet, or doesn't report at all.
+func hit(u state.Usage, now time.Time) bool { return now.Before(u.HitUntil) && u.HitModel == "" }
+
+// over reports whether one of u's limits is full at now.
+func (p Point) over(u state.Usage, now time.Time) bool {
+	return hit(u, now) || slices.ContainsFunc(p.Windows(u, now), func(w Window) bool { return w.Pct >= w.Full })
+}
+
+// maxPct is the higher of the 5h and 7d percentages at now; ok is false when usage has no numbers.
+func maxPct(u state.Usage, now time.Time) (pct float64, ok bool) {
+	if hit(u, now) {
+		return 100, true
+	}
+	for _, w := range RealLimit.Windows(u, now) {
+		pct = max(pct, w.Pct)
+	}
+	return pct, u.FiveHour != nil || u.SevenDay != nil
+}
+
+// Exhausted reports whether usage has numbers at or over the switch point at now.
 func Exhausted(u state.Usage, set state.Settings, now time.Time) bool {
-	pct, ok := maxPct(u, now)
-	return ok && pct >= set.ThresholdPct
+	return SwitchPoint(set).over(u, now)
 }
 
 // StoppedModel is the model whose own weekly limit just stopped Claude Code on the account, "" when none did. The
@@ -65,17 +104,14 @@ func ModelOut(u state.Usage, model string, now time.Time) bool {
 	return slices.ContainsFunc(u.Models, func(m state.Model) bool { return m.Name == model && full(m, now) })
 }
 
-// stayMargin is how near a reset must be for baton not to leave an account that is out.
-const stayMargin = 15 * time.Minute
-
-// BackSoon is when usage is below pct again, if that is within stayMargin. Claude waits at a limit and goes on by
-// itself after the reset; a change of login would end that wait. It is zero when nothing is at pct, or when it takes
-// longer or nobody knows how long.
-func BackSoon(u state.Usage, pct float64, now time.Time) (at time.Time) {
-	for _, w := range []*state.Window{u.FiveHour, u.SevenDay} {
+// BackSoon is when usage is below p again, if that is at most within away. Claude waits at a limit and goes on by itself
+// after the reset; a change of login would end that wait. It is zero when nothing is at p, or when it takes longer or
+// nobody knows how long.
+func BackSoon(u state.Usage, p Point, within time.Duration, now time.Time) (at time.Time) {
+	for _, w := range p.Windows(u, now) {
 		switch {
-		case w == nil, w.Pct < pct, !w.ResetsAt.IsZero() && w.ResetsAt.Before(now):
-		case w.ResetsAt.IsZero(), w.ResetsAt.Sub(now) > stayMargin:
+		case w.Pct < w.Full:
+		case within == 0, w.ResetsAt.IsZero(), w.ResetsAt.Sub(now) > within:
 			return time.Time{}
 		case w.ResetsAt.After(at):
 			at = w.ResetsAt
@@ -84,29 +120,30 @@ func BackSoon(u state.Usage, pct float64, now time.Time) (at time.Time) {
 	return at
 }
 
-// WarnMargin is how far below the switch point baton warns that the active account is nearly full.
-const WarnMargin = 10
-
-// Nearing reports whether usage is within WarnMargin of the threshold but not over it, and until when that holds:
-// the reset of the window that is near. until is zero when no reset time is known.
-func Nearing(u state.Usage, set state.Settings, now time.Time) (near bool, until time.Time) {
-	pct, ok := maxPct(u, now)
-	if !ok || pct < set.ThresholdPct-WarnMargin || pct >= set.ThresholdPct {
-		return false, time.Time{}
+// Nearing reports whether usage is close to the switch point, by the warn setting, but not over it: which limit is
+// closest, and until when that holds, the last reset of those that are close. until is zero when that isn't known.
+func Nearing(u state.Usage, set state.Settings, now time.Time) (w Window, until time.Time, near bool) {
+	p := SwitchPoint(set)
+	if set.WarnPct == 0 || p.over(u, now) {
+		return w, until, false
 	}
-	for _, w := range []*state.Window{u.FiveHour, u.SevenDay} {
-		if w != nil && w.Pct >= set.ThresholdPct-WarnMargin && w.ResetsAt.After(until) {
-			until = w.ResetsAt
+	warn := p.Under(set.WarnPct).Windows(u, now)
+	for i, x := range p.Windows(u, now) {
+		if x.Pct < warn[i].Full {
+			continue
+		}
+		if !near || x.Full-x.Pct < w.Full-w.Pct {
+			w = x
+		}
+		if near = true; x.ResetsAt.After(until) {
+			until = x.ResetsAt
 		}
 	}
-	return true, until
+	return w, until, near
 }
 
 // Limited reports whether usage is at 100% at now: Claude refuses requests until a reset.
-func Limited(u state.Usage, now time.Time) bool {
-	pct, ok := maxPct(u, now)
-	return ok && pct >= 100
-}
+func Limited(u state.Usage, now time.Time) bool { return RealLimit.over(u, now) }
 
 // HasRoom reports whether nothing says that Claude refuses requests at now: no limit of the account is used up and,
 // with a model given, neither is that model's.
@@ -117,7 +154,7 @@ func HasRoom(u state.Usage, model string, now time.Time) bool {
 	return model == "" || StoppedModel(u, now) != model && !ModelOut(u, model, now)
 }
 
-// staleMargin is how far below the target limit a failed reading's last numbers must be for the fallback in
+// staleMargin is how far below limit a failed reading's last numbers must be for the fallback in
 // Best to trust it: usage may have grown since, but rarely by this much.
 const staleMargin = 30
 
@@ -125,17 +162,17 @@ const staleMargin = 30
 const staleMaxAge = 2 * time.Hour
 
 // target reports an account's max(5h, 7d) at now and whether it may be switched to: enabled, healthy, its saved
-// login working, and below limitPct. A failed usage request (ReadFailed) leaves old numbers, which may understate
+// login working, and below limit. A failed usage request (ReadFailed) leaves old numbers, which may understate
 // the account's use. strict: it only qualifies once its windows have reset. Not strict: also when those numbers sit
-// staleMargin below limitPct.
-func target(a state.Account, u state.Usage, exclude state.AccountKey, limitPct float64, now time.Time, strict bool) (float64, bool) {
+// staleMargin below limit.
+func target(a state.Account, u state.Usage, exclude state.AccountKey, limit Point, now time.Time, strict bool) (float64, bool) {
 	p, ok := maxPct(u, now)
 	switch {
-	case a.Key == exclude, a.Disabled, a.Unhealthy, a.RefreshFailures > 0, !ok, p >= limitPct:
+	case a.Key == exclude, a.Disabled, a.Unhealthy, a.RefreshFailures > 0, !ok, limit.over(u, now):
 		return p, false
 	case u.Err != "" && !u.ReadFailed: // the saved login fails: switching to it would too, however much room it has
 		return p, false
-	case u.Err != "" && p > 0 && (strict || p > limitPct-staleMargin || now.Sub(u.FetchedAt) > staleMaxAge):
+	case u.Err != "" && p > 0 && (strict || limit.Under(staleMargin).over(u, now) || now.Sub(u.FetchedAt) > staleMaxAge):
 		return p, false
 	}
 	return p, true
@@ -171,19 +208,19 @@ func prefer(accts []state.Account, usage map[state.AccountKey]state.Usage, now t
 // Best picks the account target allows whose max(5h, 7d) at now is lowest; ties go to the earlier 5h reset. InOrder
 // picks by slot instead. Usage reads fail often (429s), so with no good reading to go by, an account whose last
 // numbers leave plenty of room is picked too. One with a model's weekly limit full is the last choice.
-func Best(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limitPct float64, now time.Time) (state.AccountKey, bool) {
+func Best(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limit Point, now time.Time) (state.AccountKey, bool) {
 	return prefer(accts, usage, now, func(from []state.Account, strict bool) (state.AccountKey, bool) {
-		return best(from, usage, exclude, limitPct, now, strict)
+		return best(from, usage, exclude, limit, now, strict)
 	})
 }
 
-func best(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limitPct float64, now time.Time, strict bool) (state.AccountKey, bool) {
+func best(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limit Point, now time.Time, strict bool) (state.AccountKey, bool) {
 	var best *state.Account
 	var bestPct float64
 	var bestReset time.Time
 	for i, a := range accts {
 		u := usage[a.Key]
-		p, ok := target(a, u, exclude, limitPct, now, strict)
+		p, ok := target(a, u, exclude, limit, now, strict)
 		if !ok {
 			continue
 		}
@@ -202,18 +239,18 @@ func best(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude
 }
 
 // InOrder picks the first account by slot, the order shown in baton list, that is enabled, healthy, not exclude
-// and below limitPct, falling back like Best. It is the "order" strategy: use up accounts one after another, in the
+// and below limit, falling back like Best. It is the "order" strategy: use up accounts one after another, in the
 // order you set.
-func InOrder(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limitPct float64, now time.Time) (state.AccountKey, bool) {
+func InOrder(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limit Point, now time.Time) (state.AccountKey, bool) {
 	return prefer(accts, usage, now, func(from []state.Account, strict bool) (state.AccountKey, bool) {
-		return inOrder(from, usage, exclude, limitPct, now, strict)
+		return inOrder(from, usage, exclude, limit, now, strict)
 	})
 }
 
-func inOrder(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limitPct float64, now time.Time, strict bool) (state.AccountKey, bool) {
+func inOrder(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limit Point, now time.Time, strict bool) (state.AccountKey, bool) {
 	var best *state.Account
 	for i, a := range accts {
-		if _, ok := target(a, usage[a.Key], exclude, limitPct, now, strict); !ok {
+		if _, ok := target(a, usage[a.Key], exclude, limit, now, strict); !ok {
 			continue
 		}
 		if best == nil || a.Slot < best.Slot {
@@ -227,20 +264,20 @@ func inOrder(accts []state.Account, usage map[state.AccountKey]state.Usage, excl
 }
 
 // Next picks the auto-switch target with the strategy in set: "order" uses InOrder, anything else Best.
-func Next(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limitPct float64, now time.Time, set state.Settings) (state.AccountKey, bool) {
+func Next(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limit Point, now time.Time, set state.Settings) (state.AccountKey, bool) {
 	if set.Strategy == state.StrategyOrder {
-		return InOrder(accts, usage, exclude, limitPct, now)
+		return InOrder(accts, usage, exclude, limit, now)
 	}
-	return Best(accts, usage, exclude, limitPct, now)
+	return Best(accts, usage, exclude, limit, now)
 }
 
 // TargetLimit is the most a switch target may have used. Below a real limit the hysteresis margin keeps baton
 // from flapping between two nearly full accounts; at a real limit any account with room beats staying.
-func TargetLimit(cur state.Usage, set state.Settings, now time.Time) float64 {
+func TargetLimit(cur state.Usage, set state.Settings, now time.Time) Point {
 	if Limited(cur, now) {
-		return set.ThresholdPct
+		return SwitchPoint(set)
 	}
-	return set.ThresholdPct - set.HysteresisPct
+	return SwitchPoint(set).Under(set.HysteresisPct)
 }
 
 // Decide picks a switch target for Claude Code with the strategy in set. An account that is out leaves for any with
@@ -269,7 +306,7 @@ func Decide(now time.Time, st state.State, set state.Settings, accts []state.Acc
 	if !out {
 		return Decision{Switch: true, Target: target, Reason: "active account stopped at its " + model + " limit"}
 	}
-	if at := BackSoon(cur, set.ThresholdPct, now); !at.IsZero() {
+	if at := BackSoon(cur, SwitchPoint(set), set.StayWithin, now); !at.IsZero() {
 		return Decision{StayUntil: at}
 	}
 	curPct, _ := maxPct(cur, now)
@@ -292,7 +329,7 @@ func DecideDesktop(now time.Time, st state.State, set state.Settings, accts []st
 	}
 	cur := usage[on]
 	out, model := Exhausted(cur, set, now), StillStopped(cur, since, now)
-	if !out && model == "" || out && !BackSoon(cur, set.ThresholdPct, now).IsZero() {
+	if !out && model == "" || out && !BackSoon(cur, SwitchPoint(set), set.StayWithin, now).IsZero() {
 		return state.AccountKey{}, false
 	}
 	if out {
@@ -323,8 +360,8 @@ func DecideDesktop(now time.Time, st state.State, set state.Settings, accts []st
 // LeavesEarly reports whether Desktop may leave an account that isn't full yet: it is at the switch point, and the one
 // Desktop would move to clearly has more room.
 func LeavesEarly(cur, to state.Usage, set state.Settings, now time.Time) bool {
-	p, ok := maxPct(to, now)
-	return Exhausted(cur, set, now) && ok && to.Err == "" && p < set.ThresholdPct-set.HysteresisPct
+	_, ok := maxPct(to, now)
+	return Exhausted(cur, set, now) && ok && to.Err == "" && !SwitchPoint(set).Under(set.HysteresisPct).over(to, now)
 }
 
 // earlier reports whether a resets before b; a zero time sorts last.

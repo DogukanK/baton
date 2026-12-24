@@ -15,8 +15,11 @@ import (
 // Settings are what the user can change, from settings.json. AllSettings says what each is for.
 type Settings struct {
 	ThresholdPct, HysteresisPct    float64
-	Strategy                       string // StrategyBest or StrategyOrder
+	WeeklyPct                      float64 // ThresholdPct for the 7-day limit; 0: the same
+	WarnPct                        float64 // 0: never
+	Strategy                       string  // StrategyBest or StrategyOrder
 	Cooldown, PollEvery, InputIdle time.Duration
+	StayWithin                     time.Duration // 0: never
 	KeepSessions                   bool
 	AutoContinue                   bool
 	ChatHandoff                    bool
@@ -54,19 +57,25 @@ var AllSettings = []Setting{
 	{Name: "autoswitch", Label: "Auto-switch", Default: "on", values: onOff{},
 		Help: "switch by itself when an account is nearly full",
 		at:   func(c *Config) any { return &c.AutoSwitch }},
-	{Name: "threshold", Label: "Switch at", Default: "95%", values: percent(20, 100), Offer: []string{"80%", "90%", "95%", "98%"},
+	{Name: "threshold", Label: "Switch at", Default: "95%", values: percent(20, 100, "", ""), Offer: []string{"80%", "90%", "95%", "98%"},
 		Help: "how full an account gets before baton switches",
 		key:  "thresholdPct", at: func(c *Config) any { return &c.ThresholdPct }},
+	{Name: "weekly", Label: "Weekly limit", Default: "same", values: percent(20, 100, "same", "Same"), Offer: []string{"same", "80%", "90%", "95%", "98%", "100%"},
+		Help: "the switch point of the 7-day limit, if it should have its own",
+		key:  "weeklyPct", at: func(c *Config) any { return &c.WeeklyPct }},
 	{Name: "strategy", Label: "Next account", Default: StrategyBest, values: oneOf{{StrategyBest, "The one with the most room"}, {StrategyOrder, "The next one in order"}},
 		Help: "best: the one with the most room; order: the first one with room, in your order",
 		key:  "strategy", at: func(c *Config) any { return &c.Strategy }},
 
-	{Name: "margin", Group: "Switching", Label: "Room the next account needs", Default: "10", values: points(0, 50), Offer: []string{"5", "10", "20", "30"},
+	{Name: "margin", Group: "Switching", Label: "Room the next account needs", Default: "10", values: points(0, 50, "", ""), Offer: []string{"5", "10", "20", "30"},
 		Help: "how many points below the switch point the next account has to be",
 		key:  "hysteresisPct", at: func(c *Config) any { return &c.HysteresisPct }},
 	{Name: "cooldown", Group: "Switching", Label: "Pause between switches", Default: "5m", values: span(10*time.Second, 24*time.Hour, "off", "None"), Offer: []string{"off", "1m", "5m", "15m", "1h"},
 		Help: "how long auto-switch rests after a switch",
 		key:  "cooldown", at: func(c *Config) any { return &c.Cooldown }},
+	{Name: "stay", Group: "Switching", Label: "Stay if there is room again within", Default: "15m", values: span(time.Minute, 5*time.Hour, "off", "Don't wait"), Offer: []string{"off", "5m", "15m", "30m", "1h"},
+		Help: "don't leave a full account that has room again within this time",
+		key:  "stayWithin", at: func(c *Config) any { return &c.StayWithin }},
 	{Name: "poll", Group: "Switching", Label: "Look every", Default: "1m", values: span(20*time.Second, time.Hour, "", ""), Offer: []string{"30s", "1m", "2m", "3m"},
 		Help: "how often baton looks whether there is something to do",
 		key:  "pollEvery", at: func(c *Config) any { return &c.PollEvery }},
@@ -74,6 +83,10 @@ var AllSettings = []Setting{
 	{Name: "away", Group: "Claude Desktop", Label: "You're away after", Default: "1m", values: span(5*time.Second, time.Hour, "off", "Don't check"), Offer: []string{"off", "30s", "1m", "2m", "5m"},
 		Help: "while Desktop is in front, it restarts only this long after your last key or click",
 		key:  "inputIdle", at: func(c *Config) any { return &c.InputIdle }},
+
+	{Name: "warn", Group: "Notifications", Label: "Warn before the switch point", Default: "10", values: points(1, 50, "off", "Don't warn"), Offer: []string{"off", "5", "10", "20"},
+		Help: "how many points before the switch point baton tells you",
+		key:  "warnPct", at: func(c *Config) any { return &c.WarnPct }},
 
 	{Name: "sessions", Group: "Chats and sessions", Label: "Keep open sessions going", Default: "off", values: onOff{},
 		Help: "Claude Code doesn't stop open sessions after a switch to ask about the account",
@@ -312,14 +325,18 @@ func readNumber(s string) (float64, bool) {
 
 func number(n float64) string { return strconv.FormatFloat(n, 'f', -1, 64) }
 
-func percent(min, max float64) values {
+// percent and points are numbers. zero, if it isn't "", is the word for 0, which the menu shows as zeroLabel.
+func percent(min, max float64, zero, zeroLabel string) values {
 	show := func(n float64) string { return number(n) + "%" }
-	return amount[float64]{min: min, max: max, takes: "a number from " + number(min) + " to " + number(max), read: readNumber, write: show, show: show}
+	return numbers(min, max, Choice{zero, zeroLabel}, show, show)
 }
 
-func points(min, max float64) values {
-	return amount[float64]{min: min, max: max, takes: "a number from " + number(min) + " to " + number(max), read: readNumber, write: number,
-		show: func(n float64) string { return count(number(n), "point") }}
+func points(min, max float64, zero, zeroLabel string) values {
+	return numbers(min, max, Choice{zero, zeroLabel}, number, func(n float64) string { return count(number(n), "point") })
+}
+
+func numbers(min, max float64, zero Choice, write, show func(float64) string) values {
+	return amount[float64]{min: min, max: max, zero: zero, takes: "a number from " + number(min) + " to " + number(max), read: readNumber, write: write, show: show}
 }
 
 // span is a time. off, if it isn't "", is the word for none at all, which the menu shows as offLabel.
