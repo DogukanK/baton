@@ -75,6 +75,34 @@ func TestDecideCooldown(t *testing.T) {
 	}
 }
 
+// The user can set a long pause. Once a limit has stopped the work it isn't kept: nothing would happen for all that time,
+// and the hook that is to wake the session waits 4 minutes.
+func TestDecidePauseWhenWorkHasStopped(t *testing.T) {
+	fable := use(40, 30, later)
+	fable.HitModel, fable.HitUntil = "Fable", now.Add(20*time.Minute)
+	for _, c := range []struct {
+		name  string
+		pause time.Duration
+		cur   state.Usage
+		since time.Duration
+		want  bool
+	}{
+		{"nearly full", time.Hour, use(99, 0, later), 59 * time.Minute, false},
+		{"nearly full, the pause is over", time.Hour, use(99, 0, later), time.Hour, true},
+		{"used up just after the switch", time.Hour, use(100, 0, later), 4 * time.Minute, false},
+		{"used up", time.Hour, use(100, 0, later), 5 * time.Minute, true},
+		{"Claude Code said so", time.Hour, state.Usage{HitUntil: now.Add(time.Minute)}, 5 * time.Minute, true},
+		{"stopped at one model's limit", time.Hour, fable, 5 * time.Minute, true},
+		{"used up, a short pause", time.Minute, use(100, 0, later), time.Minute, true},
+	} {
+		own, st := set, active()
+		own.Cooldown, st.LastSwitch = c.pause, now.Add(-c.since)
+		if d := Decide(now, st, own, accs, map[state.AccountKey]state.Usage{kA: c.cur, kB: use(10, 0, later)}); d.Switch != c.want {
+			t.Errorf("%s, %v after the last switch: %+v, want a switch: %v", c.name, c.since, d, c.want)
+		}
+	}
+}
+
 // With a low switch point an account can be over it and still have half of its limit left. That beats one Claude refuses.
 func TestDecideLeavesAUsedUpAccountOverALowSwitchPoint(t *testing.T) {
 	low := func(threshold, weekly float64, strategy string) state.Settings {

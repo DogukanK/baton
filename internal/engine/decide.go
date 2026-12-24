@@ -91,6 +91,9 @@ func StoppedModel(u state.Usage, now time.Time) string {
 	return ""
 }
 
+// Stopped reports whether work on the account has stopped at now: it is used up, or Claude Code ran into one model's limit.
+func Stopped(u state.Usage, now time.Time) bool { return Limited(u, now) || StoppedModel(u, now) != "" }
+
 // StillStopped is StoppedModel for a switch that has been waiting since then. A stop that counted at that time, or came
 // later, does while that limit is used up, for a day: the chat it stopped waits for the switch.
 func StillStopped(u state.Usage, since, now time.Time) string {
@@ -286,6 +289,10 @@ func targetLimits(cur state.Usage, set state.Settings, now time.Time) []Point {
 	return []Point{SwitchPoint(set).Under(set.HysteresisPct)}
 }
 
+// stoppedPause is the longest baton rests after a switch once work has stopped. The hook that wakes a stopped session
+// waits 4 minutes for the next one.
+const stoppedPause = 5 * time.Minute
+
 // Decide picks a switch target for Claude Code with the strategy in set. An account that is out leaves for any with
 // room, unless auto-continue is off and it has room again soon (BackSoon). One that is only out of a single model
 // (StoppedModel) leaves just for an account with room for that model.
@@ -298,7 +305,11 @@ func Decide(now time.Time, st state.State, set state.Settings, accts []state.Acc
 	if !out && model == "" {
 		return Decision{}
 	}
-	if !st.LastSwitch.IsZero() && now.Sub(st.LastSwitch).Abs() < set.Cooldown { // Abs: a switch dated far ahead (the clock was wrong) is no reason to wait
+	pause := set.Cooldown
+	if Stopped(cur, now) {
+		pause = min(pause, stoppedPause)
+	}
+	if !st.LastSwitch.IsZero() && now.Sub(st.LastSwitch).Abs() < pause { // Abs: a switch dated far ahead (the clock was wrong) is no reason to wait
 		return Decision{}
 	}
 	if !out {
