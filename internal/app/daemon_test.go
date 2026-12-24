@@ -1307,6 +1307,39 @@ func TestWarningNamesTheAccountAutoSwitchWouldPick(t *testing.T) {
 }
 
 // While an automatic Desktop switch waits for Desktop's account to run out, that account is read even if disabled.
+func TestDesktopGoesByItsOwnAccountsLimit(t *testing.T) {
+	for _, disabled := range []bool{false, true} { // left out of auto-switch, it is still the account Desktop has to leave
+		e := newSwitchEnv(t)
+		api := &fakeAPI{usage: map[string]int{"at-" + acctA: 90, "at-B": 20}}
+		api.serve(t, e)
+		e.autoSwitch(t)
+		e.pendingB(t)
+		e.a.updateState(func(s *state.State) { s.ClearPending() }) // the user put Desktop back on A by hand
+		e.a.Store.SaveUsage(nil)
+		e.kc.Set("baton", acctA+":"+orgA+":code", []byte(credsJSON(acctA, hour())))
+		if err := e.a.SetDisabledKey(keyA, disabled); err != nil {
+			t.Fatal(err)
+		}
+		e.a.idle = func() (time.Duration, error) { return 2 * time.Minute, nil } // no quiet moment
+		e.notes = nil
+		e.tickAt(t, 0)
+		if st := e.state(t); *st.ActiveCode != keyB || st.PendingDesktop != nil {
+			t.Fatalf("disabled %v: A has room, state = %+v", disabled, st)
+		}
+		api.set(func() { api.usage["at-"+acctA] = 97 })
+		e.tickAt(t, usageEvery)
+		if st := e.state(t); st.PendingDesktop == nil || *st.PendingDesktop != keyB || st.PendingManual || st.PendingReason != "waiting for a quiet moment" {
+			t.Fatalf("disabled %v: at the switch point, state = %+v", disabled, st)
+		}
+		api.set(func() { api.usage["at-"+acctA] = 100 })
+		e.tickAt(t, 2*usageEvery)
+		e.wantDesktopOn(t, keyB, 1)
+		if st := e.state(t); *st.ActiveCode != keyB {
+			t.Fatalf("disabled %v: Claude Code moved: %+v", disabled, st)
+		}
+	}
+}
+
 func TestTickReadsDisabledAccountDesktopIsLeaving(t *testing.T) {
 	e := newSwitchEnv(t)
 	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 97, "at-B": 10}}
@@ -1316,8 +1349,9 @@ func TestTickReadsDisabledAccountDesktopIsLeaving(t *testing.T) {
 	if err := e.a.SetDisabledKey(keyA, true); err != nil {
 		t.Fatal(err)
 	}
+	e.a.idle = func() (time.Duration, error) { return 2 * time.Minute, nil } // no quiet moment, so Desktop stays until the limit
 	e.tickAt(t, 0)
-	if st := e.state(t); *st.ActiveCode != keyB || st.PendingDesktop == nil || st.PendingReason != "account still has room" {
+	if st := e.state(t); *st.ActiveCode != keyB || st.PendingDesktop == nil || st.PendingReason != "waiting for a quiet moment" {
 		t.Fatalf("state = %+v", st)
 	}
 	api.set(func() { api.usage["at-"+acctA] = 100 })

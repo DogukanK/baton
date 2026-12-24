@@ -20,13 +20,17 @@ type Process interface {
 	// Quit asks Desktop to quit and waits until it has, then 1 s more so cookies flush. Desktop asks the user first when
 	// it still has work; force skips that question. Once ctx ends, because baton itself has to, it gives up after QuitGrace.
 	Quit(ctx context.Context, force bool) error
+	// Commands counts what quitting Desktop would end besides its chats: commands Claude left running in the background,
+	// and those in the Code tab's terminals.
+	Commands() (int, error)
 	Launch() error
 	Activate() error
 }
 
-// sysProcess drives the real app; run and sleep are swapped in tests so the real app is never touched.
+// sysProcess drives the real app; its funcs are swapped in tests so the real app is never touched.
 type sysProcess struct {
 	run   func(ctx context.Context, name string, args ...string) error
+	out   func(ctx context.Context, name string, args ...string) ([]byte, error) // run with its output
 	sleep func(time.Duration)
 }
 
@@ -42,6 +46,9 @@ func SystemProcess() Process {
 	return sysProcess{
 		run: func(ctx context.Context, name string, args ...string) error {
 			return exec.CommandContext(ctx, name, args...).Run()
+		},
+		out: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return exec.CommandContext(ctx, name, args...).Output()
 		},
 		sleep: time.Sleep,
 	}
@@ -60,8 +67,14 @@ func (p sysProcess) Inside() (bool, error) {
 }
 
 func (p sysProcess) pgrep(opts ...string) (bool, error) {
-	args := append(opts, "-U", strconv.Itoa(os.Getuid()), "-x", "Claude") // exact name: any install location, not helpers
-	err := p.run(context.Background(), "/usr/bin/pgrep", args...)
+	return matched(p.run(context.Background(), "/usr/bin/pgrep", append(opts, mainProcess()...)...))
+}
+
+// mainProcess is the exact name, so any install location but not the helpers, and this user's.
+func mainProcess() []string { return []string{"-U", strconv.Itoa(os.Getuid()), "-x", "Claude"} }
+
+// matched reads pgrep's error: only its "no match" exit is a no.
+func matched(err error) (bool, error) {
 	var ee interface{ ExitCode() int }
 	switch {
 	case err == nil:
@@ -70,6 +83,50 @@ func (p sysProcess) pgrep(opts ...string) (bool, error) {
 		return false, nil
 	}
 	return false, fmt.Errorf("pgrep: %w", err)
+}
+
+func (p sysProcess) Commands() (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pids, err := p.out(ctx, "/usr/bin/pgrep", append([]string{"-a"}, mainProcess()...)...)
+	if running, err := matched(err); err != nil || !running {
+		return 0, err
+	}
+	ps, err := p.out(ctx, "/bin/ps", "-axww", "-U", strconv.Itoa(os.Getuid()), "-o", "pid=,ppid=,tty=,command=")
+	if err != nil {
+		return 0, fmt.Errorf("ps: %w", err)
+	}
+	return commands(string(ps), strings.Fields(string(pids))), nil
+}
+
+// commands counts the commands below the processes desktops in ps's list of pid, parent, terminal and command line. The
+// shell Claude runs a command in starts with a snapshot of the user's own. A terminal has its shell alone while nothing
+// runs in it.
+func commands(ps string, desktops []string) (n int) {
+	type process struct {
+		pid, tty string
+		claudes  bool // a command of Claude's
+	}
+	children := map[string][]process{}
+	for line := range strings.Lines(ps) {
+		if f := strings.Fields(line); len(f) > 3 {
+			children[f[1]] = append(children[f[1]], process{f[0], f[2], strings.Contains(line, "shell-snapshots")})
+		}
+	}
+	var count func(parent process)
+	count = func(parent process) {
+		for _, c := range children[parent.pid] {
+			if c.claudes || c.tty != "??" && c.tty == parent.tty {
+				n++
+				continue // what it started belongs to it
+			}
+			count(c)
+		}
+	}
+	for _, pid := range desktops {
+		count(process{pid: pid})
+	}
+	return n
 }
 
 func (p sysProcess) Quit(ctx context.Context, force bool) error {
@@ -95,7 +152,7 @@ func (p sysProcess) Quit(ctx context.Context, force bool) error {
 		if force && !termed && (osErr != nil || waited >= termAfter) {
 			termed = true
 			// same exact-name, current-uid match as Running(): main process only, never helpers or other users; plain TERM, never KILL
-			p.run(context.Background(), "/usr/bin/pkill", "-TERM", "-a", "-U", strconv.Itoa(os.Getuid()), "-x", "Claude")
+			p.run(context.Background(), "/usr/bin/pkill", append([]string{"-TERM", "-a"}, mainProcess()...)...)
 		}
 		if ctx.Err() != nil {
 			limit = min(limit, waited+QuitGrace) // the first round after ctx ended counts: later ones only give more

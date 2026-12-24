@@ -245,10 +245,9 @@ func (a *App) Tick(ctx context.Context) error {
 	var wg sync.WaitGroup
 	for i, x := range accts {
 		active := st.ActiveCode != nil && *st.ActiveCode == x.Key
-		// The active account is read even if disabled: it may need leaving. So is the one Desktop is on while an
-		// automatic Desktop switch waits for it to run out.
-		leaving := st.PendingDesktop != nil && !st.PendingManual && st.ActiveDesktop != nil && *st.ActiveDesktop == x.Key
-		if (x.Disabled && !active && !leaving) || !x.HasCode {
+		// The active account is read even if disabled: it may need leaving. So is the one Desktop is on.
+		desktops := st.ActiveDesktop != nil && *st.ActiveDesktop == x.Key
+		if (x.Disabled && !active && !desktops) || !x.HasCode {
 			continue
 		}
 		if !a.due(x.Key, us[x.Key], now) {
@@ -1001,9 +1000,27 @@ func (a *App) autoSwitch(ctx context.Context) error {
 		errs = append(errs, a.warnNearing(accts, st, us, set, now))
 	}
 	if ctx.Err() == nil { // else baton quit meanwhile; the switch stays pending for the next start
+		errs = append(errs, a.decideDesktop(accts, us, set, now))
 		_, _, err = a.TryDesktop(ctx, false)
 	}
 	return errors.Join(append(errs, err)...)
+}
+
+// decideDesktop makes a Desktop switch pending when Desktop is on another account than Claude Code and runs out there.
+func (a *App) decideDesktop(accts []state.Account, us map[state.AccountKey]state.Usage, set state.Settings, now time.Time) error {
+	st, err := a.Store.State() // read again: Claude Code may have switched just now, and Desktop follows it then
+	if err != nil {
+		return err
+	}
+	if _, ok := engine.DecideDesktop(now, st, set, accts, us); !ok || noDesktop() {
+		return nil
+	}
+	return a.updateState(func(s *state.State) {
+		if to, ok := engine.DecideDesktop(now, *s, set, accts, us); ok { // still: the user may have switched
+			a.logf("auto-switch: Claude Desktop's account %s is nearly full", s.ActiveDesktop.AccountUUID)
+			s.PendingDesktop, s.PendingReason, s.PendingSince, s.NoticeSince = &to, "", time.Now(), time.Time{}
+		}
+	})
 }
 
 // warnNearing tells you once per window that the active account is close to the switch point, and where baton

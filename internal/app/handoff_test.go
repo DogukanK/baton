@@ -63,14 +63,17 @@ func TestOfferHandoffNamesAccountAndMarks(t *testing.T) {
 
 type fakeDesktop struct {
 	running, inside            bool
-	runErr, quitErr            error
+	runErr, quitErr, cmdErr    error
 	activated, quits, launches int
+	commands                   int
+	forced                     []bool // of each quit
 }
 
 func (f *fakeDesktop) Running() (bool, error) { return f.running, f.runErr }
 func (f *fakeDesktop) Inside() (bool, error)  { return f.inside, nil }
-func (f *fakeDesktop) Quit(ctx context.Context, _ bool) error {
-	f.quits++
+func (f *fakeDesktop) Commands() (int, error) { return f.commands, f.cmdErr }
+func (f *fakeDesktop) Quit(ctx context.Context, force bool) error {
+	f.quits, f.forced = f.quits+1, append(f.forced, force)
 	if f.quitErr != nil {
 		return f.quitErr
 	}

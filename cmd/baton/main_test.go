@@ -47,6 +47,7 @@ type closedDesktop struct{}
 func (closedDesktop) Running() (bool, error)           { return false, nil }
 func (closedDesktop) Inside() (bool, error)            { return false, nil }
 func (closedDesktop) Quit(context.Context, bool) error { return nil }
+func (closedDesktop) Commands() (int, error)           { return 0, nil }
 func (closedDesktop) Launch() error                    { return nil }
 func (closedDesktop) Activate() error                  { return nil }
 

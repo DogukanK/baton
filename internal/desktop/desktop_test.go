@@ -833,3 +833,74 @@ func TestSaveRequiresTokenCache(t *testing.T) {
 		t.Fatal("snapshot overwritten by a logged-out save")
 	}
 }
+
+// Quitting Desktop ends what Claude left running in the background and what runs in the Code tab's terminals. Desktop
+// itself asks about the first only, so baton looks for both before a restart that nobody waits for.
+func TestCommands(t *testing.T) {
+	const tree = `
+    1     0 ??       /sbin/launchd
+  501     1 ??       /Applications/Claude.app/Contents/MacOS/Claude
+  502   501 ??       /Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/Claude Helper (Renderer) --type=renderer
+  510   501 ??       /Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper --type=utility --utility-sub-type=node.mojom.NodeService
+  520   501 ??       /Applications/Claude.app/Contents/Helpers/disclaimer /Users/me/Library/Application Support/Claude/claude-code/2.1.355/claude.app/Contents/MacOS/claude --output-format stream-json
+  521   520 ??       /Users/me/Library/Application Support/Claude/claude-code/2.1.355/claude.app/Contents/MacOS/claude --output-format stream-json
+  522   521 ??       npm exec some-mcp-server
+  523   522 ??       node some-mcp-server
+  550   510 ttys001  /bin/zsh -l
+  560   510 ttys002  /bin/zsh -l
+  900     1 ??       /Applications/iTerm.app/Contents/MacOS/iTerm2
+  901   900 ttys003  -zsh
+  902   901 ttys003  claude
+  903   902 ttys003  /bin/zsh -c source /Users/me/.claude/shell-snapshots/snapshot-zsh-9.sh 2>/dev/null || true && eval 'make'
+`
+	const background = "  530   521 ??       /bin/zsh -c source /Users/me/.claude/shell-snapshots/snapshot-zsh-1.sh 2>/dev/null || true && eval 'npm run dev'\n" +
+		"  531   530 ??       npm run dev\n"
+	const inTab = "  561   560 ttys002  vim notes.txt\n"
+	for _, c := range []struct {
+		name, ps string
+		pids     string
+		want     int
+	}{
+		{"nothing but idle chats, their servers and open terminals", tree, "501\n", 0},
+		{"a command Claude left running", tree + background, "501\n", 1},
+		{"one in a terminal of the Code tab", tree + inTab, "501\n", 1},
+		{"both", tree + inTab + background, "501\n", 2},
+		{"a second Desktop", tree + "  700     1 ??       /Applications/Claude.app/Contents/MacOS/Claude\n  701   700 ??  sh -c . shell-snapshots/x\n", "501\n700\n", 1},
+	} {
+		var calls []string
+		p := sysProcess{out: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			calls = append(calls, name+" "+strings.Join(args, " "))
+			if strings.HasSuffix(name, "pgrep") {
+				return []byte(c.pids), nil
+			}
+			return []byte(c.ps), nil
+		}}
+		if n, err := p.Commands(); n != c.want || err != nil {
+			t.Errorf("%s: %d %v, want %d", c.name, n, err, c.want)
+		}
+		uid := strconv.Itoa(os.Getuid())
+		if want := []string{"/usr/bin/pgrep -a -U " + uid + " -x Claude", "/bin/ps -axww -U " + uid + " -o pid=,ppid=,tty=,command="}; !slices.Equal(calls, want) {
+			t.Fatalf("calls %q", calls)
+		}
+	}
+
+	for name, c := range map[string]struct {
+		failing string
+		err     error
+		ok      bool
+	}{
+		"Desktop doesn't run": {"pgrep", exitErr(1), true},
+		"pgrep fails":         {"pgrep", exitErr(3), false},
+		"ps fails":            {"ps", exitErr(1), false},
+	} {
+		p := sysProcess{out: func(_ context.Context, name string, _ ...string) ([]byte, error) {
+			if filepath.Base(name) == c.failing {
+				return nil, c.err
+			}
+			return []byte("501\n"), nil
+		}}
+		if n, err := p.Commands(); n != 0 || (err == nil) != c.ok {
+			t.Errorf("%s: %d %v", name, n, err)
+		}
+	}
+}

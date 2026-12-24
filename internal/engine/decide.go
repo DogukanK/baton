@@ -269,6 +269,50 @@ func Decide(now time.Time, st state.State, set state.Settings, accts []state.Acc
 	return Decision{Switch: true, Target: target, Reason: fmt.Sprintf("active account at %.0f%%", curPct)}
 }
 
+// DecideDesktop is Decide for a Claude Desktop that is on another account than Claude Code. Desktop follows Claude Code,
+// so nothing else would move it when its own account runs out. It goes to Claude Code's account when that has room,
+// else where the strategy says. An account Desktop has no saved login for comes last, since the user has to sign in
+// there first, and a switch that waits for that gives way to one that needs nobody.
+func DecideDesktop(now time.Time, st state.State, set state.Settings, accts []state.Account, usage map[state.AccountKey]state.Usage) (state.AccountKey, bool) {
+	if !st.AutoSwitch || st.DesktopDisabled || st.ActiveDesktop == nil || st.ActiveCode == nil ||
+		st.ActiveDesktop.AccountUUID == st.ActiveCode.AccountUUID { // Desktop's login is per account, not per organization
+		return state.AccountKey{}, false
+	}
+	pending := st.PendingDesktop
+	if pending != nil && (st.PendingManual || slices.ContainsFunc(accts, func(a state.Account) bool { return a.Key == *pending && a.HasDesktop })) {
+		return state.AccountKey{}, false
+	}
+	on := *st.ActiveDesktop
+	cur := usage[on]
+	out, model := Exhausted(cur, set, now), StoppedModel(cur, now)
+	if !out && model == "" || out && !BackSoon(cur, set.ThresholdPct, now).IsZero() {
+		return state.AccountKey{}, false
+	}
+	limit := TargetLimit(cur, set, now)
+	pick := func(saved bool) (state.AccountKey, bool) {
+		from := slices.DeleteFunc(slices.Clone(accts), func(a state.Account) bool {
+			return a.HasDesktop != saved || a.Key.AccountUUID == on.AccountUUID || !out && !HasRoom(usage[a.Key], model, now)
+		})
+		if i := slices.IndexFunc(from, func(a state.Account) bool { return a.Key == *st.ActiveCode }); i >= 0 && !modelFull(usage[from[i].Key], now) {
+			if _, ok := target(from[i], usage[from[i].Key], on, limit, now, true); ok {
+				return from[i].Key, true
+			}
+		}
+		return Next(from, usage, on, limit, now, set)
+	}
+	if to, ok := pick(true); ok || pending != nil {
+		return to, ok
+	}
+	return pick(false)
+}
+
+// LeavesEarly reports whether Desktop may leave an account that isn't full yet: it is at the switch point, and the one
+// Desktop would move to clearly has more room.
+func LeavesEarly(cur, to state.Usage, set state.Settings, now time.Time) bool {
+	p, ok := maxPct(to, now)
+	return Exhausted(cur, set, now) && ok && to.Err == "" && p < set.ThresholdPct-set.HysteresisPct
+}
+
 // earlier reports whether a resets before b; a zero time sorts last.
 func earlier(a, b time.Time) bool {
 	if a.IsZero() {
@@ -289,6 +333,8 @@ type RestartInputs struct {
 	InputIdle      time.Duration
 	DesktopFront   bool      // Desktop is the app in front: only then can a restart cut off what you are doing
 	CurrentLimited bool      // Desktop's account is actually rate-limited, no baton account is on Desktop, or the user asked
+	NearLimit      bool      // else: it is about to be, and Desktop may leave it already (LeavesEarly)
+	Quiet          bool      // a restart now would disturb nothing and nobody
 	BackAt         time.Time // that account has room again then, which is soon (BackSoon); zero when it isn't
 	Now            time.Time
 	PendingSince   time.Time // the notice period runs from here
@@ -309,8 +355,10 @@ func CanRestartDesktop(in RestartInputs, set state.Settings) (bool, string) {
 		return false, "session busy"
 	case in.DesktopFront && in.InputIdle < set.InputIdle:
 		return false, "you're active"
-	case !in.CurrentLimited:
+	case !in.CurrentLimited && !in.NearLimit:
 		return false, "account still has room"
+	case !in.CurrentLimited && !in.Quiet:
+		return false, "waiting for a quiet moment"
 	case !in.BackAt.IsZero():
 		return false, "room again at " + in.BackAt.Local().Format("15:04")
 	case in.Now.Before(noticeEnds):

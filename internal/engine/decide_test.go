@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -483,5 +484,106 @@ func TestHasRoom(t *testing.T) {
 	}
 	if !HasRoom(fable, "Fable", later.Add(time.Minute)) {
 		t.Error("Fable's limit outlived its reset")
+	}
+}
+
+// Claude Code's own limit moves both apps. A Desktop on another account than Claude Code goes by the limit of the
+// account it is on.
+func TestDecideDesktop(t *testing.T) {
+	kA2 := state.AccountKey{AccountUUID: "a", OrgUUID: "other"}
+	all := []state.Account{{Slot: 1, Key: kA, HasDesktop: true}, {Slot: 2, Key: kB, HasDesktop: true}, {Slot: 3, Key: kC, HasDesktop: true}}
+	near := use(96, 10, later)
+	soon := use(96, 10, now.Add(10*time.Minute))
+	fable := func(u state.Usage, pct float64) state.Usage {
+		u.Models = []state.Model{{Name: "Fable", Window: state.Window{Pct: pct, ResetsAt: later}}}
+		return u
+	}
+	stopped := use(40, 30, later)
+	stopped.HitModel, stopped.HitUntil = "Fable", now.Add(30*time.Minute)
+	with := func(f func(as []state.Account)) []state.Account { as := slices.Clone(all); f(as); return as }
+	for _, c := range []struct {
+		name    string
+		st      func(*state.State)
+		accts   []state.Account
+		a, b, c state.Usage
+		want    state.AccountKey // zero: stays
+	}{
+		{name: "to Claude Code's account", a: near, b: use(50, 0, later), c: use(1, 0, later), want: kB},
+		{name: "below the switch point", a: use(94, 10, later), b: use(1, 0, later)},
+		{name: "has room again in 10 minutes", a: soon, b: use(1, 0, later)},
+		{name: "Claude Code's account is filling up too", a: near, b: use(88, 0, later), c: use(20, 0, later), want: kC},
+		{name: "out altogether: any account with room will do", a: use(100, 0, later), b: use(88, 0, later), c: use(20, 0, later), want: kB},
+		{name: "all full", a: use(100, 0, later), b: use(97, 0, later), c: use(99, 0, later)},
+		{name: "Claude Code's account has no room for one model", a: near, b: fable(use(1, 0, later), 97), c: use(20, 0, later), want: kC},
+		{name: "Desktop isn't signed in to Claude Code's account", accts: with(func(as []state.Account) { as[1].HasDesktop = false }), a: near, b: use(1, 0, later), c: use(20, 0, later), want: kC},
+		{name: "nor to any with room", accts: with(func(as []state.Account) { as[1].HasDesktop, as[2].HasDesktop = false, false }), a: near, b: use(1, 0, later), c: use(20, 0, later), want: kB},
+		{name: "Claude Code's account is left out of auto-switch", accts: with(func(as []state.Account) { as[1].Disabled = true }), a: near, b: use(1, 0, later), c: use(20, 0, later), want: kC},
+		{name: "stopped at Fable", a: stopped, b: fable(use(1, 0, later), 97), c: fable(use(20, 0, later), 10), want: kC},
+		{name: "stopped at Fable, no room for it anywhere", a: stopped, b: fable(use(1, 0, later), 97), c: fable(use(20, 0, later), 99)},
+		{name: "same account as Claude Code", st: func(s *state.State) { s.ActiveCode = &kA }, a: near, b: use(1, 0, later)},
+		{name: "same account, another organization", st: func(s *state.State) { s.ActiveCode = &kA2 }, a: near, b: use(1, 0, later)},
+		{name: "a switch is pending already", st: func(s *state.State) { s.PendingDesktop = &kC }, a: near, b: use(1, 0, later)},
+		{name: "one that waits for a sign-in gives way to one that needs none", st: func(s *state.State) { s.PendingDesktop = &kB }, accts: with(func(as []state.Account) { as[1].HasDesktop = false }), a: near, b: use(1, 0, later), c: use(20, 0, later), want: kC},
+		{name: "but not to another that needs one", st: func(s *state.State) { s.PendingDesktop = &kB }, accts: with(func(as []state.Account) { as[1].HasDesktop, as[2].HasDesktop = false, false }), a: near, b: use(40, 0, later), c: use(20, 0, later)},
+		{name: "nor when the user asked for it", st: func(s *state.State) { s.PendingDesktop, s.PendingManual = &kB, true }, accts: with(func(as []state.Account) { as[1].HasDesktop = false }), a: near, b: use(1, 0, later), c: use(20, 0, later)},
+		{name: "auto-switch off", st: func(s *state.State) { s.AutoSwitch = false }, a: near, b: use(1, 0, later)},
+		{name: "Desktop switching paused", st: func(s *state.State) { s.DesktopDisabled = true }, a: near, b: use(1, 0, later)},
+		{name: "Desktop on no account baton knows", st: func(s *state.State) { s.ActiveDesktop = nil }, a: near, b: use(1, 0, later)},
+	} {
+		st := state.State{AutoSwitch: true, ActiveCode: &kB, ActiveDesktop: &kA}
+		if c.st != nil {
+			c.st(&st)
+		}
+		accts := c.accts
+		if accts == nil {
+			accts = all
+		}
+		got, ok := DecideDesktop(now, st, set, accts, map[state.AccountKey]state.Usage{kA: c.a, kB: c.b, kC: c.c})
+		if got != c.want || ok != (c.want != state.AccountKey{}) {
+			t.Errorf("%s: %v %v, want %v", c.name, got, ok, c.want)
+		}
+	}
+}
+
+// Before its account is full Desktop restarts only when that disturbs nothing, and only for an account with clearly
+// more room.
+func TestCanRestartBeforeTheLimit(t *testing.T) {
+	in := RestartInputs{InputIdle: time.Hour, Now: now, NearLimit: true, Quiet: true}
+	if g, r := CanRestartDesktop(in, set); !g {
+		t.Fatalf("refused: %s", r)
+	}
+	for _, c := range []struct {
+		mut  func(*RestartInputs)
+		want string
+	}{
+		{func(i *RestartInputs) { i.Quiet = false }, "waiting for a quiet moment"},
+		{func(i *RestartInputs) { i.NearLimit = false }, "account still has room"},
+		{func(i *RestartInputs) { i.BackAt = now.Add(5 * time.Minute) }, "room again at 12:05"},
+		{func(i *RestartInputs) { i.SessionBusy = true }, "session busy"},
+		{func(i *RestartInputs) { i.PendingSince, i.Notice = now, DesktopNotice }, "switching at 12:02"},
+	} {
+		x := in
+		c.mut(&x)
+		if g, r := CanRestartDesktop(x, set); g || r != c.want {
+			t.Errorf("want %q, got %v %q", c.want, g, r)
+		}
+	}
+
+	failed := use(10, 0, later)
+	failed.Err, failed.ReadFailed = "HTTP 429", true
+	for _, c := range []struct {
+		name    string
+		cur, to state.Usage
+		want    bool
+	}{
+		{"at the switch point", use(95, 0, later), use(40, 0, later), true},
+		{"below it", use(94, 0, later), use(0, 0, later), false},
+		{"the other is filling up too", use(99, 0, later), use(85, 0, later), false},
+		{"the other's last reading failed", use(99, 0, later), failed, false},
+		{"nothing known about the other", use(99, 0, later), state.Usage{}, false},
+	} {
+		if got := LeavesEarly(c.cur, c.to, set, now); got != c.want {
+			t.Errorf("%s: %v", c.name, got)
+		}
 	}
 }
