@@ -169,7 +169,9 @@ func TestSwitchNowOutlastsAPause(t *testing.T) {
 		e := newSwitchEnv(t)
 		e.set(t, "desktop", mode)
 		e.nearLimit(t)
-		e.a.updateState(func(s *state.State) { s.PostponedUntil = time.Now().Add(time.Hour) })
+		e.a.updateState(func(s *state.State) { // told, or asked, in the morning
+			s.NoticeSince, s.NoticeAsks, s.PostponedUntil = time.Now().Add(-3*time.Hour), mode == "ask", time.Now().Add(time.Hour)
+		})
 		os.WriteFile(filepath.Join(paths.DesktopDir(), "config.json"), []byte(`{"oauth:tokenCache":"enc"}`), 0o600)
 		if e.try(t); !e.state(t).DesktopDisabled {
 			t.Fatal("not paused")
@@ -180,8 +182,11 @@ func TestSwitchNowOutlastsAPause(t *testing.T) {
 		if switched, _, err := e.a.TryDesktop(context.Background(), true); switched || err == nil {
 			t.Fatalf("%s: switched %v, err %v", mode, switched, err)
 		}
-		e.desktopLogin(t, acctA) // readable again
-		e.try(t)                 // that can be hours later, so they are told first
+		e.desktopLogin(t, acctA) // readable again. That can be hours later, so they are told once more
+		e.notes = nil
+		if switched, _ := e.try(t); switched || len(e.notes) != 1 || !strings.HasPrefix(e.notes[0], "Claude Desktop will switch to home in about 2 minutes") {
+			t.Fatalf("%s: switched %v, notes %q", mode, switched, e.notes)
+		}
 		e.a.updateState(func(s *state.State) { s.NoticeSince = s.NoticeSince.Add(-2 * time.Minute) })
 		if switched, reason := e.try(t); !switched {
 			t.Fatalf("%s: %q, notes %q", mode, reason, e.notes)

@@ -196,7 +196,9 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 	}
 	desktopFollows(&st, accts, target, auto != nil)
 	if now && st.PendingDesktop != nil {
-		st.WantNow()
+		if st.WantNow(); st.DesktopDisabled { // it goes when the pause ends: the user is told again then
+			st.NoticeSince = time.Time{}
+		}
 	}
 	return a.Store.SaveState(st)
 }
