@@ -110,14 +110,19 @@ func TestDesktopLeftAloneIsPutRightFirst(t *testing.T) {
 		t.Fatalf("launches %d, state %+v", e.dt.launches, st)
 	}
 
-	e = newSwitchEnv(t)
-	e.halfRestored(t)()
-	e.endBackoff()
-	e.set(t, "desktop", "off")
-	if switched, reason := e.try(t); !switched {
-		t.Fatalf("still on half a login: %q", reason)
+	for _, mode := range []string{"off", "ask"} {
+		for _, opened := range []bool{false, true} { // by the user, as it is
+			e = newSwitchEnv(t)
+			e.halfRestored(t)()
+			e.endBackoff()
+			e.set(t, "desktop", mode)
+			e.dt.running = opened
+			if switched, reason := e.try(t); !switched {
+				t.Fatalf("%s, opened %v: still on half a login: %q, notes %q", mode, opened, reason, e.notes)
+			}
+			e.wantDesktopOn(t, keyB, 1)
+		}
 	}
-	e.wantDesktopOn(t, keyB, 1)
 }
 
 // "Switch Desktop now" is the user's answer, also when Desktop doesn't quit the first time: a dialog is open in it.
@@ -219,6 +224,7 @@ func TestDesktopAsksFirst(t *testing.T) {
 		e.a.notified = nil
 		e.wantTry(t, "waiting for your OK")
 		e.a.updateState(func(s *state.State) { s.NoticeSince = s.NoticeSince.Add(-time.Hour) })
+		e.chat(t, "1", "waiting", 0) // a chat that asks something later is no reason to ask again
 	}
 	if !slices.Equal(e.notes, []string{asksToSwitch + " It's Switch Desktop now in the baton menu."}) || e.dt.quits != 0 {
 		t.Fatalf("quits %d, notes %q", e.dt.quits, e.notes)
@@ -323,6 +329,20 @@ func TestDesktopNoticeSettings(t *testing.T) {
 	e.pendingB(t)
 	if switched, reason := e.try(t); !switched {
 		t.Errorf("without a notice: %q", reason)
+	}
+}
+
+// Desktop too stays on an account that has room again soon.
+func TestStaySettingHoldsForDesktop(t *testing.T) {
+	for stay, want := range map[string]string{"off": "switching at ", "30m": "switching at ", "1h": "room again at "} {
+		e := newSwitchEnv(t)
+		e.set(t, "notice", "2m")
+		e.set(t, "stay", stay)
+		e.autoPendingB(t)
+		e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 100, ResetsAt: time.Now().Add(40 * time.Minute)}}, keyB: {FiveHour: &state.Window{Pct: 20}}})
+		if _, reason := e.try(t); !strings.HasPrefix(reason, want) {
+			t.Errorf("stay %s: %q, want %q", stay, reason, want)
+		}
 	}
 }
 
