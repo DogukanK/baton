@@ -19,6 +19,7 @@ type Settings struct {
 	WarnPct                        float64 // 0: never
 	Strategy                       string  // StrategyBest or StrategyOrder
 	Cooldown, PollEvery, InputIdle time.Duration
+	ReadEvery                      time.Duration // how often an account's usage is read
 	StayWithin                     time.Duration // 0: never
 	Desktop                        string        // DesktopAuto, DesktopAsk or DesktopOff
 	DesktopNotice, ChatNotice      time.Duration // 0: none
@@ -90,9 +91,12 @@ var AllSettings = []Setting{
 	{Name: "stay", Group: "Switching", Label: "Stay if there is room again within", Default: "15m", values: span(time.Minute, 5*time.Hour, "off", "Don't wait"), Offer: []string{"off", "5m", "15m", "30m", "1h"},
 		Help: "don't leave a full account that has room again within this time",
 		key:  "stayWithin", at: func(c *Config) any { return &c.StayWithin }},
-	{Name: "poll", Group: "Switching", Label: "Look every", Default: "1m", values: span(20*time.Second, time.Hour, "", ""), Offer: []string{"30s", "1m", "2m", "3m"},
+	{Name: "poll", Group: "Switching", Label: "Look every", Default: "1m", values: span(20*time.Second, 3*time.Minute, "", ""), Offer: []string{"30s", "1m", "2m", "3m"}, // Claude Code's hook waits 4 minutes for a switch
 		Help: "how often baton looks whether there is something to do",
 		key:  "pollEvery", at: func(c *Config) any { return &c.PollEvery }},
+	{Name: "refresh", Group: "Switching", Label: "Read each account's usage every", Default: "3m", values: span(3*time.Minute, time.Hour, "", ""), Offer: []string{"3m", "5m", "10m", "30m"}, // the server answers about 28 times an hour
+		Help: "how often baton asks Claude how full an account is; asked more often than 3m it stops answering",
+		key:  "readEvery", at: func(c *Config) any { return &c.ReadEvery }},
 
 	{Name: "desktop", Group: "Claude Desktop", Label: "Claude Desktop", Default: DesktopAuto, values: oneOf{{DesktopAuto, "Switch it when it's safe"}, {DesktopAsk, "Ask me before restarting it"}, {DesktopOff, "Leave it alone"}},
 		Help: "auto: switch it when it's safe; ask: only once you say yes; off: leave it alone",
@@ -203,7 +207,7 @@ func (x Setting) Shown(c Config) string { return x.label(x.get(c)) }
 func (x Setting) Open() bool { return len(x.Offer) > 0 }
 
 // Settings reads settings.json. What isn't in it is at its default, and a value baton can't work with counts as the
-// nearest one it can.
+// nearest one it can. With an error every setting is at its default.
 func (s *Store) Settings() (Settings, error) {
 	c := DefaultConfig()
 	var file map[string]json.RawMessage
@@ -373,7 +377,14 @@ func span(min, max time.Duration, off, offLabel string) values {
 	short := func(d time.Duration) string {
 		return writeSpan(d, "", func(n string, u unit) string { return n + u.name[:1] })
 	}
-	return amount[time.Duration]{min: min, max: max, zero: Choice{off, offLabel}, takes: "a time from " + short(min) + " to " + short(max) + ", like 5m", read: readSpan, write: short,
+	like := min
+	for _, d := range []time.Duration{5 * time.Minute, time.Minute, 12 * time.Hour, 30 * 24 * time.Hour} {
+		if min <= d && d <= max {
+			like = d
+			break
+		}
+	}
+	return amount[time.Duration]{min: min, max: max, zero: Choice{off, offLabel}, takes: "a time from " + short(min) + " to " + short(max) + ", like " + short(like), read: readSpan, write: short,
 		show: Words}
 }
 

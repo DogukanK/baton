@@ -682,8 +682,34 @@ func TestPollEvery(t *testing.T) {
 		t.Fatalf("pollEvery = %v", e.a.pollEvery())
 	}
 	os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte("{"), 0o600)
-	if e.a.pollEvery() != time.Minute { // the tick says what is wrong, a minute from now again
+	if e.a.pollEvery() != time.Minute {
 		t.Fatalf("with a broken file: %v", e.a.pollEvery())
+	}
+}
+
+// How often usage is read is the user's choice, but never so often that the server stops answering.
+func TestReadEvery(t *testing.T) {
+	e := newSwitchEnv(t)
+	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 20, "at-B": 30}}
+	api.serve(t, e)
+	at := func(skew time.Duration, want int) {
+		t.Helper()
+		e.tickAt(t, skew)
+		if a, b := api.count("at-"+acctA), api.count("at-B"); a != want || b != want {
+			t.Fatalf("after %v: %d and %d readings, want %d", skew, a, b, want)
+		}
+	}
+	at(0, 1)
+	at(2*time.Minute, 1)
+	at(3*time.Minute, 2)
+	e.set(t, "refresh", "20m")
+	at(6*time.Minute, 2)
+	at(22*time.Minute, 2)
+	at(23*time.Minute, 3)
+	os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte("{"), 0o600)
+	e.skew = 26 * time.Minute // a file that can't be read doesn't stop the readings
+	if err := e.a.Tick(context.Background()); err == nil || api.count("at-B") != 4 {
+		t.Fatalf("%d readings, err %v", api.count("at-B"), err)
 	}
 }
 
@@ -747,6 +773,9 @@ func TestLogNeverNamesAnAccount(t *testing.T) {
 }
 
 // tickAt moves the schedule clock to d after the start, then ticks.
+// usageEvery is how often a tick reads usage by default.
+const usageEvery = 3 * time.Minute
+
 func (e *switchEnv) tickAt(t *testing.T, d time.Duration) {
 	t.Helper()
 	e.skew = d

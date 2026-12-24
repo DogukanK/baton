@@ -27,9 +27,6 @@ const (
 	unhealthyAfter  = 3
 	logCap          = 1 << 20
 
-	// Per account, whatever the tick, also close to the limit: the endpoint answers about 28 requests an hour and then
-	// none for an hour (measured by claude-swap), which would leave baton blind just when it counts.
-	usageEvery   = 3 * time.Minute
 	tickSlack    = 10 * time.Second // the tick's jitter: a 60 s interval must not skip a 50 s tick
 	backoffFirst = 2 * time.Minute  // HTTP 429 without Retry-After: doubles up to backoffMax
 	backoffMax   = 30 * time.Minute
@@ -198,12 +195,9 @@ func (a *App) loop(ctx context.Context, refresh func()) {
 	}
 }
 
-// pollEvery is the time between two ticks: the setting, or a minute while settings.json can't be read.
+// pollEvery is the time between two ticks.
 func (a *App) pollEvery() time.Duration {
-	set, err := a.Store.Settings()
-	if err != nil {
-		return time.Minute
-	}
+	set, _ := a.Store.Settings() // unreadable: the default. The tick says what is wrong
 	return set.PollEvery
 }
 
@@ -239,7 +233,8 @@ func (a *App) Tick(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	now := a.clock().Round(0) // wall clock only: the monotonic one stands still while the Mac sleeps, and waits must not
+	set, _ := a.Store.Settings() // unreadable: the default. autoSwitch says what is wrong
+	now := a.clock().Round(0)    // wall clock only: the monotonic one stands still while the Mac sleeps, and waits must not
 	results := make([]pollResult, len(accts))
 	sem := make(chan struct{}, pollConcurrency)
 	var wg sync.WaitGroup
@@ -250,7 +245,7 @@ func (a *App) Tick(ctx context.Context) error {
 		if (x.Disabled && !active && !desktops) || !x.HasCode {
 			continue
 		}
-		if !a.due(x.Key, us[x.Key], now) {
+		if !a.due(x.Key, us[x.Key], set.ReadEvery, now) {
 			if err := a.saveUnsaved(x.Key); err != nil { // a rotated token must not wait for the next fetch
 				a.logf("account %s: %v", x.Key.AccountUUID, err)
 			}
@@ -560,9 +555,11 @@ func (a *App) clock() time.Time {
 	return time.Now()
 }
 
-// due reports whether k's usage should be fetched now. Before the first attempt (daemon start) the stored
-// reading's age counts, so restarts don't fetch fresh readings again.
-func (a *App) due(k state.AccountKey, u state.Usage, now time.Time) bool {
+// due reports whether k's usage should be fetched now, whatever the tick and also close to the limit: the endpoint
+// answers about 28 requests an hour and then none for an hour (measured by claude-swap), which would leave baton blind
+// just when it counts, so every isn't under 3 minutes. Before the first attempt (daemon start) the stored reading's age
+// counts, so restarts don't fetch fresh readings again.
+func (a *App) due(k state.AccountKey, u state.Usage, every time.Duration, now time.Time) bool {
 	a.mu.Lock()
 	f, ok := a.fetch[k]
 	a.mu.Unlock()
@@ -572,7 +569,7 @@ func (a *App) due(k state.AccountKey, u state.Usage, now time.Time) bool {
 	if now.Before(f.at) { // the clock moved back: these times say nothing any more
 		return true
 	}
-	return !now.Before(f.until) && now.Sub(f.at) >= usageEvery-tickSlack
+	return !now.Before(f.until) && now.Sub(f.at) >= every-tickSlack
 }
 
 // schedule records each usage attempt. A 429 waits Retry-After, or else a backoff of 2 min doubling to 30 min;

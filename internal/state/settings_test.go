@@ -13,7 +13,7 @@ import (
 func TestSettingsDefaults(t *testing.T) {
 	got, err := open(t).Settings()
 	want := Settings{ThresholdPct: 95, HysteresisPct: 10, WarnPct: 10, Strategy: "best", Cooldown: 5 * time.Minute, StayWithin: 15 * time.Minute,
-		PollEvery: time.Minute, InputIdle: time.Minute, Desktop: "auto", DesktopNotice: 2 * time.Minute, ChatNotice: 10 * time.Minute,
+		PollEvery: time.Minute, ReadEvery: 3 * time.Minute, InputIdle: time.Minute, Desktop: "auto", DesktopNotice: 2 * time.Minute, ChatNotice: 10 * time.Minute,
 		Postpone: 30 * time.Minute, Quiet: 5 * time.Minute}
 	if err != nil || got != want {
 		t.Fatalf("got %+v, err %v, want %+v", got, err, want)
@@ -23,7 +23,7 @@ func TestSettingsDefaults(t *testing.T) {
 func TestSettingsRoundTrip(t *testing.T) {
 	s := open(t)
 	in := Settings{ThresholdPct: 87.5, HysteresisPct: 5, WeeklyPct: 90, WarnPct: 3, Strategy: "order", Cooldown: 150 * time.Second, StayWithin: time.Hour,
-		PollEvery: 30 * time.Second, InputIdle: 15 * time.Second, Desktop: "ask", DesktopNotice: time.Minute, ChatNotice: time.Hour,
+		PollEvery: 30 * time.Second, ReadEvery: 10 * time.Minute, InputIdle: 15 * time.Second, Desktop: "ask", DesktopNotice: time.Minute, ChatNotice: time.Hour,
 		Postpone: 2 * time.Hour, Quiet: 20 * time.Minute, ChatHandoff: true, AutoUpdate: true, KeepSessions: true}
 	if err := s.SaveSettings(in); err != nil {
 		t.Fatal(err)
@@ -56,8 +56,8 @@ func TestSettingsFromAnOldFile(t *testing.T) {
 
 // Someone edits the file by hand: a value baton can't work with becomes the nearest one it can.
 func TestSettingsOutOfRange(t *testing.T) {
-	got, err := settingsFrom(t, `{"thresholdPct": 0, "hysteresisPct": -5, "pollEvery": "1s", "cooldown": "0s", "inputIdle": "90 days", "strategy": "random"}`)
-	if err != nil || got.ThresholdPct != 20 || got.HysteresisPct != 0 || got.PollEvery != 20*time.Second || got.Cooldown != 0 ||
+	got, err := settingsFrom(t, `{"thresholdPct": 0, "hysteresisPct": -5, "pollEvery": "1s", "readEvery": "1m0s", "cooldown": "0s", "inputIdle": "90 days", "strategy": "random"}`)
+	if err != nil || got.ThresholdPct != 20 || got.HysteresisPct != 0 || got.PollEvery != 20*time.Second || got.ReadEvery != 3*time.Minute || got.Cooldown != 0 ||
 		got.InputIdle != time.Hour || got.Strategy != "best" {
 		t.Fatalf("got %+v, err %v", got, err)
 	}
@@ -123,7 +123,8 @@ func TestSettingValues(t *testing.T) {
 		{"cooldown", "90s", "1m30s"}, {"cooldown", "2 hours", "2h"}, {"cooldown", "1 h 30 min", "1h30m"}, {"cooldown", "1.5h", "1h30m"},
 		{"cooldown", "5m0s", "5m"}, {"cooldown", "1 Day", "1d"}, {"cooldown", "off", "off"}, {"cooldown", "0", "off"}, {"cooldown", "0s", "off"},
 		{"cooldown", "5", ""}, {"cooldown", "25h", ""}, {"cooldown", "-5m", ""}, {"cooldown", "5 apples", ""}, {"cooldown", "", ""}, {"cooldown", "5m x", ""},
-		{"poll", "10s", ""}, {"poll", "off", ""}, {"poll", "0", ""},
+		{"poll", "10s", ""}, {"poll", "off", ""}, {"poll", "0", ""}, {"poll", "3m", "3m"}, {"poll", "4m", ""},
+		{"refresh", "2m", ""}, {"refresh", "15m", "15m"},
 		{"strategy", "order", "order"}, {"strategy", "ORDER", "order"}, {"strategy", "random", ""},
 		{"autoupdate", "on", "on"}, {"autoupdate", "off", "off"}, {"autoupdate", "default", "off"}, {"autoupdate", "maybe", ""},
 		{"autoswitch", "off", "off"}, {"autoswitch", "default", "on"},
@@ -154,7 +155,7 @@ func TestSettingRefusals(t *testing.T) {
 	for name, want := range map[string]string{
 		"threshold":  "Pick a number from 20 to 100.",
 		"cooldown":   "Pick a time from 10s to 1d, like 5m, or off.",
-		"poll":       "Pick a time from 20s to 1h, like 5m.",
+		"poll":       "Pick a time from 20s to 3m, like 1m.",
 		"strategy":   "Pick best or order.",
 		"autoupdate": "Pick on or off.",
 	} {
