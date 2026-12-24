@@ -109,7 +109,7 @@ func Share(desktopDir, batonHome string, accounts []state.AccountKey) (m Merge, 
 		m.Removed++
 		for i, k := range accounts {
 			f, ok := files[i][n]
-			if !ok {
+			if !ok || f.data == nil { // unreadable: without a copy it may not go
 				continue
 			}
 			copyDir := filepath.Join(aside, k.AccountUUID, k.OrgUUID)

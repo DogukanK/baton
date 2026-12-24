@@ -114,7 +114,7 @@ var AllSettings = []Setting{
 		Help: "how long auto-switch rests after a switch",
 		key:  "cooldown", at: func(c *Config) any { return &c.Cooldown }},
 	{Name: "stay", Group: "Switching", Label: "Stay if there is room again within", Default: "15m", values: span(time.Minute, 5*time.Hour, "off", "Don't wait"), Offer: []string{"off", "5m", "15m", "30m", "1h"},
-		Help: "don't leave a full account that has room again within this time",
+		Help: "don't leave a full account that has room again within this time, unless work goes on by itself after a switch",
 		key:  "stayWithin", at: func(c *Config) any { return &c.StayWithin }},
 	{Name: "poll", Group: "Switching", Label: "Look whether to switch every", Default: "1m", values: span(20*time.Second, 3*time.Minute, "", ""), Offer: []string{"30s", "1m", "2m", "3m"}, // Claude Code's hook waits 4 minutes for a switch
 		Help: "how often baton looks whether there is something to do",

@@ -527,6 +527,12 @@ func TestDecideStaysWhenTheResetIsNear(t *testing.T) {
 			t.Errorf("%s: %+v, want to stay for %v", c.name, d, c.stay)
 		}
 	}
+	// with auto-continue on, baton wakes the session itself after the switch, whether or not Claude would have
+	own := set
+	own.AutoContinue = true
+	if d := Decide(now, active(), own, accs, map[state.AccountKey]state.Usage{kA: {FiveHour: win(100, 4*time.Minute)}, kB: use(10, 10, later)}); !d.Switch || d.Target != kB {
+		t.Errorf("auto-continue on: %+v, want a switch to B", d)
+	}
 	// nothing to stay for when there is nowhere to go either: that is what NotifyAllExhausted says
 	d := Decide(now, active(), set, accs, map[state.AccountKey]state.Usage{kA: {FiveHour: win(100, 4*time.Minute)}, kB: use(99, 10, later)})
 	if d.Switch || !d.NotifyAllExhausted || !d.StayUntil.IsZero() {
