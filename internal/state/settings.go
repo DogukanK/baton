@@ -26,6 +26,7 @@ type Settings struct {
 	Postpone                       time.Duration
 	Quiet                          time.Duration // 0: Desktop never leaves an account that isn't full
 	Notifications                  string        // NotifyAll or NotifyImportant
+	MenuBar                        string        // BarAccount, BarBoth, BarUsage or BarIcon
 	KeepSessions                   bool
 	AutoContinue                   bool
 	ChatHandoff                    bool
@@ -49,6 +50,14 @@ const (
 const (
 	NotifyAll       = "all"
 	NotifyImportant = "important" // what needs them, or went wrong
+)
+
+// What the menu bar shows.
+const (
+	BarAccount = "account" // the active account's name and its 5-hour usage
+	BarBoth    = "both"    // its weekly usage too
+	BarUsage   = "usage"   // the icon and the 5-hour usage
+	BarIcon    = "icon"
 )
 
 // MaxPostpone is the longest a Desktop switch can be postponed at once.
@@ -88,6 +97,9 @@ var AllSettings = []Setting{
 	{Name: "strategy", Label: "Next account", Default: StrategyBest, values: oneOf{{StrategyBest, "The one with the most room"}, {StrategyOrder, "The next one in order"}},
 		Help: "best: the one with the most room; order: the first one with room, in your order",
 		key:  "strategy", at: func(c *Config) any { return &c.Strategy }},
+	{Name: "menubar", Label: "Menu bar", Default: BarAccount, values: oneOf{{BarAccount, "Account and 5-hour usage"}, {BarBoth, "Account, 5-hour and weekly usage"}, {BarUsage, "5-hour usage"}, {BarIcon, "Only the icon"}},
+		Help: "account: its name and 5-hour usage; both: the weekly usage too; usage: no name; icon: only the icon",
+		key:  "menuBar", at: func(c *Config) any { return &c.MenuBar }},
 
 	{Name: "margin", Group: "Switching", Label: "Room the next account needs", Default: "10", values: points(0, 50, "", ""), Offer: []string{"5", "10", "20", "30"},
 		Help: "how many points below the switch point the next account has to be",

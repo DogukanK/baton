@@ -94,19 +94,17 @@ func (m *Menu) Refresh() {
 	systray.ResetMenu()
 	update := m.a.UpdateAvailable(st)
 	if update != "" {
-		systray.SetTooltip("baton " + update + " is available")
 		m.on(systray.AddMenuItem("Update baton to "+update, ""), "install update", func() error { return m.a.InstallUpdate(m.ctx) })
 		systray.AddSeparator()
-	} else {
-		systray.SetTooltip("baton")
 	}
-	title := app.MenuTitle(rows)
-	if title == "" {
+	title, tooltip, icon := app.MenuBar(rows, cfg.MenuBar, update)
+	if icon {
 		systray.SetTemplateIcon(assets.IconTemplate, assets.IconTemplate)
 	} else {
 		systray.SetTemplateIcon(noIcon, noIcon)
 	}
-	systray.SetTitle(app.UpdateTitle(title, update))
+	systray.SetTitle(title)
+	systray.SetTooltip(tooltip)
 	addItems := func() {
 		m.on(systray.AddMenuItem("Add the account Claude Code is logged in to", ""), "add", func() error {
 			var acct state.Account

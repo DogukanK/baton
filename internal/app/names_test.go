@@ -41,7 +41,7 @@ func TestListNamesAndOrganizations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := MenuTitle(rows); got != "jane@gmail.com 100%" {
+	if got := MenuTitle(rows, "account"); got != "jane@gmail.com 100%" {
 		t.Errorf("title = %q", got)
 	}
 	if got := e.a.displayName(keyB); got != "jane@work.com" {

@@ -601,7 +601,7 @@ func TestListShowsResetWindowsAndStaleReads(t *testing.T) {
 	if err != nil || len(rows) != 1 {
 		t.Fatal(rows, err)
 	}
-	if got := MenuTitle(rows); got != "me 0%" {
+	if got := MenuTitle(rows, "account"); got != "me 0%" {
 		t.Errorf("title = %q", got)
 	}
 	if got := RowLabel(rows[0]); got != "✓ me  5h 0% · 7d 94%  usage not updated in 45m" {
