@@ -24,7 +24,7 @@ import (
 var errClaudeSettings = errors.New("baton can't read ~/.claude/settings.json, so it left the file alone")
 
 // KeepSessionsQuestion is what the daemon asks.
-const KeepSessionsQuestion = "Should open Claude Code sessions go on by themselves after a switch?\n\nWithout this, Claude Code stops each one and asks first. With it, the account you switch to sees the conversation so far. baton sets this in ~/.claude/settings.json, for sessions you start from now on.\n\nYou can change it later in Settings > Keep open sessions going."
+const KeepSessionsQuestion = "Should open Claude Code sessions go on by themselves after a switch?\n\nWithout this, Claude Code stops each one and asks first. With it, the account you switch to sees the conversation so far. baton sets this in ~/.claude/settings.json, for sessions you start from now on.\n\nYou can change it later in Settings > Chats and sessions."
 
 // askKeepSessions asks the question when it is due. It returns at once, since the dialog waits for the user, and calls
 // refresh after an answer. A question that baton's end cut off comes back at the next start.
