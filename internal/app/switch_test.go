@@ -710,6 +710,39 @@ func TestDesktopSwitchLockHeld(t *testing.T) {
 	}
 }
 
+// "Switch Desktop now", clicked while a switch before the limit still waits for Desktop to quit: from then on it is the
+// user's own switch, which waits for no limit.
+func TestForcedDesktopSwitchDuringAnEarlyOne(t *testing.T) {
+	defer func(d time.Duration) { desktopLockWait = d }(desktopLockWait)
+	desktopLockWait = 100 * time.Millisecond
+	e := newSwitchEnv(t)
+	e.nearLimit(t)
+	e.a.notice = 0
+	e.dt.quitErr = desktop.ErrQuitRefused
+	e.a.Desktop = &hookDesktop{fakeDesktop: e.dt, atQuit: func() {
+		e.a.TryDesktop(context.Background(), false)
+		if st := e.state(t); st.PendingManual || st.PendingReason != "" {
+			t.Errorf("nobody asked for it: state %+v", st)
+		}
+		if switched, reason, err := e.a.TryDesktop(context.Background(), true); switched || err != nil || reason != "another Desktop switch is running" {
+			t.Errorf("clicked: %v %q %v", switched, reason, err)
+		}
+		if st := e.state(t); st.PendingReason != "another Desktop switch is running" { // what the menu shows
+			t.Errorf("the menu says %q", st.PendingReason)
+		}
+	}}
+	e.a.TryDesktop(context.Background(), false)
+	st := e.state(t)
+	if want := "Claude Desktop didn't quit. The switch goes on once it has, and baton asks it again at " + st.DesktopBackoffUntil.Local().Format("15:04") + "."; !st.PendingManual || !slices.Contains(e.notes, want) {
+		t.Fatalf("notes %q, state %+v", e.notes, st)
+	}
+	e.endBackoff()
+	e.dt.quitErr = nil
+	if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("%v %q %v", switched, reason, err)
+	}
+}
+
 // A daemon tick that is only checking Desktop holds the lock for a moment: "switch now" must not give up on that.
 func TestForcedDesktopSwitchOutlastsATick(t *testing.T) {
 	e := newSwitchEnv(t)
@@ -1852,10 +1885,14 @@ func TestDesktopStaysWhenTheResetIsNear(t *testing.T) {
 func TestSwitchTypedInsideDesktopIsLeftToTheDaemon(t *testing.T) {
 	e := newSwitchEnv(t)
 	e.autoPendingB(t)
-	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 40}}}) // room left: only an asked-for switch goes on
 	before := desktopFiles(t)
 	e.dt.inside, e.notes = true, nil
 
+	e.setPct(keyA, 100)
+	if _, reason, _ := e.a.TryDesktop(context.Background(), false); !strings.HasPrefix(reason, "it runs this session") || e.state(t).PendingManual {
+		t.Fatalf("baton's own switch: %q, state %+v", reason, e.state(t))
+	}
+	e.setPct(keyA, 40) // room left: only an asked-for switch goes on
 	switched, reason, err := e.a.TryDesktop(context.Background(), true)
 	if switched || err != nil || reason != "it runs this session, so it has to be done from outside: open baton, or run this in Terminal" {
 		t.Fatalf("no daemon: %v %q %v", switched, reason, err)
@@ -1876,5 +1913,23 @@ func TestSwitchTypedInsideDesktopIsLeftToTheDaemon(t *testing.T) {
 	e.dt.inside = false // the daemon isn't inside Desktop
 	if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
 		t.Fatalf("the daemon: %v %q %v", switched, reason, err)
+	}
+}
+
+// It was taken back while that baton looked: nothing is left that would make the next switch count as the user's.
+func TestSwitchTypedInsideDesktopIsTakenBack(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	e.dt.inside = true
+	e.a.Desktop = &hookDesktop{fakeDesktop: e.dt, atLook: func() {
+		if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+			t.Error(err)
+		}
+	}}
+	if switched, reason, err := e.a.TryDesktop(context.Background(), true); switched || err != nil || reason != changedMeanwhile {
+		t.Fatalf("%v %q %v", switched, reason, err)
+	}
+	if st := e.state(t); st.PendingDesktop != nil || st.PendingManual {
+		t.Fatalf("state %+v", st)
 	}
 }

@@ -358,7 +358,11 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		return false, "", err
 	}
 	if !ok {
-		return false, "another Desktop switch is running", nil
+		reason := "another Desktop switch is running"
+		if force && st.PendingDesktop != nil { // that one may give up before the limit: it is the user's own switch now
+			_, err = a.ifPending(*st.PendingDesktop, func(s *state.State) { s.PendingManual, s.PendingReason = true, reason })
+		}
+		return false, reason, err
 	}
 	defer unlock()
 	if st, err = a.Store.State(); err != nil {
@@ -541,7 +545,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	}
 	if running {
 		if inside, err := a.Desktop.Inside(); err == nil && inside {
-			return a.leaveToDaemon(force)
+			return a.leaveToDaemon(target, force)
 		}
 		// Remembered before quitting: a Desktop that quits after the timeout, or that a failed restore or a crash leaves
 		// quit, is reopened once the switch commits or goes away.
@@ -557,16 +561,16 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 			// back off on any failure, so a daemon poll doesn't re-announce the switch every minute
 			until := time.Now().Add(desktopBackoff)
 			at := until.Local().Format("15:04")
+			again := "at " + at
 			serr := a.updateState(func(s *state.State) {
 				s.DesktopBackoffUntil, s.QuitUnfinished = until, true
 				if s.PendingDesktop != nil && *s.PendingDesktop == target {
 					s.PendingReason = "retrying at " + at
 				}
+				if early && !s.PendingManual {
+					again = "when its account is full"
+				}
 			})
-			again := "at " + at
-			if early {
-				again = "when its account is full"
-			}
 			a.notify("Claude Desktop didn't quit. The switch goes on once it has, and baton asks it again " + again + ".")
 			if errors.Is(err, desktop.ErrQuitRefused) {
 				err = nil // expected outcome (a dialog is open), not a failure
@@ -730,10 +734,12 @@ func (a *App) quitLate(st state.State) bool {
 
 // leaveToDaemon answers TryDesktop when Desktop would have to quit, but started this baton itself (`baton switch` in a
 // Code tab): that would end this process too, halfway through the switch. The daemon does it, once the session is done.
-func (a *App) leaveToDaemon(force bool) (bool, string, error) {
-	var err error
-	if force { // the user wants it now, so the daemon mustn't wait for a limit
-		err = a.updateState(func(s *state.State) { s.PendingManual = true })
+func (a *App) leaveToDaemon(target state.AccountKey, force bool) (bool, string, error) {
+	still, err := a.ifPending(target, func(s *state.State) {
+		s.PendingManual = s.PendingManual || force // the user wants it now, so the daemon mustn't wait for a limit
+	})
+	if err == nil && !still {
+		return false, changedMeanwhile, nil
 	}
 	if unlock, free, lerr := a.Store.TryLock("daemon.lock"); lerr == nil && free {
 		unlock()
