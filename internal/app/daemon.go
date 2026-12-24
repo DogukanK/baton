@@ -915,7 +915,7 @@ func (a *App) saveReadings(rs []pollResult, now time.Time) (sick []state.Account
 			// ever sets one was made while the clock was wrong. The clock is read here, not when the tick began, since
 			// the limit may have been hit in between.
 			if left := us[r.key].HitUntil.Sub(a.clock()); left > 0 && left <= staleAfter {
-				nu.HitUntil = us[r.key].HitUntil
+				nu.HitUntil, nu.HitModel = us[r.key].HitUntil, us[r.key].HitModel
 			}
 			us[r.key] = nu
 		}

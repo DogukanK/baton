@@ -11,6 +11,7 @@ import (
 
 	"github.com/DogukanK/baton/internal/engine"
 	"github.com/DogukanK/baton/internal/paths"
+	"github.com/DogukanK/baton/internal/sessions"
 	"github.com/DogukanK/baton/internal/state"
 )
 
@@ -44,13 +45,165 @@ func TestLimitHitRightAfterSwitchIsIgnored(t *testing.T) {
 	e := newSwitchEnv(t)
 	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{})
 	e.a.updateState(func(s *state.State) { s.LastSwitch = time.Now() })
-	if hit, err := e.a.LimitHit(time.Now(), false); hit || err != nil {
+	if hit, err := e.a.LimitHit(time.Now(), false, sessions.Limit{}); hit || err != nil {
 		t.Fatalf("hit = %v %v", hit, err)
 	}
-	hit, err := e.a.LimitHit(time.Now().Add(limitHitGrace), false)
+	later := time.Now().Add(limitHitGrace)
+	hit, err := e.a.LimitHit(later, false, sessions.Limit{})
 	u := e.usage(t)[keyA]
-	if !hit || err != nil || u.FiveHour == nil || u.FiveHour.Pct != 100 || u.FiveHour.ResetsAt.IsZero() {
+	if !hit || err != nil || !engine.Limited(u, later) {
 		t.Fatalf("hit = %v %v, usage %+v", hit, err, u)
+	}
+	// nothing says when it resets: baton doesn't make a time up, and the mark ends by itself
+	if u.FiveHour != nil || engine.Limited(u, later.Add(staleAfter)) {
+		t.Fatalf("usage = %+v", u)
+	}
+}
+
+// stopChat records a chat that just stopped on a limit, the way Claude Code does, and returns what its hook gets.
+func stopChat(t *testing.T, kind, name string, reset, at time.Time) (hook, path string) {
+	t.Helper()
+	path = filepath.Join(t.TempDir(), "s1.jsonl")
+	writeAll(t, map[string]string{path: fmt.Sprintf(`{"type":"assistant","error":"rate_limit","apiError":"usage_limit_reached","isApiErrorMessage":true,"quotaLimits":{"status":"rejected","resetsAt":%d,"rateLimitType":%q},"message":{"model":"<synthetic>","content":[{"type":"text","text":"You've hit your %s limit"}]},"timestamp":%q}`,
+		reset.Unix(), kind, name, at.UTC().Format(time.RFC3339Nano))})
+	return fmt.Sprintf(`{"hook_event_name":"StopFailure","error":"rate_limit","session_id":"s1","transcript_path":%q,"last_assistant_message":"You've hit your %s limit"}`, path, name), path
+}
+
+// Claude Code records which limit stopped it and when that resets.
+func TestClaudeHookMarksTheLimitThatWasHit(t *testing.T) {
+	five, week := time.Now().Add(3*time.Hour).Truncate(time.Second), time.Now().Add(60*time.Hour).Truncate(time.Second)
+	before := func() state.Usage {
+		return state.Usage{FiveHour: &state.Window{Pct: 80, ResetsAt: five}, SevenDay: &state.Window{Pct: 60, ResetsAt: week},
+			Models: []state.Model{{Name: "Opus", Window: state.Window{Pct: 10, ResetsAt: week}}, {Name: "Fable", Window: state.Window{Pct: 40, ResetsAt: week}}}}
+	}
+	for _, c := range []struct {
+		kind, name string
+		in         time.Duration // until the reset
+		want       func(u *state.Usage, reset time.Time)
+		wholeOut   bool
+	}{
+		{"five_hour", "5-hour", 2 * time.Hour, func(u *state.Usage, r time.Time) { u.FiveHour = &state.Window{Pct: 100, ResetsAt: r} }, true},
+		{"five_hour", "5-hour", 10 * time.Minute, func(u *state.Usage, r time.Time) { u.FiveHour = &state.Window{Pct: 100, ResetsAt: r} }, true},
+		{"seven_day", "weekly", 50 * time.Hour, func(u *state.Usage, r time.Time) { u.SevenDay = &state.Window{Pct: 100, ResetsAt: r} }, true},
+		{"seven_day_overage_included", "Fable", 50 * time.Hour, func(u *state.Usage, r time.Time) {
+			u.HitModel, u.Models[1].Window = "Fable", state.Window{Pct: 100, ResetsAt: r}
+		}, false},
+		{"seven_day_new", "Mythos", 50 * time.Hour, func(u *state.Usage, r time.Time) {
+			u.HitModel, u.Models = "Mythos", append(u.Models, state.Model{Name: "Mythos", Window: state.Window{Pct: 100, ResetsAt: r}})
+		}, false},
+	} {
+		e := newSwitchEnv(t)
+		e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: before()})
+		now := time.Now()
+		reset := now.Add(c.in).Truncate(time.Second)
+		hook, _ := stopChat(t, c.kind, c.name, reset, now)
+		if err := e.a.ClaudeHook(strings.NewReader(hook)); err != nil {
+			t.Fatal(err)
+		}
+		got, want := e.usage(t)[keyA], before()
+		c.want(&want, reset)
+		wantHit := reset
+		if latest := now.Add(staleAfter); wantHit.After(latest) {
+			wantHit = latest
+		}
+		if d := got.HitUntil.Sub(wantHit); d.Abs() > 5*time.Second {
+			t.Errorf("%s in %v: marked until %v, want %v", c.name, c.in, got.HitUntil, wantHit)
+		}
+		if out := engine.Limited(got, time.Now()); out != c.wholeOut || got.Limited != c.wholeOut {
+			t.Errorf("%s: the whole account is out: %v", c.name, out)
+		}
+		want.HitUntil, want.Limited = got.HitUntil, got.Limited
+		if g, w := fmt.Sprintf("%v %v %v %q", *got.FiveHour, *got.SevenDay, got.Models, got.HitModel), fmt.Sprintf("%v %v %v %q", *want.FiveHour, *want.SevenDay, want.Models, want.HitModel); g != w {
+			t.Errorf("%s:\n got %s\nwant %s", c.name, g, w)
+		}
+	}
+}
+
+// Claude Code writes the record just after it has started the hook.
+func TestClaudeHookWaitsForTheRecord(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{})
+	reset := time.Now().Add(50 * time.Hour).Truncate(time.Second)
+	hook, path := stopChat(t, "seven_day", "weekly", reset, time.Now())
+	line, _ := os.ReadFile(path)
+	// what is there so far: the limit this chat stopped on last week, and the message sent since came from no person
+	_, old := stopChat(t, "five_hour", "5-hour", time.Now().Add(-100*time.Hour), time.Now().Add(-105*time.Hour))
+	before, _ := os.ReadFile(old)
+	before = append(before, "\n"+`{"type":"user","origin":{"kind":"auto-continuation"},"message":{"content":"go on"}}`+"\n"...)
+	writeAll(t, map[string]string{path: string(before)})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		time.Sleep(150 * time.Millisecond)
+		os.WriteFile(path, append(before, line...), 0o600)
+	}()
+	err := e.a.ClaudeHook(strings.NewReader(hook))
+	<-done
+	if u := e.usage(t)[keyA]; err != nil || u.FiveHour != nil || u.SevenDay == nil || u.SevenDay.Pct != 100 || !u.SevenDay.ResetsAt.Equal(reset) {
+		t.Fatalf("%v, usage %+v", err, u)
+	}
+}
+
+// Without a record the message still names the limit, and the last reading knows its reset.
+func TestClaudeHookWithoutARecord(t *testing.T) {
+	old := recordWait
+	recordWait = 50 * time.Millisecond
+	t.Cleanup(func() { recordWait = old })
+	e := newSwitchEnv(t)
+	five, week := time.Now().Add(3*time.Hour), time.Now().Add(60*time.Hour)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 80, ResetsAt: five}, SevenDay: &state.Window{Pct: 97, ResetsAt: week}}})
+	hook, path := stopChat(t, "seven_day", "weekly", week, time.Now())
+	os.Remove(path)
+	if err := e.a.ClaudeHook(strings.NewReader(hook)); err != nil {
+		t.Fatal(err)
+	}
+	if u := e.usage(t)[keyA]; u.FiveHour.Pct != 80 || u.SevenDay.Pct != 100 || !u.SevenDay.ResetsAt.Equal(week) || !engine.Limited(u, time.Now()) {
+		t.Fatalf("usage = %+v %+v", u.FiveHour, u.SevenDay)
+	}
+}
+
+// "Server is temporarily limiting requests (not your usage limit)" comes with the same error code.
+func TestClaudeHookIgnoresABusyServer(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 30, ResetsAt: time.Now().Add(time.Hour)}}})
+	in := `{"hook_event_name":"StopFailure","error":"rate_limit","session_id":"s1","transcript_path":"/gone.jsonl","last_assistant_message":"API Error: Server is temporarily limiting requests (not your usage limit) · try again"}`
+	if err := e.a.ClaudeHook(strings.NewReader(in)); err != nil {
+		t.Fatal(err)
+	}
+	if u := e.usage(t)[keyA]; u.FiveHour.Pct != 30 || !u.HitUntil.IsZero() {
+		t.Fatalf("usage = %+v", u)
+	}
+}
+
+// Stopped at Fable's weekly limit, with room for everything else: baton leaves only for an account with room for Fable.
+func TestSwitchAtOneModelsLimit(t *testing.T) {
+	for _, c := range []struct {
+		fableB int
+		want   state.AccountKey
+	}{{20, keyB}, {99, keyA}} {
+		e := newSwitchEnv(t)
+		api := &fakeAPI{usage: map[string]int{"at-" + acctA: 40, "at-B": 10}, fable: map[string]int{"at-" + acctA: 97, "at-B": c.fableB}}
+		api.serve(t, e)
+		e.autoSwitch(t)
+		e.a.updateState(func(s *state.State) { s.LastSwitch, s.PendingDesktop = time.Time{}, nil })
+		e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{})
+		hook, _ := stopChat(t, "seven_day_overage_included", "Fable", time.Now().Add(50*time.Hour), time.Now())
+		if err := e.a.ClaudeHook(strings.NewReader(hook)); err != nil {
+			t.Fatal(err)
+		}
+		e.notes = nil
+		for range 2 { // the second reading keeps the mark
+			e.skew += usageEvery
+			if err := e.a.Tick(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if st := e.state(t); *st.ActiveCode != c.want {
+			t.Errorf("Fable at %d%% on B: Claude Code on %v, want %v", c.fableB, *st.ActiveCode, c.want)
+		}
+		if c.want == keyA && len(e.notes) != 0 {
+			t.Errorf("notes %q", e.notes)
+		}
 	}
 }
 
@@ -178,12 +331,12 @@ func TestLimitHitWithLastSwitchAhead(t *testing.T) {
 	now := time.Now()
 	// the hook waited for the store lock while a switch finished: still the old account's limit
 	e.a.updateState(func(s *state.State) { s.LastSwitch = now.Add(5 * time.Second) })
-	if hit, err := e.a.LimitHit(now, false); hit || err != nil {
+	if hit, err := e.a.LimitHit(now, false, sessions.Limit{}); hit || err != nil {
 		t.Fatalf("hit = %v %v", hit, err)
 	}
 	// saved while the clock was a day ahead
 	e.a.updateState(func(s *state.State) { s.LastSwitch = now.Add(24 * time.Hour) })
-	if hit, err := e.a.LimitHit(now, false); !hit || err != nil {
+	if hit, err := e.a.LimitHit(now, false, sessions.Limit{}); !hit || err != nil {
 		t.Fatalf("limit dropped: %v %v", hit, err)
 	}
 }
@@ -267,7 +420,7 @@ func TestLimitHitInDesktop(t *testing.T) {
 	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{})
 	// right after a Claude Code switch it still counts: that switch didn't move the session
 	e.a.updateState(func(s *state.State) { s.ActiveCode, s.LastSwitch = &keyB, time.Now() })
-	if hit, err := e.a.LimitHit(time.Now(), true); !hit || err != nil {
+	if hit, err := e.a.LimitHit(time.Now(), true, sessions.Limit{}); !hit || err != nil {
 		t.Fatalf("hit = %v %v", hit, err)
 	}
 	if us := e.usage(t); !engine.Limited(us[keyA], time.Now()) || len(us) != 1 {
@@ -275,7 +428,7 @@ func TestLimitHitInDesktop(t *testing.T) {
 	}
 	// Desktop on no account baton knows: nothing to mark
 	e.a.updateState(func(s *state.State) { s.ActiveDesktop = nil })
-	if hit, err := e.a.LimitHit(time.Now(), true); hit || err != nil {
+	if hit, err := e.a.LimitHit(time.Now(), true, sessions.Limit{}); hit || err != nil {
 		t.Fatalf("hit = %v %v", hit, err)
 	}
 }
@@ -286,7 +439,7 @@ func TestLimitHitAfterADesktopSignInByHand(t *testing.T) {
 		e := newSwitchEnv(t)
 		e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{})
 		e.desktopLogin(t, uuid)
-		if hit, err := e.a.LimitHit(time.Now(), true); hit != (want != nil) || err != nil {
+		if hit, err := e.a.LimitHit(time.Now(), true, sessions.Limit{}); hit != (want != nil) || err != nil {
 			t.Fatalf("%s: hit = %v %v", uuid, hit, err)
 		}
 		us := e.usage(t)
@@ -309,5 +462,50 @@ func TestResumeLeavesDesktopSessionsAlone(t *testing.T) {
 	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "cli")
 	if msg, err := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); msg == "" || err != nil {
 		t.Fatalf("a terminal session wasn't woken: %v", err)
+	}
+}
+
+// Woken on an account whose limit for the same model is used up, the session would only stop again.
+func TestResumeNeedsRoomForTheModel(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		e := newSwitchEnv(t)
+		shortResume(t)
+		e.a.SetAutoContinue(true)
+		u := state.Usage{FiveHour: &state.Window{Pct: 10, ResetsAt: time.Now().Add(time.Hour)}}
+		if full {
+			u.Models = []state.Model{{Name: "Fable", Window: state.Window{Pct: 100, ResetsAt: time.Now().Add(50 * time.Hour)}}}
+		}
+		e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyB: u})
+		e.a.updateState(func(s *state.State) { s.ActiveCode, s.LastSwitch = &keyB, time.Now() })
+		hook, _ := stopChat(t, "seven_day_overage_included", "Fable", time.Now().Add(50*time.Hour), time.Now())
+		if msg, err := e.a.ResumeAfterSwitch(strings.NewReader(hook)); (msg == "") != full || err != nil {
+			t.Errorf("Fable full on the new account %v: msg = %q, %v", full, msg, err)
+		}
+	}
+}
+
+// Desktop follows when one of its chats stopped at a single model's limit, if the other account has room for that model.
+func TestDesktopFollowsAtOneModelsLimit(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		e := newSwitchEnv(t)
+		e.autoPendingB(t)
+		week := time.Now().Add(50 * time.Hour)
+		b := state.Usage{FiveHour: &state.Window{Pct: 10, ResetsAt: week}}
+		if full {
+			b.Models = []state.Model{{Name: "Fable", Window: state.Window{Pct: 100, ResetsAt: week}}}
+		}
+		e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 40, ResetsAt: week}}, keyB: b})
+		if switched, reason, err := e.a.TryDesktop(context.Background(), false); switched || reason != "account still has room" || err != nil {
+			t.Fatalf("before the limit: %v %q %v", switched, reason, err)
+		}
+		t.Setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+		hook, _ := stopChat(t, "seven_day_overage_included", "Fable", week, time.Now())
+		if err := e.a.ClaudeHook(strings.NewReader(hook)); err != nil {
+			t.Fatal(err)
+		}
+		switched, reason, err := e.a.TryDesktop(context.Background(), false)
+		if switched == full || full && reason != "the other account is out of room too" || err != nil {
+			t.Errorf("Fable full on the other account %v: %v %q %v", full, switched, reason, err)
+		}
 	}
 }

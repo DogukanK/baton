@@ -30,6 +30,7 @@ import (
 type fakeAPI struct {
 	mu           sync.Mutex
 	usage        map[string]int
+	fable        map[string]int // Fable's own weekly limit
 	limit        map[string]string
 	reject       map[string]bool // tokens answered with HTTP 401
 	calls        map[string]int
@@ -67,7 +68,11 @@ func (f *fakeAPI) serve(t *testing.T, e *switchEnv) {
 				return
 			}
 			reset := time.Now().Add(3 * time.Hour).UTC().Format(time.RFC3339)
-			w.Write([]byte(`{"five_hour":{"utilization":` + strconv.Itoa(pct) + `,"resets_at":"` + reset + `"},"seven_day":{"utilization":5,"resets_at":"` + reset + `"}}`))
+			limits := ""
+			if pct, ok := f.fable[tok]; ok {
+				limits = `,"limits":[{"kind":"weekly_scoped","percent":` + strconv.Itoa(pct) + `,"resets_at":"` + reset + `","scope":{"model":{"display_name":"Fable"}}}]`
+			}
+			w.Write([]byte(`{"five_hour":{"utilization":` + strconv.Itoa(pct) + `,"resets_at":"` + reset + `"},"seven_day":{"utilization":5,"resets_at":"` + reset + `"}` + limits + `}`))
 			return
 		}
 		if r.URL.Path == "/api/oauth/profile" {

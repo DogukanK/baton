@@ -67,6 +67,7 @@ type Usage struct {
 	Limited         bool      `json:"limited"`
 	FetchedAt       time.Time `json:"fetchedAt"`
 	HitUntil        time.Time `json:"hitUntil,omitempty"` // Claude Code reported a limit: full until then, whatever readings say
+	HitModel        string    `json:"hitModel,omitempty"` // that limit was only this model's, named as in Models
 	Err             string    `json:"err,omitempty"`
 	// ReadFailed: Err came from the usage request itself (429, 5xx, offline) while the saved login worked, so the
 	// last numbers are only old, not untrustworthy

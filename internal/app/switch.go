@@ -465,8 +465,14 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		ok, _ := engine.CanRestartDesktop(noNotice, set)
 		// the user's own switch goes ahead: they asked for that account; and any account beats a half-restored login
 		if ok && !st.PendingManual && !st.DesktopHalfRestored {
-			if us, err := a.Store.Usage(); err == nil && engine.Limited(us[target], in.Now) {
-				return wait("the other account is out of room too", nil) // a restart would gain nothing
+			if us, err := a.Store.Usage(); err == nil {
+				model := "" // the one whose limit Desktop's account is out of, when it isn't the whole account
+				if st.ActiveDesktop != nil {
+					model = engine.StoppedModel(us[*st.ActiveDesktop], in.Now)
+				}
+				if !engine.HasRoom(us[target], model, in.Now) {
+					return wait("the other account is out of room too", nil) // a restart would gain nothing
+				}
 			}
 		}
 		if ok && in.Notice > 0 {
@@ -827,7 +833,7 @@ func (a *App) restartInputs(st state.State) engine.RestartInputs {
 		// only a real limit, not the 95% threshold: Desktop restarts are disruptive
 		us, err := a.Store.Usage()
 		u := us[*st.ActiveDesktop]
-		in.CurrentLimited = err == nil && engine.Limited(u, in.Now)
+		in.CurrentLimited = err == nil && (engine.Limited(u, in.Now) || engine.StoppedModel(u, in.Now) != "")
 	}
 	if !ahead(in.PostponedUntil, in.Now, DesktopPostpone) {
 		in.PostponedUntil = time.Time{}

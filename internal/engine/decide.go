@@ -20,7 +20,7 @@ type Decision struct {
 // reset time has passed counts as 0. A failed or rate-limited reading keeps its last numbers: usage only grows
 // inside a window, so they are a floor until the reset.
 func maxPct(u state.Usage, now time.Time) (pct float64, ok bool) {
-	if now.Before(u.HitUntil) { // a limit the usage endpoint doesn't show yet, or doesn't report at all
+	if now.Before(u.HitUntil) && u.HitModel == "" { // a limit the usage endpoint doesn't show yet, or doesn't report at all
 		return 100, true
 	}
 	for _, w := range []*state.Window{u.FiveHour, u.SevenDay} {
@@ -39,6 +39,15 @@ func maxPct(u state.Usage, now time.Time) (pct float64, ok bool) {
 func Exhausted(u state.Usage, set state.Settings, now time.Time) bool {
 	pct, ok := maxPct(u, now)
 	return ok && pct >= set.ThresholdPct
+}
+
+// StoppedModel is the model whose own weekly limit just stopped Claude Code on the account, "" when none did. The
+// account's other models still work.
+func StoppedModel(u state.Usage, now time.Time) string {
+	if now.Before(u.HitUntil) {
+		return u.HitModel
+	}
+	return ""
 }
 
 // WarnMargin is how far below the switch point baton warns that the active account is nearly full.
@@ -63,6 +72,16 @@ func Nearing(u state.Usage, set state.Settings, now time.Time) (near bool, until
 func Limited(u state.Usage, now time.Time) bool {
 	pct, ok := maxPct(u, now)
 	return ok && pct >= 100
+}
+
+// HasRoom reports whether nothing says that Claude refuses requests at now: no limit of the account is used up and,
+// with a model given, neither is that model's.
+func HasRoom(u state.Usage, model string, now time.Time) bool {
+	if Limited(u, now) {
+		return false
+	}
+	return model == "" || StoppedModel(u, now) != model &&
+		!slices.ContainsFunc(u.Models, func(m state.Model) bool { return m.Name == model && full(m, now) })
 }
 
 // staleMargin is how far below the target limit a failed reading's last numbers must be for the fallback in
@@ -93,11 +112,13 @@ func target(a state.Account, u state.Usage, exclude state.AccountKey, limitPct f
 // about the whole account.
 const modelFullPct = 95
 
+func full(m state.Model, now time.Time) bool {
+	return m.Pct >= modelFullPct && (m.ResetsAt.IsZero() || !m.ResetsAt.Before(now))
+}
+
 // modelFull reports whether one model's weekly limit is used up, or nearly, at now. Other models still work.
 func modelFull(u state.Usage, now time.Time) bool {
-	return slices.ContainsFunc(u.Models, func(m state.Model) bool {
-		return m.Pct >= modelFullPct && (m.ResetsAt.IsZero() || !m.ResetsAt.Before(now))
-	})
+	return slices.ContainsFunc(u.Models, func(m state.Model) bool { return full(m, now) })
 }
 
 // prefer runs pick over the accounts from the surest choice down: first those with room for every model, since only
@@ -195,22 +216,30 @@ func TargetLimit(cur state.Usage, set state.Settings, now time.Time) float64 {
 	return set.ThresholdPct - set.HysteresisPct
 }
 
-// Decide picks a switch target for Claude Code with the strategy in set.
+// Decide picks a switch target for Claude Code with the strategy in set. An account that is out leaves for any with
+// room. One that is only out of a single model (StoppedModel) leaves just for an account with room for that model.
 func Decide(now time.Time, st state.State, set state.Settings, accts []state.Account, usage map[state.AccountKey]state.Usage) Decision {
 	if !st.AutoSwitch || st.ActiveCode == nil {
 		return Decision{}
 	}
 	cur := usage[*st.ActiveCode]
-	if !Exhausted(cur, set, now) {
+	out, model := Exhausted(cur, set, now), StoppedModel(cur, now)
+	if !out && model == "" {
 		return Decision{}
 	}
 	if !st.LastSwitch.IsZero() && now.Sub(st.LastSwitch).Abs() < set.Cooldown { // Abs: a switch dated far ahead (the clock was wrong) is no reason to wait
 		return Decision{}
 	}
+	if !out {
+		accts = slices.DeleteFunc(slices.Clone(accts), func(a state.Account) bool { return !HasRoom(usage[a.Key], model, now) })
+	}
 	limit := TargetLimit(cur, set, now)
 	target, ok := Next(accts, usage, *st.ActiveCode, limit, now, set)
 	if !ok {
-		return Decision{NotifyAllExhausted: !st.NotifiedAllExhausted}
+		return Decision{NotifyAllExhausted: out && !st.NotifiedAllExhausted}
+	}
+	if !out {
+		return Decision{Switch: true, Target: target, Reason: "active account stopped at its " + model + " limit"}
 	}
 	curPct, _ := maxPct(cur, now)
 	return Decision{Switch: true, Target: target, Reason: fmt.Sprintf("active account at %.0f%%", curPct)}
