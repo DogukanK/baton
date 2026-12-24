@@ -61,12 +61,13 @@ func TestOfferHandoffNamesAccountAndMarks(t *testing.T) {
 // --- end to end ---
 
 type fakeDesktop struct {
-	running                    bool
+	running, inside            bool
 	runErr, quitErr            error
 	activated, quits, launches int
 }
 
 func (f *fakeDesktop) Running() (bool, error) { return f.running, f.runErr }
+func (f *fakeDesktop) Inside() (bool, error)  { return f.inside, nil }
 func (f *fakeDesktop) Quit(time.Duration) error {
 	f.quits++
 	if f.quitErr != nil {

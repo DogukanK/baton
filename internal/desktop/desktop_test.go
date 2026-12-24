@@ -13,6 +13,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -437,7 +438,7 @@ func TestQuitSendsTermWhenAppleScriptFails(t *testing.T) {
 	if err := p.Quit(10 * time.Second); err != nil {
 		t.Fatal(err)
 	}
-	want := "/usr/bin/pkill -TERM -U " + strconv.Itoa(os.Getuid()) + " -x Claude"
+	want := "/usr/bin/pkill -TERM -a -U " + strconv.Itoa(os.Getuid()) + " -x Claude"
 	if !termed || calls[len(calls)-2] != want {
 		t.Fatalf("calls:\n%s", strings.Join(calls, "\n"))
 	}
@@ -524,10 +525,37 @@ func TestProcessCommands(t *testing.T) {
 	}
 	p.Launch()
 	p.Activate()
-	pg := "/usr/bin/pgrep -U " + strconv.Itoa(os.Getuid()) + " -x Claude"
+	pg := "/usr/bin/pgrep -a -U " + strconv.Itoa(os.Getuid()) + " -x Claude"
 	want := []string{pg, pg, "/usr/bin/open -g -a Claude", `/usr/bin/osascript -e tell application "Claude" to activate`}
 	if strings.Join(f.calls, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("calls:\n%s", strings.Join(f.calls, "\n"))
+	}
+}
+
+// macOS's pgrep leaves out its own ancestors: without -a, a baton started from Desktop's Code tab doesn't see the Desktop
+// it runs in, and would swap the login files under it.
+func TestInsideDesktop(t *testing.T) {
+	for name, c := range map[string]struct{ all, others, want bool }{
+		"started by Desktop": {true, false, true},
+		"Desktop beside it":  {true, true, false},
+		"no Desktop":         {false, false, false},
+	} {
+		p := sysProcess{run: func(_ context.Context, name string, args ...string) error {
+			if match := c.others || c.all && slices.Contains(args, "-a"); !match {
+				return exitErr(1)
+			}
+			return nil
+		}}
+		if in, err := p.Inside(); in != c.want || err != nil {
+			t.Errorf("%s: Inside = %v %v", name, in, err)
+		}
+		if running, err := p.Running(); running != c.all || err != nil {
+			t.Errorf("%s: Running = %v %v", name, running, err)
+		}
+	}
+	p := sysProcess{run: func(context.Context, string, ...string) error { return exitErr(3) }}
+	if in, err := p.Inside(); in || err == nil {
+		t.Errorf("pgrep failed: Inside = %v %v", in, err)
 	}
 }
 

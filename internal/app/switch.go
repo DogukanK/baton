@@ -497,6 +497,9 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		}
 	}
 	if running {
+		if inside, err := a.Desktop.Inside(); err == nil && inside {
+			return a.leaveToDaemon(force)
+		}
 		// Remembered before quitting: a Desktop that quits after the timeout, or that a failed restore or a crash leaves
 		// quit, is reopened once the switch commits or goes away.
 		still, err := a.ifPending(target, func(s *state.State) { s.RelaunchDesktop = true })
@@ -593,6 +596,20 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		a.OfferHandoff(*prev)
 	}
 	return true, "", err
+}
+
+// leaveToDaemon answers TryDesktop when Desktop would have to quit, but started this baton itself (`baton switch` in a
+// Code tab): that would end this process too, halfway through the switch. The daemon does it, once the session is done.
+func (a *App) leaveToDaemon(force bool) (bool, string, error) {
+	var err error
+	if force { // the user wants it now, so the daemon mustn't wait for a limit
+		err = a.updateState(func(s *state.State) { s.PendingManual = true })
+	}
+	if unlock, free, lerr := a.Store.TryLock("daemon.lock"); lerr == nil && free {
+		unlock()
+		return false, "it runs this session, so it has to be done from outside: open baton, or run this in Terminal", err
+	}
+	return false, "it runs this session, so baton does it from the menu bar once no session is busy", err
 }
 
 // changedMeanwhile is TryDesktop's reason when the switch it was making was taken back or got another target. The next

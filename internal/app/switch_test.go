@@ -1319,3 +1319,34 @@ func TestDesktopStaysWhenTheResetIsNear(t *testing.T) {
 		}
 	}
 }
+
+// `baton switch --now` typed in Desktop's Code tab: quitting Desktop would end that baton halfway through the switch.
+func TestSwitchTypedInsideDesktopIsLeftToTheDaemon(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.autoPendingB(t)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 40}}}) // room left: only an asked-for switch goes on
+	before := desktopFiles(t)
+	e.dt.inside, e.notes = true, nil
+
+	switched, reason, err := e.a.TryDesktop(context.Background(), true)
+	if switched || err != nil || reason != "it runs this session, so it has to be done from outside: open baton, or run this in Terminal" {
+		t.Fatalf("no daemon: %v %q %v", switched, reason, err)
+	}
+	unlock, ok, err := e.a.Store.TryLock("daemon.lock") // the menu bar app runs
+	if !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	defer unlock()
+	switched, reason, err = e.a.TryDesktop(context.Background(), true)
+	if switched || err != nil || reason != "it runs this session, so baton does it from the menu bar once no session is busy" {
+		t.Fatalf("with the daemon: %v %q %v", switched, reason, err)
+	}
+	if st := e.state(t); e.dt.quits != 0 || desktopFiles(t) != before || len(e.notes) != 0 || st.RelaunchDesktop || st.PendingDesktop == nil || !st.PendingManual {
+		t.Fatalf("quits %d, notes %q, state %+v", e.dt.quits, e.notes, st)
+	}
+
+	e.dt.inside = false // the daemon isn't inside Desktop
+	if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("the daemon: %v %q %v", switched, reason, err)
+	}
+}

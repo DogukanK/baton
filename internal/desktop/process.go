@@ -16,6 +16,7 @@ var ErrQuitRefused = errors.New("Claude Desktop did not quit")
 
 type Process interface {
 	Running() (bool, error)           // error when pgrep itself fails; only its "no match" exit means not running
+	Inside() (bool, error)            // whether Desktop started this process: then quitting it ends this process too
 	Quit(timeout time.Duration) error // waits for exit, then 1 s more so cookies flush
 	Launch() error
 	Activate() error
@@ -38,8 +39,21 @@ func SystemProcess() Process {
 	}
 }
 
-func (p sysProcess) Running() (bool, error) {
-	err := p.run(context.Background(), "/usr/bin/pgrep", "-U", strconv.Itoa(os.Getuid()), "-x", "Claude") // exact name: any install location, not helpers
+// Running also finds the Desktop this process was started from: pgrep and pkill leave their own ancestors out without -a.
+func (p sysProcess) Running() (bool, error) { return p.pgrep("-a") }
+
+func (p sysProcess) Inside() (bool, error) {
+	running, err := p.Running()
+	if err != nil || !running {
+		return false, err
+	}
+	another, err := p.pgrep()
+	return !another && err == nil, err
+}
+
+func (p sysProcess) pgrep(opts ...string) (bool, error) {
+	args := append(opts, "-U", strconv.Itoa(os.Getuid()), "-x", "Claude") // exact name: any install location, not helpers
+	err := p.run(context.Background(), "/usr/bin/pgrep", args...)
 	var ee interface{ ExitCode() int }
 	switch {
 	case err == nil:
@@ -73,7 +87,7 @@ func (p sysProcess) Quit(timeout time.Duration) error {
 		if !termed && (osErr != nil || waited >= termAfter) {
 			termed = true
 			// same exact-name, current-uid match as Running(): main process only, never helpers or other users; plain TERM, never KILL
-			p.run(context.Background(), "/usr/bin/pkill", "-TERM", "-U", strconv.Itoa(os.Getuid()), "-x", "Claude")
+			p.run(context.Background(), "/usr/bin/pkill", "-TERM", "-a", "-U", strconv.Itoa(os.Getuid()), "-x", "Claude")
 		}
 		if waited >= timeout {
 			return ErrQuitRefused

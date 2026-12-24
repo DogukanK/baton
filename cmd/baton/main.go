@@ -552,7 +552,11 @@ func switchCmd(a *app.App, rest []string, jsonOut bool) error {
 	case now:
 		fmt.Printf("Claude Desktop didn't switch: %s.\n", reason)
 	default:
-		fmt.Printf("Claude Desktop will follow: %s. Run baton switch --now to restart it now.\n", reason)
+		hint := " Run baton switch --now to restart it now."
+		if inside, _ := a.Desktop.Inside(); inside { // not from here
+			hint = ""
+		}
+		fmt.Printf("Claude Desktop will follow: %s.%s\n", reason, hint)
 	}
 	return errors.Join(codeErr, err)
 }
