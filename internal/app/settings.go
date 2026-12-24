@@ -85,16 +85,24 @@ func (a *App) saveConfig(c state.Config) error {
 
 // ResetConfig puts every setting back to its default, also when settings.json can't be read any more.
 func (a *App) ResetConfig() error {
-	if set, err := a.Store.Settings(); err == nil && set.KeepSessions {
-		if err := a.SetKeepSessions(false); err != nil {
-			return err
-		}
-	}
 	unlock, err := a.Store.Lock()
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	st, err := a.Store.State()
+	if err != nil {
+		return err
+	}
+	if set, err := a.Store.Settings(); set.KeepSessions || err != nil && st.SessionsKept { // that one is in Claude Code's settings too
+		if err := dontAskInClaude(false); err != nil {
+			return err
+		}
+		st.SessionsAsked, st.SessionsKept = true, false
+		if err := a.Store.SaveState(st); err != nil {
+			return err
+		}
+	}
 	return a.saveConfig(state.DefaultConfig())
 }
 

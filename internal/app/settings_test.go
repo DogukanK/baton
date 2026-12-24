@@ -95,8 +95,14 @@ func TestResetConfig(t *testing.T) {
 	if err := e.a.Configure("threshold", "80"); err == nil {
 		t.Fatal("a broken file was overwritten")
 	}
-	if err := e.a.ResetConfig(); err != nil || e.config(t) != state.DefaultConfig() {
-		t.Fatalf("err %v, config %+v", err, e.config(t))
+	if err := e.a.ResetConfig(); err != nil || e.config(t) != state.DefaultConfig() || claudeSettings(t) != own {
+		t.Fatalf("err %v, config %+v, Claude Code's settings %s", err, e.config(t), claudeSettings(t))
+	}
+	// also for what baton did to Claude Code's settings: that it did can't be read there
+	e.set(t, "sessions", "on")
+	os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte(`{"keepSessions": tru}`), 0o600)
+	if err := e.a.ResetConfig(); err != nil || e.config(t) != state.DefaultConfig() || strings.Contains(claudeSettings(t), doctor.AccountDialogEnv) || e.state(t).SessionsKept {
+		t.Fatalf("err %v, config %+v, Claude Code's settings %s", err, e.config(t), claudeSettings(t))
 	}
 }
 

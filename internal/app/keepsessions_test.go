@@ -173,6 +173,13 @@ func TestUninstallTakesTheSettingOut(t *testing.T) {
 	if !e.ask(t, false, true) {
 		t.Error("a new install doesn't ask")
 	}
+	// a mistake in baton's own settings is no reason to leave it there, or to touch them
+	e.a.SetKeepSessions(true)
+	own := filepath.Join(paths.Home(), "settings.json")
+	os.WriteFile(own, []byte(`{"cooldown": "soon"}`), 0o600)
+	if err := e.a.undoKeepSessions(); err != nil || claudeSettings(t) != `{"env":{"A":"1"}}` || e.state(t).SessionsKept || e.state(t).SessionsAsked || readFile(t, own) != `{"cooldown": "soon"}` {
+		t.Fatalf("%v %s, state %+v", err, claudeSettings(t), e.state(t))
+	}
 }
 
 // A settings.json from an older baton doesn't name it: off.

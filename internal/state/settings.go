@@ -447,15 +447,16 @@ func count(n, one string) string {
 }
 
 type unit struct {
-	name string // its first letter is short for it
-	d    time.Duration
+	name  string // its first letter is short for it
+	short string // this too
+	d     time.Duration
 }
 
-var units = []unit{{"day", 24 * time.Hour}, {"hour", time.Hour}, {"minute", time.Minute}, {"second", time.Second}}
+var units = []unit{{"day", "day", 24 * time.Hour}, {"hour", "hr", time.Hour}, {"minute", "min", time.Minute}, {"second", "sec", time.Second}}
 
 var spanPart = regexp.MustCompile(`^(\d+(?:\.\d+)?) *([a-z]+) *`)
 
-// readSpan reads a time as people write it: "90s", "1h30m", "5 minutes", "1 day".
+// readSpan reads a time as people write it: "90s", "1h30m", "5 minutes", "2 hrs", "1 day".
 func readSpan(s string) (d time.Duration, ok bool) {
 	if s == "0" {
 		return 0, true
@@ -465,7 +466,9 @@ func readSpan(s string) (d time.Duration, ok bool) {
 		if m == nil {
 			return 0, false
 		}
-		i := slices.IndexFunc(units, func(u unit) bool { return strings.HasPrefix(u.name+"s", m[2]) })
+		i := slices.IndexFunc(units, func(u unit) bool {
+			return strings.HasPrefix(u.name+"s", m[2]) || strings.TrimSuffix(m[2], "s") == u.short
+		})
 		n, err := strconv.ParseFloat(m[1], 64)
 		if i < 0 || err != nil {
 			return 0, false

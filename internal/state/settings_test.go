@@ -173,6 +173,7 @@ func TestSettingValues(t *testing.T) {
 		{"threshold", "default", "95%"}, {"threshold", "19.9", ""}, {"threshold", "101", ""}, {"threshold", "NaN", ""}, {"threshold", "", ""}, {"threshold", "off", ""},
 		{"margin", "0", "0"}, {"margin", "15", "15"}, {"margin", "51", ""}, {"margin", "-1", ""},
 		{"cooldown", "90s", "1m30s"}, {"cooldown", "2 hours", "2h"}, {"cooldown", "1 h 30 min", "1h30m"}, {"cooldown", "1.5h", "1h30m"},
+		{"cooldown", "5 mins", "5m"}, {"cooldown", "1 hr 2 min 3 secs", "1h2m3s"}, {"cooldown", "2hrs", "2h"}, {"cooldown", "5 ms", ""}, {"cooldown", "5 hs", ""},
 		{"cooldown", "5m0s", "5m"}, {"cooldown", "1 Day", "1d"}, {"cooldown", "off", "off"}, {"cooldown", "0", "off"}, {"cooldown", "0s", "off"},
 		{"cooldown", "5", ""}, {"cooldown", "25h", ""}, {"cooldown", "-5m", ""}, {"cooldown", "5 apples", ""}, {"cooldown", "", ""}, {"cooldown", "5m x", ""},
 		{"poll", "10s", ""}, {"poll", "off", ""}, {"poll", "0", ""}, {"poll", "3m", "3m"}, {"poll", "4m", ""},

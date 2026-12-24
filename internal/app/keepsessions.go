@@ -111,22 +111,28 @@ func (a *App) setKeepSessions(on, answer bool) error {
 		return err
 	}
 	if on || !answer {
-		if _, err := editClaudeSettings(func(b []byte) ([]byte, error) {
-			switch v, there := claudeEnv(b)[doctor.AccountDialogEnv]; {
-			case on && v == "1", !on && !there:
-				return b, nil
-			case there:
-				if b, err = dropClaudeEnv(b, doctor.AccountDialogEnv); err != nil || !on {
-					return b, err
-				}
-			}
-			return addClaudeEnv(b, doctor.AccountDialogEnv, "1")
-		}); err != nil {
+		if err := dontAskInClaude(on); err != nil {
 			return err
 		}
 	}
 	st.SessionsAsked, st.SessionsKept, set.KeepSessions = true, on, on
 	return errors.Join(a.Store.SaveState(st), a.Store.SaveSettings(set))
+}
+
+// dontAskInClaude puts the setting that turns Claude Code's question off into its settings, or takes it out.
+func dontAskInClaude(on bool) error {
+	_, err := editClaudeSettings(func(b []byte) (_ []byte, err error) {
+		switch v, there := claudeEnv(b)[doctor.AccountDialogEnv]; {
+		case on && v == "1", !on && !there:
+			return b, nil
+		case there:
+			if b, err = dropClaudeEnv(b, doctor.AccountDialogEnv); err != nil || !on {
+				return b, err
+			}
+		}
+		return addClaudeEnv(b, doctor.AccountDialogEnv, "1")
+	})
+	return err
 }
 
 // undoKeepSessions takes out the setting if baton added it, for uninstall.
@@ -149,12 +155,12 @@ func (a *App) undoKeepSessions() error {
 		return err
 	}
 	st.SessionsKept, st.SessionsAsked = false, false // a new install asks again
-	set, err := a.Store.Settings()
-	if err != nil {
-		return err
+	err = a.Store.SaveState(st)
+	if set, serr := a.Store.Settings(); serr == nil { // with a mistake in them they stay as they are
+		set.KeepSessions = false
+		err = errors.Join(err, a.Store.SaveSettings(set))
 	}
-	set.KeepSessions = false
-	return errors.Join(a.Store.SaveState(st), a.Store.SaveSettings(set))
+	return err
 }
 
 // editClaudeSettings passes ~/.claude/settings.json through edit and reports whether that changed it. Without a
