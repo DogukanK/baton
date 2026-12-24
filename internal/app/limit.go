@@ -124,39 +124,33 @@ func (a *App) LimitHit(now time.Time, inDesktop bool, l sessions.Limit) (bool, e
 }
 
 // markFull is u after limit l was hit: the window it is about reads 100% until its reset. The next good usage reading
-// replaces the window, but the mark (HitUntil) outlives it for at most staleAfter, for a reading that lags behind. When
-// nothing says when the limit ends, only the mark is set.
+// replaces the window, but the mark (HitUntil) outlives it for at most staleAfter, for a reading that lags behind. Only
+// the mark is set when nothing says when the limit ends, or for one the usage numbers don't show, like paid extra use.
 func markFull(u state.Usage, l sessions.Limit, now time.Time) state.Usage {
-	var was *state.Window // as last read
-	i := slices.IndexFunc(u.Models, func(m state.Model) bool { return m.Name == l.Model })
-	switch {
-	case i >= 0:
-		was = &u.Models[i].Window
-	case l.Model != "":
-	case l.Kind == sessions.SevenDay:
-		was = u.SevenDay
-	default:
-		was = u.FiveHour
-	}
 	reset, until := l.Resets, now.Add(staleAfter)
-	if !reset.After(now) && was != nil {
-		reset = was.ResetsAt
+	full := func(was *state.Window) *state.Window { // was as last read
+		if !reset.After(now) && was != nil {
+			reset = was.ResetsAt
+		}
+		if !reset.After(now) {
+			return was
+		}
+		return &state.Window{Pct: 100, ResetsAt: reset}
 	}
-	if reset.After(now) {
-		full := state.Window{Pct: 100, ResetsAt: reset}
-		switch {
-		case i >= 0:
-			u.Models[i].Window = full
-		case l.Model != "":
-			u.Models = append(u.Models, state.Model{Name: l.Model, Window: full})
-		case l.Kind == sessions.SevenDay:
-			u.SevenDay = &full
-		default:
-			u.FiveHour = &full
+	switch i := slices.IndexFunc(u.Models, func(m state.Model) bool { return m.Name == l.Model }); {
+	case i >= 0:
+		u.Models[i].Window = *full(&u.Models[i].Window)
+	case l.Model != "":
+		if w := full(nil); w != nil {
+			u.Models = append(u.Models, state.Model{Name: l.Model, Window: *w})
 		}
-		if reset.Before(until) {
-			until = reset
-		}
+	case l.Kind == sessions.SevenDay:
+		u.SevenDay = full(u.SevenDay)
+	case l.Kind == sessions.FiveHour, l.Kind == "":
+		u.FiveHour = full(u.FiveHour)
+	}
+	if reset.After(now) && reset.Before(until) {
+		until = reset
 	}
 	if l.Model == "" {
 		u.Limited = true

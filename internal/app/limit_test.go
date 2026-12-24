@@ -91,6 +91,7 @@ func TestClaudeHookMarksTheLimitThatWasHit(t *testing.T) {
 		{"seven_day_new", "Mythos", 50 * time.Hour, func(u *state.Usage, r time.Time) {
 			u.HitModel, u.Models = "Mythos", append(u.Models, state.Model{Name: "Mythos", Window: state.Window{Pct: 100, ResetsAt: r}})
 		}, false},
+		{"overage", "monthly spend", 500 * time.Hour, func(*state.Usage, time.Time) {}, true}, // no window of the plan's: only the mark
 	} {
 		e := newSwitchEnv(t)
 		e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: before()})
