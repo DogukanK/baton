@@ -66,7 +66,8 @@ func newEnv(t *testing.T) *env {
 	}
 	e.kc = keychain.NewFake()
 	e.a = NewForTest(st, e.kc, &oauth.Client{HTTP: srv.Client(), TokenURL: srv.URL, APIBase: srv.URL, Version: "test"})
-	e.a.userHome = e.dir // ~/Library/LaunchAgents and ~/.local/bin stay in the temp dir
+	e.a.userHome = e.dir      // ~/Library/LaunchAgents and ~/.local/bin stay in the temp dir
+	e.set(t, "notice", "off") // Desktop switches at once
 	return e
 }
 

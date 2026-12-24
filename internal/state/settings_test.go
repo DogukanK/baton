@@ -13,7 +13,8 @@ import (
 func TestSettingsDefaults(t *testing.T) {
 	got, err := open(t).Settings()
 	want := Settings{ThresholdPct: 95, HysteresisPct: 10, WarnPct: 10, Strategy: "best", Cooldown: 5 * time.Minute, StayWithin: 15 * time.Minute,
-		PollEvery: time.Minute, InputIdle: time.Minute}
+		PollEvery: time.Minute, InputIdle: time.Minute, Desktop: "auto", DesktopNotice: 2 * time.Minute, ChatNotice: 10 * time.Minute,
+		Postpone: 30 * time.Minute, Quiet: 5 * time.Minute}
 	if err != nil || got != want {
 		t.Fatalf("got %+v, err %v, want %+v", got, err, want)
 	}
@@ -22,7 +23,8 @@ func TestSettingsDefaults(t *testing.T) {
 func TestSettingsRoundTrip(t *testing.T) {
 	s := open(t)
 	in := Settings{ThresholdPct: 87.5, HysteresisPct: 5, WeeklyPct: 90, WarnPct: 3, Strategy: "order", Cooldown: 150 * time.Second, StayWithin: time.Hour,
-		PollEvery: 30 * time.Second, InputIdle: 15 * time.Second, ChatHandoff: true, AutoUpdate: true, KeepSessions: true}
+		PollEvery: 30 * time.Second, InputIdle: 15 * time.Second, Desktop: "ask", DesktopNotice: time.Minute, ChatNotice: time.Hour,
+		Postpone: 2 * time.Hour, Quiet: 20 * time.Minute, ChatHandoff: true, AutoUpdate: true, KeepSessions: true}
 	if err := s.SaveSettings(in); err != nil {
 		t.Fatal(err)
 	}

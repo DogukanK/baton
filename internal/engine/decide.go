@@ -319,7 +319,7 @@ func Decide(now time.Time, st state.State, set state.Settings, accts []state.Acc
 // there first. A switch that is pending already gives way to a better one when it waits for such a sign-in, or when its
 // own account is out as well.
 func DecideDesktop(now time.Time, st state.State, set state.Settings, accts []state.Account, usage map[state.AccountKey]state.Usage) (state.AccountKey, bool) {
-	if !st.AutoSwitch || st.DesktopDisabled || st.ActiveDesktop == nil || st.ActiveCode == nil || st.PendingDesktop != nil && st.PendingManual ||
+	if !st.AutoSwitch || st.DesktopDisabled || set.Desktop == state.DesktopOff || st.ActiveDesktop == nil || st.ActiveCode == nil || st.PendingDesktop != nil && st.PendingManual ||
 		st.ActiveDesktop.AccountUUID == st.ActiveCode.AccountUUID { // Desktop's login is per account, not per organization
 		return state.AccountKey{}, false
 	}
@@ -372,13 +372,6 @@ func earlier(a, b time.Time) bool {
 	return b.IsZero() || a.Before(b)
 }
 
-const (
-	// DesktopNotice is how long after a Desktop switch becomes pending (and the user is told) Desktop may restart.
-	DesktopNotice = 2 * time.Minute
-	// WaitingNotice is that time when a chat waits for the user's answer: the question doesn't outlive a restart.
-	WaitingNotice = 10 * time.Minute
-)
-
 type RestartInputs struct {
 	SessionBusy    bool
 	InputIdle      time.Duration
@@ -390,7 +383,7 @@ type RestartInputs struct {
 	Now            time.Time
 	PendingSince   time.Time // the notice period runs from here
 	Notice         time.Duration
-	Waiting        bool      // a chat waits for the user's answer
+	Waiting        bool      // a chat waits for the user's answer, which a restart loses
 	AskedAt        time.Time // since when, by the newest such question; zero when that isn't known
 	PostponedUntil time.Time
 }

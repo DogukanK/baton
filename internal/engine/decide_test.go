@@ -181,11 +181,11 @@ func TestBestIgnoresHysteresisWhenAskedTo(t *testing.T) {
 }
 
 func TestCanRestartWaitsForNoticeAndPostpone(t *testing.T) {
-	in := RestartInputs{InputIdle: time.Hour, CurrentLimited: true, Now: now, PendingSince: now.Add(-time.Minute), Notice: DesktopNotice}
+	in := RestartInputs{InputIdle: time.Hour, CurrentLimited: true, Now: now, PendingSince: now.Add(-time.Minute), Notice: set.DesktopNotice}
 	if g, r := CanRestartDesktop(in, set); g || r != "switching at 12:01" {
 		t.Fatalf("inside the notice: %v %q", g, r)
 	}
-	in.PendingSince = now.Add(-DesktopNotice)
+	in.PendingSince = now.Add(-set.DesktopNotice)
 	if g, r := CanRestartDesktop(in, set); !g {
 		t.Fatalf("notice over but refused: %s", r)
 	}
@@ -338,6 +338,19 @@ func TestStayWithin(t *testing.T) {
 		st.ActiveCode, st.ActiveDesktop = &kB, &kA
 		if _, ok := DecideDesktop(now, st, s, accs, in(c.reset)); ok == c.stays {
 			t.Errorf("Desktop, stay %v, room again in %v: leaves %v", c.within, c.reset, ok)
+		}
+	}
+}
+
+func TestDesktopLeftAloneHasNoLimit(t *testing.T) {
+	st := active()
+	st.ActiveCode, st.ActiveDesktop = &kB, &kA
+	u := map[state.AccountKey]state.Usage{kA: use(100, 0, later), kB: use(10, 0, later)}
+	for mode, want := range map[string]bool{state.DesktopAuto: true, state.DesktopAsk: true, state.DesktopOff: false} {
+		s := set
+		s.Desktop = mode
+		if _, ok := DecideDesktop(now, st, s, accs, u); ok != want {
+			t.Errorf("desktop %s: leaves %v", mode, ok)
 		}
 	}
 }
@@ -687,7 +700,7 @@ func TestCanRestartBeforeTheLimit(t *testing.T) {
 		{func(i *RestartInputs) { i.NearLimit = false }, "account still has room"},
 		{func(i *RestartInputs) { i.BackAt = now.Add(5 * time.Minute) }, "room again at 12:05"},
 		{func(i *RestartInputs) { i.SessionBusy = true }, "session busy"},
-		{func(i *RestartInputs) { i.PendingSince, i.Notice = now, DesktopNotice }, "switching at 12:02"},
+		{func(i *RestartInputs) { i.PendingSince, i.Notice = now, set.DesktopNotice }, "switching at 12:02"},
 	} {
 		x := in
 		c.mut(&x)

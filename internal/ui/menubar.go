@@ -47,7 +47,7 @@ func (m *Menu) Run(ctx context.Context) {
 				}
 			}
 			desktopButton.Store(&buttons)
-			watchButtons()
+			watchButtons(m.a.LaterButton())
 		}
 		systray.SetTooltip("baton")
 		m.ready.Store(true)
@@ -175,9 +175,9 @@ func (m *Menu) Refresh() {
 		}
 		systray.AddMenuItem(waiting, "").Disable()
 		m.on(systray.AddMenuItem("Switch Desktop now", ""), "switch Desktop now", m.desktopNow)
-		m.on(systray.AddMenuItem("Postpone Desktop switch 30 minutes", ""), "postpone", m.desktopLater)
+		m.on(systray.AddMenuItem("Postpone Desktop switch "+state.Words(cfg.Postpone), ""), "postpone", m.desktopLater)
 	}
-	if s := app.DesktopPausedLabel(st, m.a.DesktopUntested()); s != "" {
+	if s := m.a.DesktopPaused(st); s != "" {
 		systray.AddMenuItem(s, "").Disable()
 	}
 	if hasSrc {
@@ -307,7 +307,7 @@ func (m *Menu) desktopNow() error {
 	})
 }
 
-func (m *Menu) desktopLater() error { return m.a.PostponeDesktop(app.DesktopPostpone) }
+func (m *Menu) desktopLater() error { return m.a.PostponeDesktop() }
 
 // switchTo moves Code now and Desktop when the restart rule allows, like `baton switch`.
 func (m *Menu) switchTo(ctx context.Context, k state.AccountKey) error {

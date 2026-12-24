@@ -1,0 +1,335 @@
+package app
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/DogukanK/baton/internal/desktop"
+	"github.com/DogukanK/baton/internal/paths"
+	"github.com/DogukanK/baton/internal/state"
+)
+
+// try is one tick's attempt at the Desktop switch.
+func (e *switchEnv) try(t *testing.T) (switched bool, reason string) {
+	t.Helper()
+	switched, reason, err := e.a.TryDesktop(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return switched, reason
+}
+
+func (e *switchEnv) wantTry(t *testing.T, want string) {
+	t.Helper()
+	if switched, reason := e.try(t); switched || !strings.HasPrefix(reason, want) || (want == "") != (reason == "") {
+		t.Fatalf("switched %v, reason %q, want %q; notes %q", switched, reason, want, e.notes)
+	}
+}
+
+// With desktop off baton switches Claude Code alone.
+func TestDesktopIsLeftAlone(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.set(t, "desktop", "off")
+	before := desktopFiles(t)
+	for _, running := range []bool{true, false} {
+		e.dt.running = running
+		e.pendingB(t)
+		e.notes = nil
+		e.wantTry(t, "")
+		if st := e.state(t); st.PendingDesktop != nil || *st.ActiveCode != keyB || e.dt.quits != 0 || desktopFiles(t) != before || len(e.notes) != 0 {
+			t.Fatalf("running %v: quits %d, notes %q, state %+v", running, e.dt.quits, e.notes, st)
+		}
+		if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// also when a switch was waiting already
+	e.dt.running = true
+	e.set(t, "desktop", "auto")
+	e.set(t, "notice", "5m")
+	e.pendingB(t)
+	e.wantTry(t, "switching at ")
+	e.set(t, "desktop", "off")
+	if e.wantTry(t, ""); e.state(t).PendingDesktop != nil {
+		t.Fatalf("state %+v", e.state(t))
+	}
+	// asked for by name it goes, this once
+	e.pendingB(t)
+	if switched, reason, err := e.a.TryDesktop(context.Background(), true); !switched || err != nil {
+		t.Fatalf("--now: %v %q %v", switched, reason, err)
+	}
+	e.wantDesktopOn(t, keyB, 1)
+}
+
+// A pause of something baton doesn't do is no news.
+func TestNoPauseIsShownForADesktopLeftAlone(t *testing.T) {
+	const paused = "Desktop switching paused: the Desktop config check failed. Run doctor."
+	e := newSwitchEnv(t)
+	os.WriteFile(filepath.Join(paths.DesktopDir(), "config.json"), []byte(`{"oauth:tokenCache":"enc"}`), 0o600)
+	for mode, c := range map[string]struct{ label, reason string }{"auto": {paused, errDesktopPaused.Error()}, "ask": {paused, errDesktopPaused.Error()}, "off": {}} {
+		e.set(t, "desktop", mode)
+		if e.wantTry(t, c.reason); !e.state(t).DesktopDisabled {
+			t.Fatal("not paused")
+		}
+		s, err := e.a.Status()
+		if err != nil || s.DesktopPaused != c.label || e.a.DesktopPaused(e.state(t)) != c.label {
+			t.Errorf("desktop %s: status %q, menu %q, err %v", mode, s.DesktopPaused, e.a.DesktopPaused(e.state(t)), err)
+		}
+	}
+	if _, _, err := e.a.TryDesktop(context.Background(), true); err == nil {
+		t.Error("asked for by name: no word of the pause")
+	}
+}
+
+// What baton owes Desktop it still does: it isn't left closed, nor on half a login.
+func TestDesktopLeftAloneIsPutRightFirst(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.pendingB(t)
+	e.set(t, "desktop", "off")
+	e.dt.running = false
+	e.a.updateState(func(s *state.State) { s.RelaunchDesktop = true }) // baton had quit it for the switch
+	e.wantTry(t, "")
+	if st := e.state(t); e.dt.launches != 1 || st.RelaunchDesktop || st.PendingDesktop != nil {
+		t.Fatalf("launches %d, state %+v", e.dt.launches, st)
+	}
+
+	e = newSwitchEnv(t)
+	e.halfRestored(t)()
+	e.endBackoff()
+	e.set(t, "desktop", "off")
+	if switched, reason := e.try(t); !switched {
+		t.Fatalf("still on half a login: %q", reason)
+	}
+	e.wantDesktopOn(t, keyB, 1)
+}
+
+// "Switch Desktop now" is the user's answer, also when Desktop doesn't quit the first time: a dialog is open in it.
+func TestSwitchNowIsRememberedWhenDesktopRefuses(t *testing.T) {
+	for _, mode := range []string{"auto", "ask", "off"} {
+		e := newSwitchEnv(t)
+		e.nearLimit(t) // baton's own switch, which has time until the account is full
+		e.set(t, "desktop", mode)
+		e.dt.quitErr = desktop.ErrQuitRefused
+		if switched, reason, err := e.a.TryDesktop(context.Background(), true); switched || err != nil || !strings.HasPrefix(reason, "retrying at ") {
+			t.Fatalf("%s: %v %q %v", mode, switched, reason, err)
+		}
+		e.wantTry(t, "retrying at ")
+		// the user was told when Desktop is asked again: that is the notice, so it isn't given once more by then
+		if e.state(t).NoticeSince.IsZero() {
+			t.Fatalf("%s: state %+v", mode, e.state(t))
+		}
+		e.a.updateState(func(s *state.State) { s.NoticeSince = s.NoticeSince.Add(-desktopBackoff) })
+		e.endBackoff()
+		e.dt.quitErr, e.notes = nil, nil
+		if switched, reason := e.try(t); !switched {
+			t.Fatalf("%s: %q, notes %q", mode, reason, e.notes)
+		}
+		e.wantDesktopOn(t, keyB, 1)
+		if slices.ContainsFunc(e.notes, func(n string) bool {
+			return strings.Contains(n, "when you're idle") || strings.Contains(n, "?") && !strings.HasPrefix(n, "Continue a chat")
+		}) {
+			t.Fatalf("%s: notes %q", mode, e.notes)
+		}
+		// that was about this one switch
+		if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+			t.Fatal(err)
+		}
+		if st := e.state(t); st.PendingAsked || st.PendingDesktop == nil {
+			t.Fatalf("%s: state %+v", mode, st)
+		}
+	}
+}
+
+// Typed in Desktop's Code tab, or while another switch runs, it is left to the daemon, which has to know it was asked for.
+func TestSwitchNowIsLeftToTheDaemon(t *testing.T) {
+	defer func(d time.Duration) { desktopLockWait = d }(desktopLockWait)
+	desktopLockWait = 100 * time.Millisecond
+	for _, inside := range []bool{true, false} {
+		e := newSwitchEnv(t)
+		e.set(t, "desktop", "off")
+		e.pendingB(t)
+		unlock := func() {}
+		if e.dt.inside = inside; !inside {
+			var err error
+			if unlock, _, err = e.a.Store.TryLock("desktop.lock"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if switched, _, err := e.a.TryDesktop(context.Background(), true); switched || err != nil {
+			t.Fatalf("inside %v: %v %v", inside, switched, err)
+		}
+		e.dt.inside = false
+		unlock()
+		if switched, reason := e.try(t); !switched {
+			t.Fatalf("inside %v: %q", inside, reason)
+		}
+		e.wantDesktopOn(t, keyB, 1)
+	}
+}
+
+// That yes was for one account. Another one Claude Code moves to meanwhile needs its own.
+func TestSwitchNowIsForOneAccount(t *testing.T) {
+	e := newSwitchEnv(t)
+	accts, _ := e.a.Store.Accounts()
+	c := state.Account{Slot: 3, Key: state.AccountKey{AccountUUID: "acct-c", OrgUUID: "org-c"}, HasCode: true, HasDesktop: true}
+	st := state.State{ActiveDesktop: &keyA, PendingDesktop: &keyB, PendingManual: true, PendingAsked: true, NoticeSince: time.Now()}
+	desktopFollows(&st, accts, accts[1], true)
+	if !st.PendingManual || !st.PendingAsked || st.NoticeSince.IsZero() {
+		t.Fatalf("the same account: %+v", st)
+	}
+	desktopFollows(&st, append(accts, c), c, true)
+	if *st.PendingDesktop != c.Key || st.PendingManual || st.PendingAsked || !st.NoticeSince.IsZero() {
+		t.Fatalf("another one: %+v", st)
+	}
+}
+
+const asksToSwitch = "Claude Desktop's account is full. Switch Desktop to home?"
+
+// With desktop set to ask, baton never restarts it by itself.
+func TestDesktopAsksFirst(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.set(t, "desktop", "ask")
+	e.set(t, "notice", "2m")
+	e.autoPendingB(t)
+	e.notes = nil
+	e.a.idle = func() (time.Duration, error) { return 0, nil } // a question disturbs nobody: the user can be in Desktop
+	e.chat(t, "1", "busy", 0)
+	if e.wantTry(t, "session busy"); len(e.notes) != 0 {
+		t.Fatalf("asked while a chat works: %q", e.notes)
+	}
+	e.chat(t, "1", "idle", time.Minute)
+	for range 3 {
+		e.a.notified = nil
+		e.wantTry(t, "waiting for your OK")
+		e.a.updateState(func(s *state.State) { s.NoticeSince = s.NoticeSince.Add(-time.Hour) })
+	}
+	if !slices.Equal(e.notes, []string{asksToSwitch + " It's Switch Desktop now in the baton menu."}) || e.dt.quits != 0 {
+		t.Fatalf("quits %d, notes %q", e.dt.quits, e.notes)
+	}
+	if switched, reason, err := e.a.TryDesktop(context.Background(), true); !switched || err != nil {
+		t.Fatalf("Switch Desktop now: %v %q %v", switched, reason, err)
+	}
+	e.wantDesktopOn(t, keyB, 1)
+}
+
+func TestDesktopAsksOnlyWhenItMatters(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.nearLimit(t) // nobody is there to ask at a quiet moment, and there is room left
+	e.set(t, "desktop", "ask")
+	if e.wantTry(t, "account still has room"); len(e.notes) != 0 {
+		t.Fatalf("notes %q", e.notes)
+	}
+	// closed there is nothing to restart
+	e.dt.running = false
+	if switched, reason := e.try(t); !switched {
+		t.Fatalf("closed: %q", reason)
+	}
+	e.wantDesktopOn(t, keyB, 0)
+
+	// only one model's limit
+	e = newSwitchEnv(t)
+	e.set(t, "desktop", "ask")
+	e.autoPendingB(t)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 10}, HitUntil: hour(), HitModel: "Fable"}})
+	e.notes = nil
+	if e.wantTry(t, "waiting for your OK"); len(e.notes) != 1 || !strings.HasPrefix(e.notes[0], "Claude Desktop's account is at its Fable limit. Switch Desktop to home?") {
+		t.Fatalf("notes %q", e.notes)
+	}
+
+	// the user's own switch: Desktop's account isn't what it is about
+	e = newSwitchEnv(t)
+	e.set(t, "desktop", "ask")
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 10}}})
+	e.pendingB(t)
+	e.dt.commands, e.notes = 2, nil
+	e.chat(t, "1", "waiting", time.Minute)
+	var asked []string
+	e.a.NotifyDesktop = func(text, later string) bool { asked = append(asked, text); return true }
+	e.wantTry(t, "waiting for your OK")
+	if want := "Switch Claude Desktop to home too? A chat in it is waiting for your answer: answer it first. 2 commands running in it will stop."; !slices.Equal(asked, []string{want}) || len(e.notes) != 0 {
+		t.Fatalf("asked %q, notes %q", asked, e.notes)
+	}
+}
+
+// "Wait 30 Minutes" is a snooze: the question, or the notice, comes back then.
+func TestPostponedNoticeComesBack(t *testing.T) {
+	for _, mode := range []string{"auto", "ask"} {
+		e := newSwitchEnv(t)
+		e.set(t, "desktop", mode)
+		e.set(t, "notice", "2m")
+		e.set(t, "postpone", "2h")
+		e.pendingB(t)
+		e.notes = nil
+		var buttons []string
+		e.a.NotifyDesktop = func(text, later string) bool { buttons = append(buttons, later); return true }
+		e.try(t)
+		if err := e.a.PostponeDesktop(); err != nil {
+			t.Fatal(err)
+		}
+		e.wantTry(t, "postponed until "+time.Now().Add(2*time.Hour).Format("15:04"))
+		e.set(t, "postpone", "15m") // the one that runs stays as it was
+		e.wantTry(t, "postponed until "+time.Now().Add(2*time.Hour).Format("15:04"))
+		e.a.updateState(func(s *state.State) { s.PostponedUntil = time.Now().Add(-time.Second) })
+		if e.try(t); !slices.Equal(buttons, []string{"Wait 2 Hours", "Wait 15 Minutes"}) || e.dt.quits != 0 {
+			t.Fatalf("%s: buttons %q, quits %d", mode, buttons, e.dt.quits)
+		}
+	}
+}
+
+func TestDesktopNoticeSettings(t *testing.T) {
+	for _, c := range []struct {
+		notice, chatnotice string
+		chat               string
+		minutes            int
+		text               string
+	}{
+		{"5m", "10m", "idle", 5, "Claude Desktop will switch to home in about 5 minutes, when you're idle."},
+		{"5m", "30m", "waiting", 30, "A chat in Claude Desktop is waiting for your answer. Answer it by "},
+		{"20m", "10m", "waiting", 20, "A chat in Claude Desktop is waiting for your answer. Answer it by "}, // never less than without the chat
+		{"off", "10m", "waiting", 10, "A chat in Claude Desktop is waiting for your answer. Answer it by "}, // it would lose its question
+		{"1h", "10m", "idle", 60, "Claude Desktop will switch to home in about 1 hour, when you're idle."},
+	} {
+		e := newSwitchEnv(t)
+		e.set(t, "notice", c.notice)
+		e.set(t, "chatnotice", c.chatnotice)
+		e.pendingB(t)
+		e.chat(t, "1", c.chat, time.Hour)
+		e.notes = nil
+		_, reason := e.try(t)
+		until := e.state(t).NoticeSince.Add(time.Duration(c.minutes) * time.Minute).Local().Format("15:04")
+		if reason != "switching at "+until || len(e.notes) != 1 || !strings.HasPrefix(e.notes[0], c.text) {
+			t.Errorf("%+v: %q, notes %q", c, reason, e.notes)
+		}
+	}
+	e := newSwitchEnv(t)
+	e.set(t, "notice", "off")
+	e.pendingB(t)
+	if switched, reason := e.try(t); !switched {
+		t.Errorf("without a notice: %q", reason)
+	}
+}
+
+// How long it has to be quiet before Desktop leaves an account that still has some room, and whether it does at all.
+func TestQuietSetting(t *testing.T) {
+	for _, c := range []struct{ quiet, want string }{
+		{"off", "account still has room"}, {"30m", "waiting for a quiet moment"}, {"9m", "switching at "}, // the last chat is 10 minutes ago
+	} {
+		e := newSwitchEnv(t)
+		e.nearLimit(t)
+		e.set(t, "quiet", c.quiet)
+		if _, reason := e.try(t); !strings.HasPrefix(reason, c.want) {
+			t.Errorf("quiet %s: %q, want %q", c.quiet, reason, c.want)
+		}
+	}
+	e := newSwitchEnv(t)
+	e.nearLimit(t)
+	e.set(t, "quiet", "10m")
+	e.chat(t, "1", "idle", time.Hour)
+	e.a.idle = func() (time.Duration, error) { return 8 * time.Minute, nil }
+	e.wantTry(t, "waiting for a quiet moment")
+}

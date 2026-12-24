@@ -40,6 +40,7 @@ func TestConfigure(t *testing.T) {
 	e.set(t, "autoswitch", "off")
 	want := state.DefaultConfig()
 	want.ThresholdPct, want.Strategy, want.Cooldown, want.AutoSwitch = 90, state.StrategyOrder, 0, false
+	want.DesktopNotice = 0 // newEnv's
 	if got := e.config(t); got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}

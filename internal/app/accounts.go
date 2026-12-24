@@ -299,7 +299,7 @@ func (a *App) Status() (Status, error) {
 	}
 	s := Status{AutoSwitch: st.AutoSwitch, PendingReason: st.PendingReason, AutoUpdate: a.autoUpdateOn(), Update: a.UpdateAvailable(st), Accounts: rows}
 	if st.DesktopDisabled { // like the menu: the pending switch can't happen, so say why
-		s.PendingReason, s.DesktopPaused = "", DesktopPausedLabel(st, "")
+		s.PendingReason, s.DesktopPaused = "", a.DesktopPaused(st)
 	}
 	on := st.ActiveCode
 	if on != nil { // without a daemon nothing has followed a /login or a logout since the last command

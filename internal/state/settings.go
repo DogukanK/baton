@@ -20,6 +20,10 @@ type Settings struct {
 	Strategy                       string  // StrategyBest or StrategyOrder
 	Cooldown, PollEvery, InputIdle time.Duration
 	StayWithin                     time.Duration // 0: never
+	Desktop                        string        // DesktopAuto, DesktopAsk or DesktopOff
+	DesktopNotice, ChatNotice      time.Duration // 0: none
+	Postpone                       time.Duration
+	Quiet                          time.Duration // 0: Desktop never leaves an account that isn't full
 	KeepSessions                   bool
 	AutoContinue                   bool
 	ChatHandoff                    bool
@@ -31,6 +35,16 @@ const (
 	StrategyBest  = "best"  // the account with the most room
 	StrategyOrder = "order" // the first account with room, by slot
 )
+
+// What baton does with Claude Desktop when Claude Code moves, or when Desktop's own account is full.
+const (
+	DesktopAuto = "auto" // switch it once a restart is safe
+	DesktopAsk  = "ask"  // the same, but the user has to say yes to a restart
+	DesktopOff  = "off"  // nothing
+)
+
+// MaxPostpone is the longest a Desktop switch can be postponed at once.
+const MaxPostpone = 24 * time.Hour
 
 // Config is all that `baton config` shows: the Settings, and auto-switch, which is in state.json because adding the
 // first account turns it on.
@@ -80,6 +94,21 @@ var AllSettings = []Setting{
 		Help: "how often baton looks whether there is something to do",
 		key:  "pollEvery", at: func(c *Config) any { return &c.PollEvery }},
 
+	{Name: "desktop", Group: "Claude Desktop", Label: "Claude Desktop", Default: DesktopAuto, values: oneOf{{DesktopAuto, "Switch it when it's safe"}, {DesktopAsk, "Ask me before restarting it"}, {DesktopOff, "Leave it alone"}},
+		Help: "auto: switch it when it's safe; ask: only once you say yes; off: leave it alone",
+		key:  "desktop", at: func(c *Config) any { return &c.Desktop }},
+	{Name: "notice", Group: "Claude Desktop", Label: "Tell me before it restarts", Default: "2m", values: span(30*time.Second, 24*time.Hour, "off", "Don't tell me"), Offer: []string{"off", "1m", "2m", "5m", "10m"},
+		Help: "how long before a restart baton tells you",
+		key:  "desktopNotice", at: func(c *Config) any { return &c.DesktopNotice }},
+	{Name: "chatnotice", Group: "Claude Desktop", Label: "If a chat waits for your answer", Default: "10m", values: span(30*time.Second, 24*time.Hour, "off", "No extra time"), Offer: []string{"off", "5m", "10m", "30m", "1h"},
+		Help: "the same while a chat waits for your answer, which a restart would lose",
+		key:  "chatNotice", at: func(c *Config) any { return &c.ChatNotice }},
+	{Name: "postpone", Group: "Claude Desktop", Label: "Postpone for", Default: "30m", values: span(time.Minute, MaxPostpone, "", ""), Offer: []string{"15m", "30m", "1h", "2h"},
+		Help: "how long Postpone holds a switch back",
+		key:  "postpone", at: func(c *Config) any { return &c.Postpone }},
+	{Name: "quiet", Group: "Claude Desktop", Label: "Switch early when quiet for", Default: "5m", values: span(time.Minute, 24*time.Hour, "off", "Never early"), Offer: []string{"off", "5m", "15m", "30m"},
+		Help: "after this long with nothing going on, Desktop leaves an account that is only nearly full",
+		key:  "quietFor", at: func(c *Config) any { return &c.Quiet }},
 	{Name: "away", Group: "Claude Desktop", Label: "You're away after", Default: "1m", values: span(5*time.Second, time.Hour, "off", "Don't check"), Offer: []string{"off", "30s", "1m", "2m", "5m"},
 		Help: "while Desktop is in front, it restarts only this long after your last key or click",
 		key:  "inputIdle", at: func(c *Config) any { return &c.InputIdle }},
@@ -345,9 +374,12 @@ func span(min, max time.Duration, off, offLabel string) values {
 		return writeSpan(d, "", func(n string, u unit) string { return n + u.name[:1] })
 	}
 	return amount[time.Duration]{min: min, max: max, zero: Choice{off, offLabel}, takes: "a time from " + short(min) + " to " + short(max) + ", like 5m", read: readSpan, write: short,
-		show: func(d time.Duration) string {
-			return writeSpan(d, " ", func(n string, u unit) string { return count(n, u.name) })
-		}}
+		show: Words}
+}
+
+// Words is d as people read it: "1 hour 30 minutes".
+func Words(d time.Duration) string {
+	return writeSpan(d, " ", func(n string, u unit) string { return count(n, u.name) })
 }
 
 func count(n, one string) string {

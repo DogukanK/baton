@@ -224,6 +224,14 @@ func ResetsLabel(u *state.Usage, now time.Time) string {
 	return "Resets: " + ws
 }
 
+// DesktopPaused is DesktopPausedLabel, or "" when baton is to leave Desktop alone anyway.
+func (a *App) DesktopPaused(st state.State) string {
+	if a.leavesDesktop() {
+		return ""
+	}
+	return DesktopPausedLabel(st, a.DesktopUntested())
+}
+
 // DesktopPausedLabel is the menu note shown while a failed doctor check pauses Desktop switching, or while an
 // untested Desktop version (untested, from DesktopUntested) pauses automatic Desktop switching; else "".
 func DesktopPausedLabel(st state.State, untested string) string {

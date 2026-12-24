@@ -717,14 +717,14 @@ func TestForcedDesktopSwitchDuringAnEarlyOne(t *testing.T) {
 	desktopLockWait = 100 * time.Millisecond
 	e := newSwitchEnv(t)
 	e.nearLimit(t)
-	e.a.notice = 0
+	e.set(t, "notice", "off")
 	e.dt.quitErr = desktop.ErrQuitRefused
 	e.a.Desktop = &hookDesktop{fakeDesktop: e.dt, atQuit: func() {
 		e.a.TryDesktop(context.Background(), false)
 		if st := e.state(t); st.PendingManual || st.PendingReason != "" {
 			t.Errorf("nobody asked for it: state %+v", st)
 		}
-		e.a.PostponeDesktop(DesktopPostpone) // and changed their mind
+		e.a.PostponeDesktop() // and changed their mind
 		if switched, reason, err := e.a.TryDesktop(context.Background(), true); switched || err != nil || reason != "another Desktop switch is running" {
 			t.Errorf("clicked: %v %q %v", switched, reason, err)
 		}
@@ -915,14 +915,14 @@ func TestDesktopRestartsOnlyWhenLimited(t *testing.T) {
 // An automatic switch doesn't restart Desktop onto an account that is full as well; one the user asked for does.
 func TestAutoDesktopSwitchWaitsWhileTheTargetIsFull(t *testing.T) {
 	e := newSwitchEnv(t)
-	e.a.notice = 2 * time.Minute
+	e.set(t, "notice", "2m")
 	e.autoPendingB(t)
 	full := state.Usage{FiveHour: &state.Window{Pct: 100, ResetsAt: time.Now().Add(time.Hour)}, Limited: true}
 	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: full, keyB: full})
 	if switched, reason, err := e.a.TryDesktop(context.Background(), false); switched || err != nil || reason != "the other account is out of room too" || e.dt.quits != 0 || len(e.notes) != 0 {
 		t.Fatalf("TryDesktop = %v %q %v, quits %d, notes %q", switched, reason, err, e.dt.quits, e.notes)
 	}
-	e.a.notice = 0
+	e.set(t, "notice", "off")
 	reset := full
 	reset.FiveHour = &state.Window{Pct: 100, ResetsAt: time.Now().Add(-time.Minute)}
 	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: full, keyB: reset}) // B has room again
@@ -942,7 +942,7 @@ func TestAutoDesktopSwitchWaitsWhileTheTargetIsFull(t *testing.T) {
 // session and for the notice, and only gives the notice once nothing else holds the restart back.
 func TestManualSwitchDoesNotWaitForTheLimit(t *testing.T) {
 	e := newSwitchEnv(t)
-	e.a.notice = 2 * time.Minute
+	e.set(t, "notice", "2m")
 	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 10}}})
 	e.autoPendingB(t)
 	e.pendingB(t) // the user asks for the switch auto-switch already queued
@@ -974,7 +974,7 @@ func TestManualSwitchDoesNotWaitForTheLimit(t *testing.T) {
 // is told, not from when the switch became pending.
 func TestDesktopNoticeRunsFromTheWarning(t *testing.T) {
 	e := newSwitchEnv(t)
-	e.a.notice = 2 * time.Minute
+	e.set(t, "notice", "2m")
 	e.pendingB(t)
 	e.a.updateState(func(s *state.State) { s.PendingSince = time.Now().Add(-3 * time.Hour) })
 	if switched, reason, _ := e.a.TryDesktop(context.Background(), false); switched || !strings.HasPrefix(reason, "switching at ") {
@@ -1222,14 +1222,16 @@ func TestDesktopWaitsSavedByAWrongClockAreOver(t *testing.T) {
 	e := newSwitchEnv(t)
 	e.pendingB(t)
 	tomorrow := time.Now().Add(24 * time.Hour)
-	e.a.updateState(func(s *state.State) { s.DesktopBackoffUntil, s.PostponedUntil = tomorrow, tomorrow })
+	e.a.updateState(func(s *state.State) {
+		s.DesktopBackoffUntil, s.PostponedUntil = tomorrow.Add(desktopBackoff), tomorrow.Add(30*time.Minute)
+	})
 	if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
 		t.Fatalf("TryDesktop = %v %q %v", switched, reason, err)
 	}
 
 	e = newSwitchEnv(t)
 	e.pendingB(t)
-	e.a.notice = 2 * time.Minute
+	e.set(t, "notice", "2m")
 	e.a.updateState(func(s *state.State) { s.NoticeSince = tomorrow })
 	if _, _, err := e.a.TryDesktop(context.Background(), false); err != nil {
 		t.Fatal(err)
@@ -1284,7 +1286,7 @@ func TestDesktopFolderGone(t *testing.T) {
 // The notice is given again when Desktop's account got room back and runs out a second time.
 func TestDesktopNoticeAgainAfterAReset(t *testing.T) {
 	e := newSwitchEnv(t)
-	e.a.notice = 2 * time.Minute
+	e.set(t, "notice", "2m")
 	e.autoPendingB(t)
 	try := func(want string) {
 		t.Helper()
@@ -1323,7 +1325,7 @@ func (e *switchEnv) chat(t *testing.T, id, status string, since time.Duration) {
 func TestDesktopDoesNotWaitForeverForAnAnswer(t *testing.T) {
 	for _, manual := range []bool{false, true} {
 		e := newSwitchEnv(t)
-		e.a.notice = 2 * time.Minute
+		e.set(t, "notice", "2m")
 		if manual {
 			e.pendingB(t)
 			e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 10}}}) // no limit needed
@@ -1369,7 +1371,7 @@ func TestDesktopDoesNotWaitForeverForAnAnswer(t *testing.T) {
 // Below the limit an automatic switch has time: the question stays open, and nobody is told anything.
 func TestAnswerIsWaitedForWhileThereIsRoom(t *testing.T) {
 	e := newSwitchEnv(t)
-	e.a.notice = 2 * time.Minute
+	e.set(t, "notice", "2m")
 	e.autoPendingB(t)
 	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 97}}})
 	e.chat(t, "1", "waiting", 8*time.Hour)
@@ -1387,7 +1389,8 @@ func (e *switchEnv) nearLimit(t *testing.T) {
 	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 97, ResetsAt: hour().Add(time.Hour)}},
 		keyB: {FiveHour: &state.Window{Pct: 20}}})
 	e.chat(t, "1", "idle", 10*time.Minute)
-	e.a.notice, e.notes = 2*time.Minute, nil
+	e.set(t, "notice", "2m")
+	e.notes = nil
 }
 
 // Before its account is full Desktop switches only when that disturbs nothing: nobody at the Mac, every chat done for a
@@ -1474,7 +1477,7 @@ func TestQuietMomentPasses(t *testing.T) {
 func TestDesktopIsAskedOnceBeforeTheLimit(t *testing.T) {
 	e := newSwitchEnv(t)
 	e.nearLimit(t)
-	e.a.notice = 0
+	e.set(t, "notice", "off")
 	e.dt.quitErr = desktop.ErrQuitRefused
 	e.a.TryDesktop(context.Background(), false)
 	if want := "Claude Desktop didn't quit. The switch goes on once it has, and baton asks it again when its account is full."; e.dt.quits != 1 || !slices.Contains(e.notes, want) {
@@ -1502,7 +1505,7 @@ func TestNoticeNamesRunningCommands(t *testing.T) {
 		3: "when you're idle. 3 commands running in it will stop. Postpone it from the baton menu.",
 	} {
 		e := newSwitchEnv(t)
-		e.a.notice = 2 * time.Minute
+		e.set(t, "notice", "2m")
 		e.autoPendingB(t)
 		e.dt.commands, e.notes = n, nil
 		e.a.TryDesktop(context.Background(), false)
@@ -1878,18 +1881,18 @@ func TestSwitchChecksThatTheLoginHeld(t *testing.T) {
 // In the app the notice has buttons for what the menu offers; then the text doesn't name the menu.
 func TestDesktopNoticeWithButtons(t *testing.T) {
 	e := newSwitchEnv(t)
-	e.a.notice = 2 * time.Minute
+	e.set(t, "notice", "2m")
 	e.pendingB(t)
 	e.notes = nil
 	var asked []string
-	e.a.NotifyDesktop = func(text string) bool { asked = append(asked, text); return true }
+	e.a.NotifyDesktop = func(text, later string) bool { asked = append(asked, text+" ["+later+"]"); return true }
 	if _, reason, err := e.a.TryDesktop(context.Background(), false); !strings.HasPrefix(reason, "switching at ") || err != nil {
 		t.Fatalf("%q %v", reason, err)
 	}
-	if len(e.notes) != 0 || !slices.Equal(asked, []string{"Claude Desktop will switch to home in about 2 minutes, when you're idle."}) {
+	if len(e.notes) != 0 || !slices.Equal(asked, []string{"Claude Desktop will switch to home in about 2 minutes, when you're idle. [Wait 30 Minutes]"}) {
 		t.Fatalf("asked %q, notes %q", asked, e.notes)
 	}
-	e.a.NotifyDesktop = func(string) bool { return false } // not running from the app: no buttons
+	e.a.NotifyDesktop = func(string, string) bool { return false } // not running from the app: no buttons
 	e.a.updateState(func(s *state.State) { s.NoticeSince = time.Time{} })
 	if _, _, err := e.a.TryDesktop(context.Background(), false); err != nil {
 		t.Fatal(err)
@@ -1984,10 +1987,10 @@ func TestDesktopStaysWhenTheResetIsNear(t *testing.T) {
 		stays  bool
 	}{{10 * time.Minute, false, true}, {20 * time.Minute, false, false}, {10 * time.Minute, true, false}} {
 		e := newSwitchEnv(t)
-		e.a.notice = 2 * time.Minute
+		e.set(t, "notice", "2m")
 		if c.manual {
 			e.pendingB(t)
-			e.a.notice = 0
+			e.set(t, "notice", "off")
 		} else {
 			e.autoPendingB(t)
 		}
@@ -2013,7 +2016,7 @@ func TestSwitchTypedInsideDesktopIsLeftToTheDaemon(t *testing.T) {
 		t.Fatalf("baton's own switch: %q, state %+v", reason, e.state(t))
 	}
 	e.setPct(keyA, 40) // room left: only an asked-for switch goes on
-	e.a.PostponeDesktop(DesktopPostpone)
+	e.a.PostponeDesktop()
 	switched, reason, err := e.a.TryDesktop(context.Background(), true)
 	if switched || err != nil || reason != "it runs this session, so it has to be done from outside: open baton, or run this in Terminal" {
 		t.Fatalf("no daemon: %v %q %v", switched, reason, err)
