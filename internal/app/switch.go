@@ -447,7 +447,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	// Without a login to bring Desktop up with it opens at its login page. Only the user gets on from there, so an
 	// automatic switch leaves that to them.
 	signIn := !force && !st.PendingManual && !st.DesktopHalfRestored && !savedDesktop(accts, target)
-	signInMsg := "Desktop isn't signed in to " + a.displayName(target) + " yet"
+	signInMsg := "Desktop needs you to sign in to " + a.displayName(target)
 	if signIn && !running {
 		if st.RelaunchDesktop { // baton had quit it, for a switch to another account
 			return wait(signInMsg, a.relaunchDesktop())
@@ -510,7 +510,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 				menu, reason := " Postpone it from the baton menu.", "switching at "+at
 				switch {
 				case signIn:
-					text = "Claude Desktop isn't signed in to " + to + " yet, so it stays where it is. Switch it now and sign in there once: from then on baton switches it by itself."
+					text = "Claude Desktop needs you to sign in to " + to + ", so it stays where it is. Switch it now and sign in there once: from then on baton switches it by itself."
 					menu, reason = " It's Switch Desktop now in the baton menu.", signInMsg
 				case in.Waiting:
 					text = "A chat in Claude Desktop is waiting for your answer. Answer it by " + at + ", or Desktop switches to " + to + " without it."
@@ -644,11 +644,76 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	return true, "", err
 }
 
-// savedDesktop reports whether Desktop can come up signed in to k.
+// savedDesktop reports whether baton has a login to bring Desktop up with on k, as far as can be told from here.
 func savedDesktop(accts []state.Account, k state.AccountKey) bool {
-	return desktop.HasSnapshot(k.AccountUUID) && slices.ContainsFunc(accts, func(x state.Account) bool {
-		return x.Key.AccountUUID == k.AccountUUID && x.HasDesktop
-	})
+	if !slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key.AccountUUID == k.AccountUUID && x.HasDesktop }) ||
+		!desktop.HasSnapshot(k.AccountUUID) {
+		return false
+	}
+	dir, err := desktop.SnapshotDir(k.AccountUUID)
+	ends := desktop.SessionExpires(dir)
+	return err == nil && (ends.IsZero() || time.Now().Before(ends))
+}
+
+// loginCheckFor is how long checkLogin waits for Desktop, which may be closed all the while.
+const loginCheckFor = 24 * time.Hour
+
+// checkLogin finds out whether the login a switch gave Desktop works. When Desktop came up at its login page instead, it
+// tells the user, and no automatic switch goes to that account until a new login has been saved.
+func (a *App) checkLogin() error {
+	st, err := a.Store.State()
+	if err != nil || st.LoginCheck == nil {
+		return err
+	}
+	c := *st.LoginCheck
+	in, err := desktop.SignInSince(c.LogFrom)
+	if err != nil {
+		a.logf("read Claude Desktop's log: %v", err)
+	}
+	late := time.Since(c.At) > loginCheckFor
+	if in.Account == "" && (c.SignedOut || !in.Page && !late) {
+		return nil // nothing new
+	}
+	unlock, err := a.Store.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if st, err = a.Store.State(); err != nil || st.LoginCheck == nil || !st.LoginCheck.At.Equal(c.At) { // Desktop has been switched since
+		return err
+	}
+	if !in.Page {
+		if in.Account == "" {
+			a.logf("Claude Desktop's log doesn't say whether the login of account %s works", c.To.AccountUUID)
+		}
+		st.LoginCheck = nil
+		return a.Store.SaveState(st)
+	}
+	a.logf("Claude Desktop came up at its login page for account %s", c.To.AccountUUID)
+	if err := a.markDesktop(c.To.AccountUUID, false); err != nil {
+		return err
+	}
+	st.LoginCheck.SignedOut = true
+	if err := a.Store.SaveState(st); err != nil {
+		return err
+	}
+	a.notify("Claude Desktop came up at its login page. Sign in to " + a.displayName(c.To) + " there once: from then on baton switches it by itself.")
+	return nil
+}
+
+// markDesktop records whether baton has a login for Desktop that works for the accounts with this uuid. The caller holds
+// the store's lock.
+func (a *App) markDesktop(uuid string, has bool) error {
+	accts, err := a.Store.Accounts()
+	if err != nil {
+		return err
+	}
+	for i := range accts {
+		if accts[i].Key.AccountUUID == uuid {
+			accts[i].HasDesktop = has
+		}
+	}
+	return a.Store.SaveAccounts(accts)
 }
 
 // quitLate reports whether Desktop, which didn't quit in time when a switch asked it to, has quit since.
@@ -846,33 +911,26 @@ func pruneBackups(now time.Time) error {
 	return errors.Join(errs...)
 }
 
-// commitDesktop records Desktop on target and, when a login was just saved, that its account has a Desktop snapshot.
+// commitDesktop records Desktop on target and, when a login was just saved, that its account has one. Whether the new one
+// works shows once Desktop runs: see checkLogin.
 func (a *App) commitDesktop(target state.AccountKey, savedUUID string, saved bool) error {
 	unlock, err := a.Store.Lock()
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	if saved {
-		accts, err := a.Store.Accounts()
-		if err != nil {
-			return err
-		}
-		for i := range accts {
-			if accts[i].Key.AccountUUID == savedUUID {
-				accts[i].HasDesktop = true
-			}
-		}
-		if err := a.Store.SaveAccounts(accts); err != nil {
-			return err
-		}
-	}
 	st, err := a.Store.State()
 	if err != nil {
 		return err
 	}
+	if c := st.LoginCheck; saved && !(c != nil && c.SignedOut && c.To.AccountUUID == savedUUID) { // nobody has signed in since
+		if err := a.markDesktop(savedUUID, true); err != nil {
+			return err
+		}
+	}
 	a.logf("switched Claude Desktop to %s", target.AccountUUID)
 	st.ActiveDesktop, st.DesktopBackoffUntil, st.DesktopHalfRestored = &target, time.Time{}, false
+	st.LoginCheck = &state.LoginCheck{To: target, At: time.Now(), LogFrom: desktop.LogEnd()}
 	if st.PendingDesktop != nil && *st.PendingDesktop == target {
 		st.ClearPending()
 	}

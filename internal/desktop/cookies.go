@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"time"
 
 	"github.com/DogukanK/baton/internal/keychain"
 	_ "modernc.org/sqlite"
@@ -103,6 +104,23 @@ func cookieVersion(db *sql.DB) (int, error) {
 		return 0, fmt.Errorf("cookie db version: %w", err)
 	}
 	return v, nil
+}
+
+// SessionExpires is when the claude.ai sign-in in dir ends, zero when its cookie doesn't say. claude.ai gives it four more
+// weeks whenever it is used.
+func SessionExpires(dir string) time.Time {
+	db, err := openCookies(dir)
+	if err != nil {
+		return time.Time{}
+	}
+	defer db.Close()
+	const y1601 = -11644473600 * 1000000 // where Chromium's time starts, on Unix's
+	var at int64                         // microseconds; 0 for one that lasts until Desktop quits
+	err = db.QueryRow(`select expires_utc from cookies where host_key in ('claude.ai', '.claude.ai') and name = 'sessionKey'`).Scan(&at)
+	if err != nil || at == 0 {
+		return time.Time{}
+	}
+	return time.UnixMicro(y1601 + at)
 }
 
 // CookieVersion is the meta version of dir/Cookies; the decryption scheme depends on it.

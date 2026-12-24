@@ -59,6 +59,7 @@ func TestBareNowOnlyMovesDesktop(t *testing.T) {
 	t.Setenv("BATON_CLAUDE_HOME", filepath.Join(dir, ".claude"))
 	t.Setenv("BATON_CLAUDE_JSON", filepath.Join(dir, ".claude.json"))
 	t.Setenv("BATON_DESKTOP_DIR", filepath.Join(dir, "Claude"))
+	t.Setenv("BATON_DESKTOP_LOG", filepath.Join(dir, "main.log"))
 	t.Setenv("BATON_DESKTOP_PLIST", filepath.Join(dir, "Info.plist"))
 	t.Setenv("USER", "tester")
 	os.MkdirAll(paths.DesktopDir(), 0o700)

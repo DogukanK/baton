@@ -227,6 +227,9 @@ func (a *App) Tick(ctx context.Context) error {
 	a.learnLogin(ctx, false)
 	a.followLive()
 	a.followDesktop()
+	if err := a.checkLogin(); err != nil {
+		a.logf("check Claude Desktop's login: %v", err)
+	}
 	accts, err := a.Store.Accounts()
 	if err != nil {
 		return err
@@ -1014,6 +1017,10 @@ func (a *App) decideDesktop(accts []state.Account, us map[state.AccountKey]state
 	}
 	if _, ok := engine.DecideDesktop(now, st, set, accts, us); !ok || noDesktop() {
 		return nil
+	}
+	accts = slices.Clone(accts)
+	for i := range accts {
+		accts[i].HasDesktop = savedDesktop(accts, accts[i].Key)
 	}
 	return a.updateState(func(s *state.State) {
 		if to, ok := engine.DecideDesktop(now, *s, set, accts, us); ok { // still: the user may have switched

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -846,7 +847,7 @@ func TestSignedOutDesktopIsNotFollowed(t *testing.T) {
 // autoPendingB is pendingB done by auto-switch rather than the user.
 func (e *switchEnv) autoPendingB(t *testing.T) {
 	t.Helper()
-	if err := e.a.switchCode(context.Background(), keyB, &autoFrom{code: keyA}); err != nil {
+	if err := e.a.switchCode(context.Background(), keyB, &autoFrom{keyA, e.state(t).LastSwitch}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1475,6 +1476,22 @@ func TestNoticeNamesRunningCommands(t *testing.T) {
 	}
 }
 
+// signInEnds gives the saved Desktop login of an account a cookie that ends at at.
+func (e *switchEnv) signInEnds(t *testing.T, uuid string, at time.Time) {
+	t.Helper()
+	p := filepath.Join(paths.Home(), "desktop", uuid, "Cookies")
+	os.Remove(p)
+	db, err := sql.Open("sqlite", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`create table cookies(host_key text, name text, expires_utc integer)`); err != nil {
+		t.Fatal(err)
+	}
+	db.Exec(`insert into cookies values('.claude.ai', 'sessionKey', ?)`, at.UnixMicro()+11644473600*1000000)
+}
+
 // noLoginB leaves Desktop without a saved login for B: it would come up at its login page.
 func (e *switchEnv) noLoginB(t *testing.T) {
 	t.Helper()
@@ -1486,8 +1503,8 @@ func (e *switchEnv) noLoginB(t *testing.T) {
 // Desktop goes to an account it was never signed in to only when the user says so: a login page is no use to anybody
 // who isn't there, and a chat that waits at the limit goes on by itself where it is.
 func TestDesktopIsntTakenToItsLoginPage(t *testing.T) {
-	const signIn = "Desktop isn't signed in to home yet"
-	const told = "Claude Desktop isn't signed in to home yet, so it stays where it is. Switch it now and sign in there once: " +
+	const signIn = "Desktop needs you to sign in to home"
+	const told = "Claude Desktop needs you to sign in to home, so it stays where it is. Switch it now and sign in there once: " +
 		"from then on baton switches it by itself. It's Switch Desktop now in the baton menu."
 	stays := func(e *switchEnv, reason string, notes ...string) {
 		t.Helper()
@@ -1525,8 +1542,19 @@ func TestDesktopIsntTakenToItsLoginPage(t *testing.T) {
 	e.desktopLogin(t, acctA)
 	stays(e, signIn, told)
 
+	e = newSwitchEnv(t) // nor does one that nobody has used for four weeks
+	e.autoPendingB(t)
+	e.signInEnds(t, acctB, time.Now().Add(-time.Hour))
+	e.notes = nil
+	stays(e, signIn, told)
+	e.signInEnds(t, acctB, time.Now().Add(time.Hour))
+	if switched, why, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatalf("a login that still works: %v %q %v", switched, why, err)
+	}
+
 	e = start() // nobody has to hear about it while Desktop's own account has room, also at the switch point
 	e.setPct(keyA, 97)
+	e.setPct(keyB, 10)
 	stays(e, "account still has room")
 	e = start() // nor while the other one has none
 	e.setPct(keyB, 100)
@@ -1549,6 +1577,135 @@ func TestDesktopIsntTakenToItsLoginPage(t *testing.T) {
 	e.noLoginB(t)
 	if switched, why, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
 		t.Fatalf("%v %q %v", switched, why, err)
+	}
+}
+
+// Desktop's own account ran out, and Desktop goes to one it can come up signed in to.
+func TestDesktopGoesWhereItsLoginWorks(t *testing.T) {
+	keyC := state.AccountKey{AccountUUID: "cccccccc-0000-0000-0000-000000000003", OrgUUID: "org-c"}
+	e := newSwitchEnv(t)
+	e.autoSwitch(t)
+	e.desktopLogin(t, keyC.AccountUUID)
+	desktop.Save(keyC.AccountUUID)
+	e.desktopLogin(t, acctA)
+	accts, _ := e.a.Store.Accounts()
+	e.a.Store.SaveAccounts(append(accts, state.Account{Slot: 3, Key: keyC, Email: "c@x.com", HasCode: true, HasDesktop: true}))
+	e.setPct(keyB, 10)
+	e.setPct(keyC, 40)
+	e.a.updateState(func(s *state.State) { s.ActiveCode = &keyB }) // Claude Code moved on, Desktop was put back on A
+	e.signInEnds(t, acctB, time.Now().Add(-time.Hour))
+	if err := e.a.autoSwitch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	e.wantDesktopOn(t, keyC, 1)
+}
+
+const (
+	desktopStarts = "2026-12-23 04:50:44 [info] Starting app {"
+	atLoginPage   = "2026-12-23 04:50:46 [info] [signin] window 1 at the login page (stepUp: no; reauth=1: no; from=logout: no)"
+	leftSignIn    = "2026-12-23 04:52:12 [info] [signin] window 1 left the sign in pages"
+)
+
+func signedIn(k state.AccountKey) string {
+	return "2026-12-23 04:52:12 [info] [LocalSessionManager] Initialization succeeded — accountId=" + k.AccountUUID + ", orgId=" + k.OrgUUID + ", existingSessions=0"
+}
+
+// says adds lines to Desktop's log and lets a tick see them. It returns what the user was told in it.
+func (e *switchEnv) says(t *testing.T, lines ...string) []string {
+	t.Helper()
+	f, err := os.OpenFile(paths.DesktopLog(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	f.WriteString(strings.Join(lines, "\n") + "\n")
+	e.notes = nil
+	e.tickAt(t, 0)
+	return e.notes
+}
+
+func (e *switchEnv) hasDesktop(t *testing.T, k state.AccountKey) bool {
+	t.Helper()
+	accts, err := e.a.Store.Accounts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key == k && x.HasDesktop })
+}
+
+// A login can stop working while it is put away. Desktop comes up at its login page then: the user is told, and baton
+// doesn't take Desktop there again by itself until they have signed in.
+func TestSwitchChecksThatTheLoginHeld(t *testing.T) {
+	start := func() *switchEnv {
+		e := newSwitchEnv(t)
+		api := &fakeAPI{usage: map[string]int{"at-" + acctA: 100, "at-B": 10}}
+		api.serve(t, e)
+		e.says(t, desktopStarts, atLoginPage) // before the switch: none of its business
+		e.autoSwitch(t)
+		e.tickAt(t, 0)
+		e.wantDesktopOn(t, keyB, 1)
+		return e
+	}
+	backToA := func(e *switchEnv) {
+		t.Helper()
+		e.setPct(keyA, 0)
+		if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+			t.Fatal(err)
+		}
+		if switched, why, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+			t.Fatalf("back to A: %v %q %v", switched, why, err)
+		}
+		e.wantDesktopOn(t, keyA, 2)
+	}
+
+	e := start()
+	if n := e.says(t); len(n) != 0 || e.state(t).LoginCheck == nil {
+		t.Fatalf("Desktop hasn't said anything yet: notes %q, state %+v", n, e.state(t).LoginCheck)
+	}
+	if n := e.says(t, desktopStarts, signedIn(keyB)); len(n) != 0 || e.state(t).LoginCheck != nil || !e.hasDesktop(t, keyB) {
+		t.Fatalf("it held: notes %q, state %+v", n, e.state(t).LoginCheck)
+	}
+	backToA(e)
+	if !e.hasDesktop(t, keyB) {
+		t.Fatal("a login that works was left out")
+	}
+
+	const told = "Claude Desktop came up at its login page. Sign in to home there once: from then on baton switches it by itself."
+	e = start()
+	if n := e.says(t, desktopStarts); len(n) != 0 || e.state(t).LoginCheck == nil {
+		t.Fatalf("still opening: notes %q, state %+v", n, e.state(t).LoginCheck)
+	}
+	if n := e.says(t, atLoginPage); !slices.Equal(n, []string{told}) || e.hasDesktop(t, keyB) {
+		t.Fatalf("notes %q", n)
+	}
+	if n := e.says(t); len(n) != 0 {
+		t.Fatalf("told again: %q", n)
+	}
+	backToA(e) // nobody signed in
+	if e.hasDesktop(t, keyB) {
+		t.Fatal("the login that doesn't work counts as saved")
+	}
+	e.says(t, desktopStarts, signedIn(keyA))
+	e.setPct(keyA, 100)
+	e.autoPendingB(t)
+	if switched, why, err := e.a.TryDesktop(context.Background(), false); switched || err != nil || why != "Desktop needs you to sign in to home" {
+		t.Fatalf("taken there again: %v %q %v", switched, why, err)
+	}
+
+	e = start()
+	e.says(t, desktopStarts, atLoginPage)
+	if n := e.says(t, leftSignIn, signedIn(keyB)); len(n) != 0 || e.state(t).LoginCheck != nil {
+		t.Fatalf("signed in: notes %q, state %+v", n, e.state(t).LoginCheck)
+	}
+	backToA(e)
+	if !e.hasDesktop(t, keyB) {
+		t.Fatal("the new login wasn't kept")
+	}
+
+	e = start() // a Desktop that doesn't say: baton stops asking after a day
+	e.a.updateState(func(s *state.State) { s.LoginCheck.At = time.Now().Add(-25 * time.Hour) })
+	if n := e.says(t, desktopStarts); len(n) != 0 || e.state(t).LoginCheck != nil || !e.hasDesktop(t, keyB) {
+		t.Fatalf("notes %q, state %+v", n, e.state(t).LoginCheck)
 	}
 }
 

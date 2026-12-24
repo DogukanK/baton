@@ -43,6 +43,7 @@ func newEnv(t *testing.T) *env {
 	t.Setenv("BATON_CLAUDE_HOME", filepath.Join(e.dir, ".claude"))
 	t.Setenv("BATON_CLAUDE_JSON", filepath.Join(e.dir, ".claude.json"))
 	t.Setenv("BATON_DESKTOP_DIR", filepath.Join(e.dir, "Claude"))
+	t.Setenv("BATON_DESKTOP_LOG", filepath.Join(e.dir, "main.log"))
 	// keep the installed Claude Desktop's version out of the tests: an unreadable plist holds nothing back
 	t.Setenv("BATON_DESKTOP_PLIST", filepath.Join(e.dir, "Claude.app", "Contents", "Info.plist"))
 	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "") // set when the tests run inside a Claude session
@@ -162,6 +163,29 @@ func TestAddTwiceUpdatesNotDuplicates(t *testing.T) {
 	accts, _ := e.a.Store.Accounts()
 	if len(accts) != 1 || acct.Slot != 1 || acct.Alias != "work" || !acct.Disabled || !acct.HasDesktop {
 		t.Fatalf("accounts = %+v", accts)
+	}
+}
+
+// The saved Desktop login of an account stopped working. Signing Claude Code in again doesn't repair it, a Desktop that
+// is signed in to the account does.
+func TestAddAgainKeepsADeadDesktopLogin(t *testing.T) {
+	e := newEnv(t)
+	e.login(t, acctB, orgB, hour())
+	e.desktopLogin(t, acctB)
+	if acct, err := e.a.Add(context.Background()); err != nil || !acct.HasDesktop {
+		t.Fatalf("%+v %v", acct, err)
+	}
+	accts, _ := e.a.Store.Accounts()
+	accts[0].HasDesktop = false
+	e.a.Store.SaveAccounts(accts)
+
+	e.desktopLogin(t, acctA)
+	if acct, err := e.a.Add(context.Background()); err != nil || acct.HasDesktop {
+		t.Fatalf("Desktop elsewhere: %+v %v", acct, err)
+	}
+	e.desktopLogin(t, acctB)
+	if acct, err := e.a.Add(context.Background()); err != nil || !acct.HasDesktop {
+		t.Fatalf("Desktop signed in again: %+v %v", acct, err)
 	}
 }
 

@@ -112,14 +112,14 @@ func (a *App) Add(ctx context.Context) (state.Account, error) {
 		}
 	}
 	if idx < 0 {
-		accts = append(accts, state.Account{Slot: maxSlot + 1, Key: live.Key})
+		accts = append(accts, state.Account{Slot: maxSlot + 1, Key: live.Key, HasDesktop: desktop.HasSnapshot(uuid)})
 		idx = len(accts) - 1
 	}
 	acct := &accts[idx]
 	acct.Email, acct.OrgName, acct.OAuthAccount = email, orgName, live.OAuthAccount
 	acct.HasCode = true
 	acct.Unhealthy, acct.RefreshFailures = false, 0 // the profile request just showed the login works
-	acct.HasDesktop = captured || desktop.HasSnapshot(uuid)
+	acct.HasDesktop = captured || acct.HasDesktop   // a snapshot alone may hold a login that stopped working
 	if err := a.Store.SaveAccounts(accts); err != nil {
 		return state.Account{}, err
 	}

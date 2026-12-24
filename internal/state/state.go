@@ -81,6 +81,14 @@ type Switching struct {
 	Auto bool       `json:"auto,omitempty"`
 }
 
+// LoginCheck waits to hear from Desktop's log whether the login a switch gave Desktop works.
+type LoginCheck struct {
+	To        AccountKey `json:"to"`
+	At        time.Time  `json:"at"`                  // when the switch was done
+	LogFrom   int64      `json:"logFrom"`             // the log ended here then
+	SignedOut bool       `json:"signedOut,omitempty"` // it doesn't: Desktop came up at its login page
+}
+
 type State struct {
 	ActiveCode            *AccountKey `json:"activeCode,omitempty"`
 	Switching             *Switching  `json:"switching,omitempty"` // still there later: baton died mid-switch, or a switch that failed half-way
@@ -93,6 +101,7 @@ type State struct {
 	NoticeSince           time.Time   `json:"noticeSince"`                   // when the user was told Desktop would restart: the notice runs from here
 	RelaunchDesktop       bool        `json:"relaunchDesktop,omitempty"`     // baton quit Desktop for a switch and owes it a relaunch
 	DesktopHalfRestored   bool        `json:"desktopHalfRestored,omitempty"` // a restore of Desktop's login began and didn't finish: never start Desktop on it
+	LoginCheck            *LoginCheck `json:"loginCheck,omitempty"`
 	LastSwitch            time.Time   `json:"lastSwitch"`
 	DesktopBackoffUntil   time.Time   `json:"desktopBackoffUntil"`
 	QuitUnfinished        bool        `json:"quitUnfinished,omitempty"` // baton gave up waiting for Desktop to quit: that backoff ends once it has

@@ -141,6 +141,7 @@ func newHandoffEnv(t *testing.T) *handoffEnv {
 	root := t.TempDir()
 	t.Setenv("BATON_HOME", filepath.Join(root, ".baton"))
 	t.Setenv("BATON_DESKTOP_DIR", filepath.Join(root, "Claude"))
+	t.Setenv("BATON_DESKTOP_LOG", filepath.Join(root, "main.log"))
 	const pw = "pw"
 	writeCookies(t, filepath.Join(root, ".baton", "desktop", "acct-1"), pw, "snap")
 	writeCookies(t, filepath.Join(root, "Claude"), pw, "live")

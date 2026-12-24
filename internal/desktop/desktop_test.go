@@ -36,6 +36,7 @@ func env(t *testing.T) string {
 	dir := t.TempDir()
 	t.Setenv("BATON_DESKTOP_DIR", filepath.Join(dir, "Claude"))
 	t.Setenv("BATON_HOME", filepath.Join(dir, ".baton"))
+	t.Setenv("BATON_DESKTOP_LOG", filepath.Join(dir, "Logs", "main.log"))
 	if err := os.MkdirAll(paths.DesktopDir(), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -902,5 +903,93 @@ func TestCommands(t *testing.T) {
 		if n, err := p.Commands(); n != 0 || (err == nil) != c.ok {
 			t.Errorf("%s: %d %v", name, n, err)
 		}
+	}
+}
+
+// Desktop's sign-in ends four weeks after its last use, and the cookie says when: nobody has to open Desktop to find out.
+func TestSessionExpires(t *testing.T) {
+	at := time.Date(2027, 1, 20, 8, 43, 12, 0, time.UTC)
+	const chromium = 13444908192 * 1000000 // that moment in microseconds since 1601
+	type cookie struct {
+		host, name string
+		expires    int64
+	}
+	for name, c := range map[string]struct {
+		jar  []cookie
+		want time.Time
+	}{
+		"signed in":              {[]cookie{{".claude.ai", "sessionKey", chromium}, {".claude.ai", "sessionKeyV3", chromium + 9e6}, {"claude.ai", "other", 1}}, at},
+		"until Desktop quits":    {[]cookie{{".claude.ai", "sessionKey", 0}}, time.Time{}},
+		"no sign-in":             {[]cookie{{".claude.ai", "other", chromium}}, time.Time{}},
+		"another site's cookie":  {[]cookie{{"evilclaude.ai", "sessionKey", chromium}}, time.Time{}},
+		"nothing baton can read": {nil, time.Time{}},
+	} {
+		dir := t.TempDir()
+		if c.jar != nil {
+			db, err := sql.Open("sqlite", filepath.Join(dir, "Cookies"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`create table cookies(host_key text, name text, expires_utc integer)`); err != nil {
+				t.Fatal(err)
+			}
+			for _, k := range c.jar {
+				db.Exec(`insert into cookies values(?,?,?)`, k.host, k.name, k.expires)
+			}
+			db.Close()
+		}
+		if got := SessionExpires(dir); !got.Equal(c.want) {
+			t.Errorf("%s: %v, want %v", name, got, c.want)
+		}
+	}
+}
+
+// What Desktop logs when it starts: signed in within two seconds, or its login page.
+func TestSignInSince(t *testing.T) {
+	const (
+		start = "2026-12-23 04:50:44 [info] Starting app {\n  version: '2.1.19',\n}\n"
+		page  = "2026-12-23 19:41:02 [info] [signin] window 1 at the login page (stepUp: no; reauth=1: no; from=logout: no)\n"
+		left  = "2026-12-23 19:41:12 [info] [signin] window 1 left the sign in pages\n"
+	)
+	in := func(uuid string) string {
+		return "2026-12-23 04:50:45 [info] claude.ai account active and logged in\n" +
+			"2026-12-23 04:50:45 [info] [LocalSessionManager] Initialization succeeded — accountId=" + uuid + ", orgId=cccccccc-0000-0000-0000-000000000009, existingSessions=0\n"
+	}
+	for name, c := range map[string]struct {
+		before, since string
+		want          SignIn
+	}{
+		"not opened yet":                    {start + in(uuidA), "", SignIn{}},
+		"opening":                           {start + in(uuidA), start, SignIn{}},
+		"signed in":                         {start + page, start + in(uuidB), SignIn{Account: uuidB}},
+		"at its login page":                 {start + in(uuidA), start + page, SignIn{Page: true}},
+		"signing in":                        {"", start + page + left, SignIn{}},
+		"signed in by hand":                 {"", start + page + left + in(uuidB), SignIn{Account: uuidB}},
+		"signed out later":                  {"", start + in(uuidB) + page, SignIn{Page: true}},
+		"asked to sign in anew, and did":    {"", start + in(uuidB) + page + left, SignIn{Account: uuidB}},
+		"opened again":                      {"", start + in(uuidB) + start, SignIn{}},
+		"a chat's text that looks like one": {"", start + "2026-12-23 04:51:00 [info] title: [signin] window 1 at the login page (\n", SignIn{}},
+	} {
+		env(t)
+		write(t, paths.DesktopLog(), c.before)
+		from := LogEnd()
+		write(t, paths.DesktopLog(), c.before+c.since)
+		if got, err := SignInSince(from); got != c.want || err != nil {
+			t.Errorf("%s: %+v %v, want %+v", name, got, err, c.want)
+		}
+	}
+
+	env(t)
+	if from := LogEnd(); from != 0 {
+		t.Fatalf("no log ends at %d", from)
+	}
+	if got, err := SignInSince(0); got != (SignIn{}) || err != nil {
+		t.Fatalf("no log: %+v %v", got, err)
+	}
+	write(t, paths.DesktopLog(), strings.Repeat(start, 20))
+	from := LogEnd()
+	write(t, paths.DesktopLog(), start+in(uuidA)) // a full log is put aside, and a new one started
+	if got, err := SignInSince(from); got != (SignIn{Account: uuidA}) || err != nil {
+		t.Fatalf("new log: %+v %v", got, err)
 	}
 }
