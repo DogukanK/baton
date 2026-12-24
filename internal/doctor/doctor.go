@@ -18,6 +18,7 @@ import (
 	"github.com/DogukanK/baton/internal/desktop"
 	"github.com/DogukanK/baton/internal/keychain"
 	"github.com/DogukanK/baton/internal/oauth"
+	"github.com/DogukanK/baton/internal/sessions"
 )
 
 // Check is one line of the report. Warn marks a problem that breaks nothing: shown as "!", never a failure.
@@ -179,6 +180,12 @@ func sessionsDir(env Env) Check {
 		c.Detail = "can't read the sessions folder"
 	default:
 		c.OK = true
+	}
+	if live, err := sessions.Live(env.ClaudeHome, sessions.PidAlive); err == nil {
+		if status := sessions.CodeTabOf(live).Unknown; status != "" {
+			c.OK, c.Warn = false, true
+			c.Detail = fmt.Sprintf("a chat in Desktop has the status %q, which this baton doesn't know, so it counts as busy and Desktop isn't restarted", status)
+		}
 	}
 	return c
 }

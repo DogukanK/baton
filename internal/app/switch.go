@@ -478,8 +478,11 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		}
 		if ok && in.Notice > 0 {
 			// Only the notice is left. It runs from when the user is told, which can be long after Code switched
-			// (Desktop's account may fill up hours later): tell them now if this pending switch hasn't been.
-			if now := time.Now(); st.NoticeSince.IsZero() || st.NoticeSince.After(now) { // a new target clears it; ahead: the clock was wrong
+			// (Desktop's account may fill up hours later): tell them now if this pending switch hasn't been, or if a chat
+			// has asked them something since.
+			now := time.Now()
+			asked := in.AskedAt.After(st.NoticeSince) && !in.AskedAt.After(now)
+			if st.NoticeSince.IsZero() || st.NoticeSince.After(now) || asked { // a new target clears it; ahead: the clock was wrong
 				if err := a.updateState(func(s *state.State) {
 					if s.PendingDesktop != nil && *s.PendingDesktop == target { // a switch elsewhere may have landed
 						s.NoticeSince = now
@@ -487,9 +490,16 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 				}); err != nil {
 					return false, "", err
 				}
-				a.notify(fmt.Sprintf("Claude Desktop will switch to %s in about %d minutes, when you're idle. Postpone it from the baton menu.",
-					a.displayName(target), max(1, int(in.Notice.Minutes()))))
-				return wait("switching at "+now.Add(in.Notice).Local().Format("15:04"), nil)
+				at := now.Add(in.Notice).Local().Format("15:04")
+				text := fmt.Sprintf("Claude Desktop will switch to %s in about %d minutes, when you're idle.",
+					a.displayName(target), max(1, int(in.Notice.Minutes())))
+				if in.Waiting {
+					text = "A chat in Claude Desktop is waiting for your answer. Answer it by " + at + ", or Desktop switches to " + a.displayName(target) + " without it."
+				}
+				if a.NotifyDesktop == nil || !a.NotifyDesktop(text) {
+					a.notify(text + " Postpone it from the baton menu.")
+				}
+				return wait("switching at "+at, nil)
 			}
 			in.PendingSince = st.NoticeSince
 		}
@@ -887,15 +897,21 @@ func (a *App) restartInputs(st state.State) engine.RestartInputs {
 	}
 	inFront, ferr := front()
 	live, err := sessions.Live(paths.ClaudeHome(), sessions.PidAlive)
+	tab := sessions.CodeTabOf(live)
 	in := engine.RestartInputs{
 		DesktopFront:   inFront || ferr != nil,
-		SessionBusy:    err != nil || sessions.DesktopBusy(live),
+		SessionBusy:    err != nil || tab.Busy,
 		InputIdle:      d,
 		CurrentLimited: true, // no baton account on Desktop: nothing to protect
 		Now:            time.Now(),
 		PendingSince:   st.PendingSince,
 		PostponedUntil: st.PostponedUntil,
 		Notice:         a.notice,
+		Waiting:        tab.Waiting,
+		AskedAt:        tab.Asked,
+	}
+	if in.Waiting && in.Notice > 0 {
+		in.Notice = engine.WaitingNotice
 	}
 	// The user asked for it, or Desktop's login is half-restored and so on no account: no need to wait for a limit.
 	if st.ActiveDesktop != nil && !st.PendingManual && !st.DesktopHalfRestored {

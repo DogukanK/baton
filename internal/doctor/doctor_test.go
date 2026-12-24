@@ -340,3 +340,26 @@ func TestPlaintextLogin(t *testing.T) {
 		}
 	}
 }
+
+// Desktop waits while a chat has a status baton doesn't know, and nothing else would say why it never switches.
+func TestDoctorNamesAnUnknownSessionStatus(t *testing.T) {
+	env := healthyDesktop(t, "24")
+	dir := filepath.Join(env.ClaudeHome, "sessions")
+	os.MkdirAll(dir, 0o700)
+	chat := func(app, status string) {
+		body := fmt.Sprintf(`{"pid":%d,"entrypoint":%q,"status":%q}`, os.Getpid(), app, status)
+		if err := os.WriteFile(filepath.Join(dir, "1.json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range [][2]string{{"claude-desktop", "idle"}, {"claude-desktop", "waiting"}, {"cli", "compacting"}} {
+		chat(c[0], c[1])
+		if got := sessionsDir(env); !got.OK || got.Warn {
+			t.Errorf("%v: %+v", c, got)
+		}
+	}
+	chat("claude-desktop", "compacting")
+	if got := sessionsDir(env); got.OK || !got.Warn || got.Detail != `a chat in Desktop has the status "compacting", which this baton doesn't know, so it counts as busy and Desktop isn't restarted` {
+		t.Fatalf("%+v", got)
+	}
+}

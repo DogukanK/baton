@@ -2,18 +2,21 @@
 package sessions
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 )
 
 type LiveSession struct {
 	PID                int
 	Entrypoint, Status string
-	ID                 string // Claude Code's session id
+	ID                 string    // Claude Code's session id
+	Since              time.Time // when Status last changed
 }
 
 const desktopEntrypoint = "claude-desktop"
@@ -48,23 +51,55 @@ func Live(claudeHome string, alive func(pid int) bool) ([]LiveSession, error) {
 			Entrypoint string `json:"entrypoint"`
 			Status     string `json:"status"`
 			ID         string `json:"sessionId"`
+			Since      int64  `json:"statusUpdatedAt"` // ms
 		}
 		if json.Unmarshal(b, &v) != nil || v.PID <= 0 || !alive(v.PID) {
 			continue
 		}
-		out = append(out, LiveSession{v.PID, v.Entrypoint, v.Status, v.ID})
+		x := LiveSession{PID: v.PID, Entrypoint: v.Entrypoint, Status: v.Status, ID: v.ID}
+		if v.Since > 0 {
+			x.Since = time.UnixMilli(v.Since)
+		}
+		out = append(out, x)
 	}
 	return out, nil
 }
 
-// DesktopBusy is true when a Desktop session is busy or waiting on the user.
-func DesktopBusy(s []LiveSession) bool {
+// CodeTab is what the sessions in Desktop's Code tab are at, taken together.
+type CodeTab struct {
+	Busy    bool      // Claude is at work in one, or one has a status baton doesn't know
+	Waiting bool      // one waits for the user's answer
+	Asked   time.Time // since when, by the newest of these questions; zero when that isn't known
+	Running bool      // one is done, but a command it started still runs
+	Changed time.Time // the last time any of them changed its status
+	Unknown string    // the status baton doesn't know, "none" for one without
+}
+
+// CodeTabOf sums up the sessions among s that run in Desktop's Code tab.
+func CodeTabOf(s []LiveSession) (t CodeTab) {
 	for _, x := range s {
-		if x.Entrypoint == desktopEntrypoint && (x.Status == "busy" || x.Status == "waiting") {
-			return true
+		if x.Entrypoint != desktopEntrypoint {
+			continue
+		}
+		if x.Since.After(t.Changed) {
+			t.Changed = x.Since
+		}
+		switch x.Status {
+		case "idle":
+		case "shell":
+			t.Running = true
+		case "waiting":
+			t.Waiting = true
+			if x.Since.After(t.Asked) {
+				t.Asked = x.Since
+			}
+		case "busy":
+			t.Busy = true
+		default: // Claude Code changed something: better to wait than to cut work off
+			t.Busy, t.Unknown = true, cmp.Or(x.Status, "none")
 		}
 	}
-	return false
+	return t
 }
 
 // InDesktop reports whether the session with this id runs in Claude Desktop's Code tab. The live sessions decide; when

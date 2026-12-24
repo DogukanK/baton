@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/DogukanK/baton/internal/state"
 )
@@ -17,14 +18,56 @@ func TestLiveStatusIgnoresDeadPids(t *testing.T) {
 	os.WriteFile(filepath.Join(d, "2.json"), []byte(`{"pid":2,"entrypoint":"cli","status":"idle"}`), 0o600)
 	os.WriteFile(filepath.Join(d, "2.abc.key"), []byte(`x`), 0o600)
 	got, err := Live(home, func(pid int) bool { return pid == 2 })
-	if err != nil || len(got) != 1 || got[0].PID != 2 || DesktopBusy(got) {
+	if err != nil || len(got) != 1 || got[0].PID != 2 || CodeTabOf(got).Busy {
 		t.Fatalf("%v %v", got, err)
 	}
 }
 
-func TestDesktopBusyCountsWaiting(t *testing.T) {
-	if !DesktopBusy([]LiveSession{{PID: 1, Entrypoint: "claude-desktop", Status: "waiting"}}) || DesktopBusy([]LiveSession{{PID: 1, Entrypoint: "cli", Status: "busy"}, {PID: 2, Entrypoint: "claude-desktop", Status: "idle"}}) {
-		t.Fatal("wrong")
+// What the sessions in Desktop's Code tab are at decides whether Desktop can restart. Claude Code writes it down itself,
+// in a format that isn't documented: a word baton doesn't know must not pass for "nothing going on".
+func TestCodeTab(t *testing.T) {
+	at := func(min int) time.Time { return time.UnixMilli(int64(min) * 60_000) }
+	home := t.TempDir()
+	d := filepath.Join(home, "sessions")
+	os.MkdirAll(d, 0o700)
+	tab := func(entries ...string) CodeTab {
+		t.Helper()
+		old, _ := filepath.Glob(filepath.Join(d, "*"))
+		for _, p := range old {
+			os.Remove(p)
+		}
+		for i, e := range entries {
+			os.WriteFile(filepath.Join(d, fmt.Sprint(i, ".json")), []byte(`{"pid":1,"sessionId":"s","entrypoint":"claude-desktop",`+e+`}`), 0o600)
+		}
+		live, err := Live(home, func(int) bool { return true })
+		if err != nil || len(live) != len(entries) {
+			t.Fatal(live, err)
+		}
+		return CodeTabOf(live)
+	}
+	const idle = `"status":"idle","statusUpdatedAt":600000`
+	for _, c := range []struct {
+		name    string
+		entries []string
+		want    CodeTab
+	}{
+		{"nothing open", nil, CodeTab{}},
+		{"idle", []string{idle, `"status":"idle","statusUpdatedAt":1200000`}, CodeTab{Changed: at(20)}},
+		{"at work", []string{`"status":"busy","statusUpdatedAt":300000`, idle}, CodeTab{Busy: true, Changed: at(10)}},
+		{"a question open", []string{`"status":"waiting","statusUpdatedAt":300000`, idle}, CodeTab{Waiting: true, Asked: at(5), Changed: at(10)}},
+		{"two questions: the newer one counts", []string{`"status":"waiting","statusUpdatedAt":300000`, `"status":"waiting","statusUpdatedAt":240000`}, CodeTab{Waiting: true, Asked: at(5), Changed: at(5)}},
+		{"a question nobody dated", []string{`"status":"waiting"`}, CodeTab{Waiting: true}},
+		{"idle, but a command it started still runs", []string{`"status":"shell","statusUpdatedAt":300000`}, CodeTab{Running: true, Changed: at(5)}},
+		{"a word baton doesn't know", []string{idle, `"status":"compacting","statusUpdatedAt":300000`}, CodeTab{Busy: true, Unknown: "compacting", Changed: at(10)}},
+		{"no status at all", []string{`"kind":"interactive"`}, CodeTab{Busy: true, Unknown: "none"}},
+	} {
+		if got := tab(c.entries...); !got.Changed.Equal(c.want.Changed) || !got.Asked.Equal(c.want.Asked) ||
+			got.Busy != c.want.Busy || got.Waiting != c.want.Waiting || got.Running != c.want.Running || got.Unknown != c.want.Unknown {
+			t.Errorf("%s: %+v, want %+v", c.name, got, c.want)
+		}
+	}
+	if got := CodeTabOf([]LiveSession{{Entrypoint: "cli", Status: "busy", Since: at(5)}, {Entrypoint: "cli", Status: "waiting"}}); got != (CodeTab{}) {
+		t.Errorf("terminal sessions counted: %+v", got)
 	}
 }
 

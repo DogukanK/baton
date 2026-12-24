@@ -277,8 +277,12 @@ func earlier(a, b time.Time) bool {
 	return b.IsZero() || a.Before(b)
 }
 
-// DesktopNotice is how long after a Desktop switch becomes pending (and the user is told) Desktop may restart.
-const DesktopNotice = 2 * time.Minute
+const (
+	// DesktopNotice is how long after a Desktop switch becomes pending (and the user is told) Desktop may restart.
+	DesktopNotice = 2 * time.Minute
+	// WaitingNotice is that time when a chat waits for the user's answer: the question doesn't outlive a restart.
+	WaitingNotice = 10 * time.Minute
+)
 
 type RestartInputs struct {
 	SessionBusy    bool
@@ -289,6 +293,8 @@ type RestartInputs struct {
 	Now            time.Time
 	PendingSince   time.Time // the notice period runs from here
 	Notice         time.Duration
+	Waiting        bool      // a chat waits for the user's answer
+	AskedAt        time.Time // since when, by the newest such question; zero when that isn't known
 	PostponedUntil time.Time
 }
 

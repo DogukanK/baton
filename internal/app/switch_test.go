@@ -1269,6 +1269,103 @@ func TestDesktopNoticeAgainAfterAReset(t *testing.T) {
 	}
 }
 
+// chat puts a session with this status, since that long ago, in Desktop's Code tab.
+func (e *switchEnv) chat(t *testing.T, id, status string, since time.Duration) {
+	t.Helper()
+	dir := filepath.Join(paths.ClaudeHome(), "sessions")
+	os.MkdirAll(dir, 0o700)
+	body := fmt.Sprintf(`{"pid":%d,"sessionId":%q,"entrypoint":"claude-desktop","status":%q,"statusUpdatedAt":%d}`,
+		os.Getpid(), id, status, time.Now().Add(-since).UnixMilli())
+	if err := os.WriteFile(filepath.Join(dir, id+".json"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A chat can wait for the user's answer for days, and Desktop's switch used to wait with it. At the limit the user is
+// told, and has ten minutes.
+func TestDesktopDoesNotWaitForeverForAnAnswer(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		e := newSwitchEnv(t)
+		e.a.notice = 2 * time.Minute
+		if manual {
+			e.pendingB(t)
+			e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 10}}}) // no limit needed
+		} else {
+			e.autoPendingB(t)
+		}
+		told := func(ago time.Duration) {
+			e.a.updateState(func(s *state.State) { s.NoticeSince = time.Now().Add(-ago) })
+		}
+		waits := func(want int) { // want: how many notices the user has had by now
+			t.Helper()
+			had := len(e.notes)
+			e.a.notified = nil
+			switched, reason, err := e.a.TryDesktop(context.Background(), false)
+			at := e.state(t).NoticeSince.Add(10 * time.Minute).Local().Format("15:04")
+			if switched || err != nil || reason != "switching at "+at || len(e.notes) != want {
+				t.Fatalf("manual %v: %v %q %v, want until %s; notes %q", manual, switched, reason, err, at, e.notes)
+			}
+			if text := "A chat in Claude Desktop is waiting for your answer. Answer it by " + at + ", or Desktop switches to home without it. Postpone it from the baton menu."; want > had && e.notes[want-1] != text {
+				t.Fatalf("notes = %q, want %q", e.notes, text)
+			}
+		}
+		e.notes = nil
+		e.chat(t, "1", "waiting", 8*time.Hour)
+		waits(1)
+		told(9 * time.Minute)
+		waits(1)
+		e.chat(t, "2", "waiting", time.Minute) // another question since: the user hears of it, and has ten minutes again
+		waits(2)
+		e.chat(t, "2", "waiting", 12*time.Minute)
+		told(11 * time.Minute)
+		e.chat(t, "3", "busy", time.Minute) // work goes on being waited for
+		if switched, reason, _ := e.a.TryDesktop(context.Background(), false); switched || reason != "session busy" {
+			t.Fatalf("busy: %v %q", switched, reason)
+		}
+		e.chat(t, "3", "idle", time.Minute)
+		if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+			t.Fatalf("manual %v: %v %q %v", manual, switched, reason, err)
+		}
+	}
+}
+
+// Below the limit an automatic switch has time: the question stays open, and nobody is told anything.
+func TestAnswerIsWaitedForWhileThereIsRoom(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.a.notice = 2 * time.Minute
+	e.autoPendingB(t)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 97}}})
+	e.chat(t, "1", "waiting", 8*time.Hour)
+	e.notes = nil
+	if switched, reason, err := e.a.TryDesktop(context.Background(), false); switched || reason != "account still has room" || err != nil || len(e.notes) != 0 {
+		t.Fatalf("%v %q %v, notes %q", switched, reason, err, e.notes)
+	}
+}
+
+// In the app the notice has buttons for what the menu offers; then the text doesn't name the menu.
+func TestDesktopNoticeWithButtons(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.a.notice = 2 * time.Minute
+	e.pendingB(t)
+	e.notes = nil
+	var asked []string
+	e.a.NotifyDesktop = func(text string) bool { asked = append(asked, text); return true }
+	if _, reason, err := e.a.TryDesktop(context.Background(), false); !strings.HasPrefix(reason, "switching at ") || err != nil {
+		t.Fatalf("%q %v", reason, err)
+	}
+	if len(e.notes) != 0 || !slices.Equal(asked, []string{"Claude Desktop will switch to home in about 2 minutes, when you're idle."}) {
+		t.Fatalf("asked %q, notes %q", asked, e.notes)
+	}
+	e.a.NotifyDesktop = func(string) bool { return false } // not running from the app: no buttons
+	e.a.updateState(func(s *state.State) { s.NoticeSince = time.Time{} })
+	if _, _, err := e.a.TryDesktop(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(e.notes, []string{"Claude Desktop will switch to home in about 2 minutes, when you're idle. Postpone it from the baton menu."}) {
+		t.Fatalf("notes %q", e.notes)
+	}
+}
+
 // hookDesktop runs a func once, the first time Desktop is looked at (atLook), while it quits (atQuit) or as it is
 // opened (atLaunch).
 type hookDesktop struct {

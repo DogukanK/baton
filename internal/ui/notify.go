@@ -5,6 +5,7 @@ import (
 	"context"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 
 	"github.com/DogukanK/baton/internal/app"
 )
@@ -12,12 +13,25 @@ import (
 // Notify shows a notification titled "baton": native when running from the .app bundle, else through osascript.
 func Notify(text string) {
 	if hasBundle() {
-		nativeNotify("baton", text)
+		nativeNotify("baton", text, false)
 		return
 	}
 	// The text travels as an argument ("--" ends osascript's options), never as AppleScript or shell source.
 	exec.Command("/usr/bin/osascript", "-e", "on run argv", "-e", `display notification (item 1 of argv) with title "baton"`,
 		"-e", "end run", "--", text).Run()
+}
+
+// desktopButton runs when the user clicks a button of the notice about a Desktop switch: switch now, or else later.
+var desktopButton atomic.Pointer[func(now bool)]
+
+// NotifyDesktop is Notify with buttons for what the menu offers while a Desktop switch waits. Only the .app bundle can
+// have them; without it nothing is shown and it returns false.
+func NotifyDesktop(text string) bool {
+	if !hasBundle() {
+		return false
+	}
+	nativeNotify("baton", text, true)
+	return true
 }
 
 // Alert shows a dialog titled "baton" and waits until it is closed. The text travels as an argument, like Notify's.

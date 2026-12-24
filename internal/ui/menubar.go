@@ -41,6 +41,17 @@ func (m *Menu) Run(ctx context.Context) {
 	m.ctx = ctx
 	systray.Run(func() {
 		watchMenu()
+		if hasBundle() {
+			buttons := func(now bool) {
+				if now {
+					m.do("switch Desktop now", m.desktopNow)
+				} else {
+					m.do("postpone", m.desktopLater)
+				}
+			}
+			desktopButton.Store(&buttons)
+			watchButtons()
+		}
 		systray.SetTooltip("baton")
 		m.ready.Store(true)
 		go func() {
@@ -166,15 +177,8 @@ func (m *Menu) Refresh() {
 			waiting += ": " + st.PendingReason
 		}
 		systray.AddMenuItem(waiting, "").Disable()
-		m.on(systray.AddMenuItem("Switch Desktop now", ""), "switch Desktop now", func() error {
-			return m.a.Work(func() error {
-				_, _, err := m.a.TryDesktop(m.ctx, true) // m.ctx: Desktop gets less time to quit once baton has to
-				return err
-			})
-		})
-		m.on(systray.AddMenuItem("Postpone Desktop switch 30 minutes", ""), "postpone", func() error {
-			return m.a.PostponeDesktop(app.DesktopPostpone)
-		})
+		m.on(systray.AddMenuItem("Switch Desktop now", ""), "switch Desktop now", m.desktopNow)
+		m.on(systray.AddMenuItem("Postpone Desktop switch 30 minutes", ""), "postpone", m.desktopLater)
 	}
 	if s := app.DesktopPausedLabel(st, m.a.DesktopUntested()); s != "" {
 		systray.AddMenuItem(s, "").Disable()
@@ -290,15 +294,28 @@ func (m *Menu) addQuit() {
 func (m *Menu) on(item *systray.MenuItem, action string, f func() error) {
 	go func() {
 		for range item.ClickedCh {
-			go func() {
-				if err := f(); err != nil && m.ctx.Err() == nil {
-					m.a.Report(action, err)
-				}
-				m.Refresh()
-			}()
+			go m.do(action, f)
 		}
 	}()
 }
+
+// do is one click: see on.
+func (m *Menu) do(action string, f func() error) {
+	if err := f(); err != nil && m.ctx.Err() == nil {
+		m.a.Report(action, err)
+	}
+	m.Refresh()
+}
+
+// desktopNow makes the Desktop switch that waits, without waiting for anything.
+func (m *Menu) desktopNow() error {
+	return m.a.Work(func() error {
+		_, _, err := m.a.TryDesktop(m.ctx, true) // m.ctx: Desktop gets less time to quit once baton has to
+		return err
+	})
+}
+
+func (m *Menu) desktopLater() error { return m.a.PostponeDesktop(app.DesktopPostpone) }
 
 // switchTo moves Code now and Desktop when the restart rule allows, like `baton switch`.
 func (m *Menu) switchTo(ctx context.Context, k state.AccountKey) error {
