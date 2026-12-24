@@ -830,7 +830,7 @@ func TestDesktopAdoptsManagedHandLogin(t *testing.T) {
 	if got := readFile(t, filepath.Join(paths.DesktopDir(), "Cookies")); got != "cookies-hand" {
 		t.Fatalf("live Cookies = %q", got)
 	}
-	if st := e.state(t); *st.ActiveDesktop != keyB || st.PendingDesktop != nil {
+	if st := e.state(t); *st.ActiveDesktop != keyB || st.PendingDesktop != nil || st.LoginCheck != nil {
 		t.Fatalf("state = %+v", st)
 	}
 }
@@ -1656,8 +1656,7 @@ func signedIn(k state.AccountKey) string {
 	return "2026-12-23 04:52:12 [info] [LocalSessionManager] Initialization succeeded — accountId=" + k.AccountUUID + ", orgId=" + k.OrgUUID + ", existingSessions=0"
 }
 
-// says adds lines to Desktop's log and lets a tick see them. It returns what the user was told in it.
-func (e *switchEnv) says(t *testing.T, lines ...string) []string {
+func desktopLogs(t *testing.T, lines ...string) {
 	t.Helper()
 	f, err := os.OpenFile(paths.DesktopLog(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -1665,6 +1664,12 @@ func (e *switchEnv) says(t *testing.T, lines ...string) []string {
 	}
 	defer f.Close()
 	f.WriteString(strings.Join(lines, "\n") + "\n")
+}
+
+// says adds lines to Desktop's log and lets a tick see them. It returns what the user was told in it.
+func (e *switchEnv) says(t *testing.T, lines ...string) []string {
+	t.Helper()
+	desktopLogs(t, lines...)
 	e.notes = nil
 	e.tickAt(t, 0)
 	return e.notes
@@ -1746,6 +1751,44 @@ func TestSwitchChecksThatTheLoginHeld(t *testing.T) {
 	backToA(e)
 	if !e.hasDesktop(t, keyB) {
 		t.Fatal("the new login wasn't kept")
+	}
+
+	// All of it before the next tick has looked.
+	e = start()
+	e.says(t, desktopStarts, atLoginPage)
+	desktopLogs(t, leftSignIn, signedIn(keyB))
+	backToA(e)
+	if !e.hasDesktop(t, keyB) {
+		t.Fatal("the login the user just renewed wasn't kept")
+	}
+	e = start()
+	desktopLogs(t, desktopStarts, atLoginPage)
+	backToA(e)
+	if e.hasDesktop(t, keyB) {
+		t.Fatal("left the login page at once: the login that doesn't work counts as saved")
+	}
+
+	e = start() // they signed in to another account there
+	if e.says(t, desktopStarts, atLoginPage, leftSignIn, signedIn(keyA)); e.hasDesktop(t, keyB) || e.state(t).LoginCheck != nil {
+		t.Fatalf("B's login counts as working: %+v", e.state(t).LoginCheck)
+	}
+
+	for _, said := range [][]string{nil, {desktopStarts, atLoginPage}} { // baton dies once it has put A's login back
+		e = start()
+		desktopLogs(t, said...)
+		e.dt.running = false
+		if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := desktop.Restore(acctA); err != nil {
+			t.Fatal(err)
+		}
+		if _, reason, err := e.a.TryDesktop(context.Background(), false); reason != "" || err != nil {
+			t.Fatalf("%q %v", reason, err)
+		}
+		if n := e.says(t, desktopStarts, signedIn(keyA)); len(n) != 0 || e.hasDesktop(t, keyB) != (said == nil) || e.state(t).LoginCheck != nil {
+			t.Fatalf("Desktop had said %q: B's login counts as working: %v, notes %q, state %+v", said, e.hasDesktop(t, keyB), n, e.state(t).LoginCheck)
+		}
 	}
 
 	e = start() // a Desktop that doesn't say: baton stops asking after a day

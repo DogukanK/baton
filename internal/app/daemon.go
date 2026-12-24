@@ -228,9 +228,7 @@ func (a *App) Tick(ctx context.Context) error {
 	a.learnLogin(ctx, false)
 	a.followLive()
 	a.followDesktop()
-	if err := a.checkLogin(); err != nil {
-		a.logf("check Claude Desktop's login: %v", err)
-	}
+	a.checkLogin()
 	accts, err := a.Store.Accounts()
 	if err != nil {
 		return err

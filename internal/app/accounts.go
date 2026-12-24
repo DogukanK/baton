@@ -31,6 +31,7 @@ var (
 // the live token: that would rotate the refresh token Claude Code itself holds.
 // Desktop may be running: its login is saved as it is now, and the next switch re-saves it after a clean quit.
 func (a *App) Add(ctx context.Context) (state.Account, error) {
+	a.checkLogin()
 	live, interrupted, err := a.settleLogin()
 	if interrupted != nil && !errors.Is(interrupted, codeauth.ErrSwapInterrupted) {
 		return state.Account{}, interrupted
@@ -112,7 +113,11 @@ func (a *App) Add(ctx context.Context) (state.Account, error) {
 		}
 	}
 	if idx < 0 {
-		accts = append(accts, state.Account{Slot: maxSlot + 1, Key: live.Key, HasDesktop: desktop.HasSnapshot(uuid)})
+		has := desktop.HasSnapshot(uuid)
+		if i := slices.IndexFunc(accts, func(x state.Account) bool { return x.Key.AccountUUID == uuid }); i >= 0 {
+			has = accts[i].HasDesktop // Desktop's login is per account: another organization has the same one, working or not
+		}
+		accts = append(accts, state.Account{Slot: maxSlot + 1, Key: live.Key, HasDesktop: has})
 		idx = len(accts) - 1
 	}
 	acct := &accts[idx]

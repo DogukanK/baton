@@ -188,9 +188,29 @@ func TestAddAgainKeepsADeadDesktopLogin(t *testing.T) {
 	if acct, err := e.a.Add(context.Background()); err != nil || acct.HasDesktop {
 		t.Fatalf("Desktop is at its login page: %+v %v", acct, err)
 	}
-	e.a.updateState(func(s *state.State) { s.LoginCheck = nil })
+	desktopLogs(t, leftSignIn, signedIn(keyB)) // no tick has seen it yet
 	if acct, err := e.a.Add(context.Background()); err != nil || !acct.HasDesktop {
 		t.Fatalf("Desktop signed in again: %+v %v", acct, err)
+	}
+}
+
+// Desktop's login is per account, so another organization of it comes with the same one, working or not.
+func TestAddAnotherOrgKeepsADeadDesktopLogin(t *testing.T) {
+	for _, works := range []bool{true, false} {
+		e := newEnv(t)
+		e.login(t, acctB, orgB, hour())
+		e.desktopLogin(t, acctB)
+		e.a.Add(context.Background())
+		accts, _ := e.a.Store.Accounts()
+		accts[0].HasDesktop = works
+		e.a.Store.SaveAccounts(accts)
+
+		e.desktopLogin(t, acctA)
+		e.login(t, acctB, "org-b2", hour())
+		e.kc.Set("Claude Code-credentials", "tester", []byte(`{"claudeAiOauth":`+credsJSON("b2", hour())+`}`)) // each organization has its own token
+		if acct, err := e.a.Add(context.Background()); err != nil || acct.Slot != 2 || acct.HasDesktop != works {
+			t.Errorf("works %v: %+v %v", works, acct, err)
+		}
 	}
 }
 

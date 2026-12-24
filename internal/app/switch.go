@@ -408,6 +408,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		}
 		var shareErr error
 		if !running { // sessions can only be shared while Desktop is quit
+			a.checkLogin()
 			accts, err := a.Store.Accounts()
 			if err != nil {
 				return false, "", err
@@ -416,6 +417,9 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		}
 		err = a.updateState(func(s *state.State) {
 			s.ActiveDesktop, s.DesktopBackoffUntil = &target, time.Time{}
+			if !running {
+				s.LoginCheck = newLoginCheck(target)
+			}
 			if s.PendingDesktop != nil && *s.PendingDesktop == target {
 				s.ClearPending()
 			}
@@ -579,6 +583,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		}
 	}
 
+	a.checkLogin() // Desktop's last word on the login it had, which is saved now
 	// Save the outgoing login under the account Desktop is really signed in to (adopting it if baton knows it).
 	prev := st.ActiveDesktop
 	cur, err := desktop.CurrentAccountUUID()
@@ -665,9 +670,19 @@ func savedDesktop(accts []state.Account, k state.AccountKey) bool {
 // loginCheckFor is how long checkLogin waits for Desktop, which may be closed all the while.
 const loginCheckFor = 24 * time.Hour
 
+func newLoginCheck(to state.AccountKey) *state.LoginCheck {
+	return &state.LoginCheck{To: to, At: time.Now(), LogFrom: desktop.LogEnd()}
+}
+
 // checkLogin finds out whether the login a switch gave Desktop works. When Desktop came up at its login page instead, it
 // tells the user, and no automatic switch goes to that account until a new login has been saved.
-func (a *App) checkLogin() error {
+func (a *App) checkLogin() {
+	if err := a.readLoginCheck(); err != nil {
+		a.logf("check Claude Desktop's login: %v", err)
+	}
+}
+
+func (a *App) readLoginCheck() error {
 	st, err := a.Store.State()
 	if err != nil || st.LoginCheck == nil {
 		return err
@@ -690,8 +705,14 @@ func (a *App) checkLogin() error {
 		return err
 	}
 	if !in.Page {
-		if in.Account == "" {
+		switch in.Account {
+		case c.To.AccountUUID:
+		case "":
 			a.logf("Claude Desktop's log doesn't say whether the login of account %s works", c.To.AccountUUID)
+		default: // the user signed in to another account, at the login page or after signing out: this login is over
+			if err := a.markDesktop(c.To.AccountUUID, false); err != nil {
+				return err
+			}
 		}
 		st.LoginCheck = nil
 		return a.Store.SaveState(st)
@@ -934,7 +955,7 @@ func (a *App) commitDesktop(target state.AccountKey, savedUUID string, saved boo
 	}
 	a.logf("switched Claude Desktop to %s", target.AccountUUID)
 	st.ActiveDesktop, st.DesktopBackoffUntil, st.DesktopHalfRestored = &target, time.Time{}, false
-	st.LoginCheck = &state.LoginCheck{To: target, At: time.Now(), LogFrom: desktop.LogEnd()}
+	st.LoginCheck = newLoginCheck(target)
 	if st.PendingDesktop != nil && *st.PendingDesktop == target {
 		st.ClearPending()
 	}
