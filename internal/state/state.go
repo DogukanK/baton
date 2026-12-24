@@ -87,6 +87,9 @@ type LoginCheck struct {
 	At        time.Time  `json:"at"`                  // when the switch was done
 	LogFrom   int64      `json:"logFrom"`             // the log ended here then
 	SignedOut bool       `json:"signedOut,omitempty"` // it doesn't: Desktop came up at its login page
+	// Chats are the ones a limit stopped that go on once Desktop has come up, each with when it was stopped
+	Chats   map[string]time.Time `json:"chats,omitempty"`
+	ChatsAt time.Time            `json:"chatsAt"` // when baton last entered them in Desktop's list
 }
 
 type State struct {
@@ -122,9 +125,7 @@ type State struct {
 	// Resumed: Claude Code session id -> the LastSwitch `baton hook --resume` woke it for, so it wakes once per switch
 	Resumed map[string]time.Time `json:"resumed,omitempty"`
 	// WentOn: a chat in Desktop's Code tab -> the limit's stop after which baton had it go on, so it does once per stop
-	WentOn    map[string]time.Time `json:"wentOn,omitempty"`
-	GoingOn   []string             `json:"goingOn,omitempty"` // the chats that go on after the last Desktop switch
-	GoingOnAt time.Time            `json:"goingOnAt"`         // when baton last entered them in Desktop's list
+	WentOn map[string]time.Time `json:"wentOn,omitempty"`
 }
 
 type Settings struct {

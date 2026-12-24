@@ -31,7 +31,7 @@ var (
 // the live token: that would rotate the refresh token Claude Code itself holds.
 // Desktop may be running: its login is saved as it is now, and the next switch re-saves it after a clean quit.
 func (a *App) Add(ctx context.Context) (state.Account, error) {
-	a.checkLogin()
+	a.checkLogin(false)
 	live, interrupted, err := a.settleLogin()
 	if interrupted != nil && !errors.Is(interrupted, codeauth.ErrSwapInterrupted) {
 		return state.Account{}, interrupted

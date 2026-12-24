@@ -228,7 +228,7 @@ func (a *App) Tick(ctx context.Context) error {
 	a.learnLogin(ctx, false)
 	a.followLive()
 	a.followDesktop()
-	a.checkLogin()
+	a.checkLogin(false)
 	if err := a.keepGoingOn(); err != nil {
 		a.logf("keep the stopped chats for Claude Desktop: %v", err)
 	}

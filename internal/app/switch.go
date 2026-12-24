@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -409,18 +410,22 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 			return wait("can't tell if Claude Desktop is running", err)
 		}
 		var shareErr error
+		var check *state.LoginCheck
 		if !running { // sessions can only be shared while Desktop is quit
-			a.checkLogin()
+			a.checkLogin(true)
 			accts, err := a.Store.Accounts()
 			if err != nil {
 				return false, "", err
 			}
-			shareErr = errors.Join(a.shareSessions(accts), a.goOn(st.ActiveDesktop, target, false))
+			shareErr = a.shareSessions(accts)
+			chats, err := a.goOn(st.ActiveDesktop, target, nil)
+			shareErr = errors.Join(shareErr, err)
+			check = newLoginCheck(target, chats)
 		}
 		err = a.updateState(func(s *state.State) {
 			s.ActiveDesktop, s.DesktopBackoffUntil = &target, time.Time{}
-			if !running {
-				s.LoginCheck = newLoginCheck(target)
+			if check != nil {
+				s.LoginCheck = check
 			}
 			if s.PendingDesktop != nil && *s.PendingDesktop == target {
 				s.ClearPending()
@@ -585,7 +590,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		}
 	}
 
-	a.checkLogin() // Desktop's last word on the login it had, which is saved now
+	a.checkLogin(true) // Desktop's last word on the login it had, which is saved now
 	// Save the outgoing login under the account Desktop is really signed in to (adopting it if baton knows it).
 	prev := st.ActiveDesktop
 	cur, err := desktop.CurrentAccountUUID()
@@ -630,7 +635,11 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 
 	// Saved before the first file changes, so a crash is covered too, with the account Desktop is leaving. From here on
 	// a switch back stays pending instead of taking this one away.
-	still, err := a.ifPending(target, func(s *state.State) { s.DesktopHalfRestored, s.ActiveDesktop = true, prev })
+	works := false
+	still, err := a.ifPending(target, func(s *state.State) {
+		works = saved && !s.DesktopSignedOut(cur)
+		s.DesktopHalfRestored, s.ActiveDesktop, s.LoginCheck = true, prev, nil
+	})
 	if err != nil {
 		return abort("couldn't save baton's state", err)
 	}
@@ -649,9 +658,10 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		}
 	}
 
-	shareErr := errors.Join(a.shareSessions(accts), a.goOn(prev, target, false))
+	shareErr := a.shareSessions(accts)
+	chats, goErr := a.goOn(prev, target, nil)
 	half = false
-	err = errors.Join(shareErr, a.commitDesktop(target, cur, saved), relaunch())
+	err = errors.Join(shareErr, goErr, a.commitDesktop(target, cur, works, chats), relaunch())
 	if prev != nil && *prev != target && desktop.HasSnapshot(prev.AccountUUID) {
 		a.OfferHandoff(*prev)
 	}
@@ -672,19 +682,21 @@ func savedDesktop(accts []state.Account, k state.AccountKey) bool {
 // loginCheckFor is how long checkLogin waits for Desktop, which may be closed all the while.
 const loginCheckFor = 24 * time.Hour
 
-func newLoginCheck(to state.AccountKey) *state.LoginCheck {
-	return &state.LoginCheck{To: to, At: time.Now(), LogFrom: desktop.LogEnd()}
+func newLoginCheck(to state.AccountKey, chats map[string]time.Time) *state.LoginCheck {
+	now := time.Now()
+	return &state.LoginCheck{To: to, At: now, LogFrom: desktop.LogEnd(), Chats: chats, ChatsAt: now}
 }
 
 // checkLogin finds out whether the login a switch gave Desktop works. When Desktop came up at its login page instead, it
-// tells the user, and no automatic switch goes to that account until a new login has been saved.
-func (a *App) checkLogin() {
-	if err := a.readLoginCheck(); err != nil {
+// tells the user, unless Desktop is leaving that page right now. No automatic switch goes to that account then until a
+// new login has been saved.
+func (a *App) checkLogin(leaving bool) {
+	if err := a.readLoginCheck(leaving); err != nil {
 		a.logf("check Claude Desktop's login: %v", err)
 	}
 }
 
-func (a *App) readLoginCheck() error {
+func (a *App) readLoginCheck(leaving bool) error {
 	st, err := a.Store.State()
 	if err != nil || st.LoginCheck == nil {
 		return err
@@ -707,14 +719,20 @@ func (a *App) readLoginCheck() error {
 		return err
 	}
 	if !in.Page {
-		switch in.Account {
-		case c.To.AccountUUID:
-		case "":
+		if in.Account == "" {
 			a.logf("Claude Desktop's log doesn't say whether the login of account %s works", c.To.AccountUUID)
-		default: // the user signed in to another account, at the login page or after signing out: this login is over
+		}
+		if in.Account != "" && in.Account != c.To.AccountUUID {
+			// The user signed in to another account, at the login page or after signing out: this login is over.
 			if err := a.markDesktop(c.To.AccountUUID, false); err != nil {
 				return err
 			}
+		} else { // the chats of that switch have had their turn
+			if st.WentOn == nil {
+				st.WentOn = map[string]time.Time{}
+			}
+			maps.DeleteFunc(st.WentOn, func(_ string, at time.Time) bool { return time.Since(at) >= goOnSpan })
+			maps.Copy(st.WentOn, st.LoginCheck.Chats)
 		}
 		st.LoginCheck = nil
 		return a.Store.SaveState(st)
@@ -727,7 +745,9 @@ func (a *App) readLoginCheck() error {
 	if err := a.Store.SaveState(st); err != nil {
 		return err
 	}
-	a.notify("Claude Desktop came up at its login page. Sign in to " + a.displayName(c.To) + " there once: from then on baton switches it by itself.")
+	if !leaving {
+		a.notify("Claude Desktop came up at its login page. Sign in to " + a.displayName(c.To) + " there once: from then on baton switches it by itself.")
+	}
 	return nil
 }
 
@@ -817,19 +837,19 @@ const (
 // moved to another account. With auto-continue that is at once, and every chat the new account has room for, but only
 // once for each stop: the user may have unticked it then, and Desktop forgets that. Without it, or without room, it is
 // the chats Desktop would have gone on with anyway, each at its own reset. Desktop must be quit. from is nil when baton
-// doesn't know where Desktop was. again is for keepGoingOn: only the chats of the last switch, once there is room.
-func (a *App) goOn(from *state.AccountKey, to state.AccountKey, again bool) error {
+// doesn't know where Desktop was. only, if not nil, are the stops goOn may take up. It returns those it did.
+func (a *App) goOn(from *state.AccountKey, to state.AccountKey, only map[string]time.Time) (map[string]time.Time, error) {
 	set, err := a.Store.Settings()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	st, err := a.Store.State()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	us, err := a.Store.Usage()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	now := time.Now()
 	var at time.Time
@@ -838,14 +858,12 @@ func (a *App) goOn(from *state.AccountKey, to state.AccountKey, again bool) erro
 		at = now
 		also, err = sessions.Stopped(paths.DesktopDir(), paths.ClaudeHome(), to, now.Add(-goOnSpan))
 		also = slices.DeleteFunc(also, func(c sessions.StoppedChat) bool {
-			went := st.WentOn[c.ID].Equal(c.Limit.At)
-			if again {
-				went = !slices.Contains(st.GoingOn, c.ID)
+			skip := st.WentOn[c.ID].Equal(c.Limit.At)
+			if only != nil {
+				skip = !only[c.ID].Equal(c.Limit.At)
 			}
-			return went || !engine.HasRoom(us[to], c.Limit.Model, now)
+			return skip || !engine.HasRoom(us[to], c.Limit.Model, now)
 		})
-	} else if again {
-		return nil
 	}
 	if from == nil {
 		from = &state.AccountKey{}
@@ -855,33 +873,31 @@ func (a *App) goOn(from *state.AccountKey, to state.AccountKey, again bool) erro
 	if len(ids) > 0 {
 		a.logf("%d chats that a limit stopped go on by themselves under account %s", len(ids), to.AccountUUID)
 	}
-	return errors.Join(err, gerr, a.updateState(func(s *state.State) {
-		went := map[string]time.Time{}
-		for id, at := range s.WentOn {
-			if now.Sub(at) < goOnSpan {
-				went[id] = at
-			}
+	chats := map[string]time.Time{}
+	for _, c := range also {
+		if slices.Contains(ids, c.ID) {
+			chats[c.ID] = c.Limit.At
 		}
-		for _, c := range also {
-			if slices.Contains(ids, c.ID) {
-				went[c.ID] = c.Limit.At
-			}
-		}
-		s.WentOn, s.GoingOn, s.GoingOnAt = went, ids, now
-	}))
+	}
+	return chats, errors.Join(err, gerr)
 }
 
-// keepGoingOn enters the chats of the last switch anew while Desktop has stayed closed since: it drops the ones that
+// keepGoingOn enters the chats of the last switch anew every few hours while Desktop stays closed: it drops those that
 // should have gone on 6 hours ago.
 func (a *App) keepGoingOn() error {
-	due := func() (to *state.AccountKey, err error) {
+	due := func() (*state.LoginCheck, error) {
 		st, err := a.Store.State()
-		if err != nil || len(st.GoingOn) == 0 || time.Since(st.GoingOnAt) < goOnAgain || st.LoginCheck == nil { // no LoginCheck: it has been open
+		c := st.LoginCheck // none: Desktop has been open
+		if err != nil || c == nil || len(c.Chats) == 0 || st.DesktopDisabled || ahead(c.ChatsAt.Add(goOnAgain), time.Now(), goOnAgain) {
 			return nil, err
 		}
-		return st.ActiveDesktop, nil
+		us, err := a.Store.Usage()
+		if err != nil || !engine.HasRoom(us[c.To], "", time.Now()) {
+			return nil, err
+		}
+		return c, nil
 	}
-	if to, err := due(); to == nil {
+	if c, err := due(); c == nil {
 		return err
 	}
 	unlock, ok, err := a.Store.TryLock("desktop.lock")
@@ -889,14 +905,19 @@ func (a *App) keepGoingOn() error {
 		return err
 	}
 	defer unlock()
-	to, err := due() // again: Desktop may have been switched just now
-	if to == nil {
+	c, err := due() // again: Desktop may have been switched just now
+	if c == nil {
 		return err
 	}
 	if running, err := a.Desktop.Running(); err != nil || running {
 		return err
 	}
-	return a.goOn(nil, *to, true)
+	_, err = a.goOn(nil, c.To, c.Chats)
+	return errors.Join(err, a.updateState(func(s *state.State) {
+		if s.LoginCheck != nil {
+			s.LoginCheck.ChatsAt = time.Now()
+		}
+	}))
 }
 
 // nothingToSwitch answers TryDesktop when nothing is pending or Desktop switching is paused. A Desktop baton quit
@@ -1000,9 +1021,9 @@ func pruneBackups(now time.Time) error {
 	return errors.Join(errs...)
 }
 
-// commitDesktop records Desktop on target and, when a login was just saved, that its account has one. Whether the new one
-// works shows once Desktop runs: see checkLogin.
-func (a *App) commitDesktop(target state.AccountKey, savedUUID string, saved bool) error {
+// commitDesktop records Desktop on target, with the chats that go on there. works is whether the login just saved for the
+// account savedUUID does. Whether the new one works shows once Desktop runs: see checkLogin.
+func (a *App) commitDesktop(target state.AccountKey, savedUUID string, works bool, chats map[string]time.Time) error {
 	unlock, err := a.Store.Lock()
 	if err != nil {
 		return err
@@ -1012,14 +1033,14 @@ func (a *App) commitDesktop(target state.AccountKey, savedUUID string, saved boo
 	if err != nil {
 		return err
 	}
-	if saved && !st.DesktopSignedOut(savedUUID) {
+	if works {
 		if err := a.markDesktop(savedUUID, true); err != nil {
 			return err
 		}
 	}
 	a.logf("switched Claude Desktop to %s", target.AccountUUID)
 	st.ActiveDesktop, st.DesktopBackoffUntil, st.DesktopHalfRestored = &target, time.Time{}, false
-	st.LoginCheck = newLoginCheck(target)
+	st.LoginCheck = newLoginCheck(target, chats)
 	if st.PendingDesktop != nil && *st.PendingDesktop == target {
 		st.ClearPending()
 	}

@@ -821,6 +821,8 @@ func TestDesktopAdoptsManagedHandLogin(t *testing.T) {
 	e.pendingB(t)
 	e.desktopLogin(t, acctB)
 	os.WriteFile(filepath.Join(paths.DesktopDir(), "Cookies"), []byte("cookies-hand"), 0o600)
+	check := state.LoginCheck{To: keyA, At: time.Now()} // the next tick's business
+	e.a.updateState(func(s *state.State) { s.LoginCheck = &check })
 	switched, _, err := e.a.TryDesktop(context.Background(), false)
 	if err != nil || switched || e.dt.quits != 0 {
 		t.Fatalf("TryDesktop = %v %v, quits %d", switched, err, e.dt.quits)
@@ -831,7 +833,7 @@ func TestDesktopAdoptsManagedHandLogin(t *testing.T) {
 	if got := readFile(t, filepath.Join(paths.DesktopDir(), "Cookies")); got != "cookies-hand" {
 		t.Fatalf("live Cookies = %q", got)
 	}
-	if st := e.state(t); *st.ActiveDesktop != keyB || st.PendingDesktop != nil || st.LoginCheck != nil {
+	if st := e.state(t); *st.ActiveDesktop != keyB || st.PendingDesktop != nil || st.LoginCheck == nil || st.LoginCheck.To != keyA {
 		t.Fatalf("state = %+v", st)
 	}
 }
@@ -1783,9 +1785,10 @@ func TestSwitchChecksThatTheLoginHeld(t *testing.T) {
 	}
 	e = start()
 	desktopLogs(t, desktopStarts, atLoginPage)
+	e.notes = nil
 	backToA(e)
-	if e.hasDesktop(t, keyB) {
-		t.Fatal("left the login page at once: the login that doesn't work counts as saved")
+	if e.hasDesktop(t, keyB) || slices.Contains(e.notes, told) { // that page is gone
+		t.Fatalf("left the login page at once: B's login counts as saved: %v, notes %q", e.hasDesktop(t, keyB), e.notes)
 	}
 
 	e = start() // they signed in to another account there
@@ -1809,6 +1812,22 @@ func TestSwitchChecksThatTheLoginHeld(t *testing.T) {
 		if n := e.says(t, desktopStarts, signedIn(keyA)); len(n) != 0 || e.hasDesktop(t, keyB) != (said == nil) || e.state(t).LoginCheck != nil {
 			t.Fatalf("Desktop had said %q: B's login counts as working: %v, notes %q, state %+v", said, e.hasDesktop(t, keyB), n, e.state(t).LoginCheck)
 		}
+	}
+
+	e = start() // putting A's login back fails, and the user signs in to A by hand
+	e.dt.running = false
+	p := filepath.Join(paths.Home(), "desktop", acctA, "IndexedDB")
+	os.Mkdir(p, 0)
+	defer os.Chmod(p, 0o700)
+	if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+		t.Fatal(err)
+	}
+	if switched, _, err := e.a.TryDesktop(context.Background(), false); switched || err == nil || !e.state(t).DesktopHalfRestored {
+		t.Fatalf("the restore should fail: %v %v", switched, err)
+	}
+	e.desktopLogin(t, acctA)
+	if n := e.says(t, desktopStarts, atLoginPage, leftSignIn, signedIn(keyA)); slices.Contains(n, told) || !e.hasDesktop(t, keyB) {
+		t.Fatalf("B's login counts as dead: notes %q", n)
 	}
 
 	e = start() // a Desktop that doesn't say: baton stops asking after a day

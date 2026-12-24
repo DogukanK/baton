@@ -350,3 +350,13 @@ func TestGoOnLeavesChatsOpenInATerminal(t *testing.T) {
 		t.Errorf("%v, main list: %s", ids, got)
 	}
 }
+
+// Nothing goes on when Desktop's list can't be written.
+func TestGoOnTellsWhenItCannotWrite(t *testing.T) {
+	desk := lists(t, `{"windows":{}}`, `{}`)
+	os.Chmod(desk, 0o500)
+	defer os.Chmod(desk, 0o700)
+	if ids, err := GoOn(desk, ka, kb, []StoppedChat{stopped("z", time.Hour)}, nil, goNow, goNow); len(ids) != 0 || err == nil {
+		t.Fatalf("%v %v", ids, err)
+	}
+}

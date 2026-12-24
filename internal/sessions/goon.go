@@ -192,7 +192,10 @@ func GoOn(desktopDir string, from, to state.AccountKey, also []StoppedChat, live
 		prefs.set("preferences", preferences.raw())
 		err = errors.Join(err, prefs.write(filepath.Join(desktopDir, prefsFile), "  "))
 	}
-	return slices.Sorted(maps.Keys(going)), err
+	if err != nil {
+		return nil, err
+	}
+	return slices.Sorted(maps.Keys(going)), nil
 }
 
 // moveTo enters the chats in going under mine, as entry with their reset (at, if set) and attempt, and takes them out of
