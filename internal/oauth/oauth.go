@@ -47,8 +47,9 @@ type RateLimitedError struct{ RetryAfter time.Duration }
 
 func (RateLimitedError) Error() string { return "HTTP 429" }
 
-// maxRetryAfter caps a Retry-After wait, so a huge or bogus value can't silence an account for hours.
-const maxRetryAfter = 30 * time.Minute
+// maxRetryAfter caps a Retry-After wait, so a bogus value can't silence an account for a day. The usage endpoint's own
+// block lasts about an hour, and asking during it gets nothing.
+const maxRetryAfter = 2 * time.Hour
 
 // retryAfter parses a Retry-After value: delay seconds or an HTTP-date, capped at maxRetryAfter.
 func retryAfter(v string, now time.Time) time.Duration {

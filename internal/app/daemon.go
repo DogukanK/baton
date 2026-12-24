@@ -30,9 +30,9 @@ const (
 	unhealthyAfter  = 3
 	logCap          = 1 << 20
 
-	usageEvery   = 3 * time.Minute // per account, whatever the tick
-	hotEvery     = time.Minute     // the active Code account while its last reading is at or over hotPct
-	hotPct       = 80
+	// Per account, whatever the tick, also close to the limit: the endpoint answers about 28 requests an hour and then
+	// none for an hour (measured by claude-swap), which would leave baton blind just when it counts.
+	usageEvery   = 3 * time.Minute
 	tickSlack    = 10 * time.Second // the tick's jitter: a 60 s interval must not skip a 50 s tick
 	backoffFirst = 2 * time.Minute  // HTTP 429 without Retry-After: doubles up to backoffMax
 	backoffMax   = 30 * time.Minute
@@ -251,7 +251,7 @@ func (a *App) Tick(ctx context.Context) error {
 		if (x.Disabled && !active && !leaving) || !x.HasCode {
 			continue
 		}
-		if !a.due(x.Key, us[x.Key], active, now) {
+		if !a.due(x.Key, us[x.Key], now) {
 			if err := a.saveUnsaved(x.Key); err != nil { // a rotated token must not wait for the next fetch
 				a.logf("account %s: %v", x.Key.AccountUUID, err)
 			}
@@ -563,7 +563,7 @@ func (a *App) clock() time.Time {
 
 // due reports whether k's usage should be fetched now. Before the first attempt (daemon start) the stored
 // reading's age counts, so restarts don't fetch fresh readings again.
-func (a *App) due(k state.AccountKey, u state.Usage, active bool, now time.Time) bool {
+func (a *App) due(k state.AccountKey, u state.Usage, now time.Time) bool {
 	a.mu.Lock()
 	f, ok := a.fetch[k]
 	a.mu.Unlock()
@@ -573,11 +573,7 @@ func (a *App) due(k state.AccountKey, u state.Usage, active bool, now time.Time)
 	if now.Before(f.at) { // the clock moved back: these times say nothing any more
 		return true
 	}
-	every := usageEvery
-	if active && ((u.FiveHour != nil && u.FiveHour.Pct >= hotPct) || (u.SevenDay != nil && u.SevenDay.Pct >= hotPct)) {
-		every = hotEvery
-	}
-	return !now.Before(f.until) && now.Sub(f.at) >= every-tickSlack
+	return !now.Before(f.until) && now.Sub(f.at) >= usageEvery-tickSlack
 }
 
 // schedule records each usage attempt. A 429 waits Retry-After, or else a backoff of 2 min doubling to 30 min;

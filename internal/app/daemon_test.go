@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -871,15 +872,68 @@ func TestTickFetchesEachAccountEvery3Minutes(t *testing.T) {
 	}
 }
 
-func TestTickFetchesHotActiveEveryTick(t *testing.T) {
-	e := newSwitchEnv(t)
-	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 85, "at-B": 10}}
-	api.serve(t, e)
-	for i, d := range []time.Duration{0, 50 * time.Second, 110 * time.Second} { // the tick's shortest gap is 50 s
-		e.tickAt(t, d)
-		if a, b := api.count("at-"+acctA), api.count("at-B"); a != i+1 || b != 1 {
-			t.Fatalf("at %v: A fetched %d (want %d), B %d (want 1)", d, a, i+1, b)
-		}
+// The endpoint answers about 28 requests an hour per account and then none for an hour (measured by claude-swap). Asking
+// more often near the limit spent that before the limit came: baton switched long after it, or not at all.
+func TestPollingStaysWithinTheServersBudget(t *testing.T) {
+	for name, c := range map[string]struct {
+		pct    func(minute float64) float64
+		stays  bool
+		before float64 // the switch must come before this
+	}{
+		"climbs half a point a minute":    {pct: func(m float64) float64 { return 60 + m/2 }, before: 97},
+		"climbs a quarter point a minute": {pct: func(m float64) float64 { return 75 + m/4 }, before: 96},
+		"climbs a point and a half":       {pct: func(m float64) float64 { return 10 + m*1.5 }, before: 100},
+		"rests at 88%":                    {pct: func(float64) float64 { return 88 }, stays: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newSwitchEnv(t)
+			day := time.Now().Add(24 * time.Hour)
+			e.login(t, acctA, orgA, day)
+			e.kc.Set("baton", acctB+":"+orgB+":code", []byte(credsJSON("B", day)))
+			e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{})
+			e.autoSwitch(t)
+			var mu sync.Mutex
+			var minute, refused int
+			asked, until := map[string][]int{}, map[string]int{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+				asked[tok] = slices.DeleteFunc(asked[tok], func(at int) bool { return minute-at >= 60 })
+				if len(asked[tok]) >= 28 && minute >= until[tok] {
+					until[tok] = minute + 60
+				}
+				if minute < until[tok] {
+					refused++
+					w.Header().Set("Retry-After", strconv.Itoa(60*(until[tok]-minute)))
+					w.WriteHeader(429)
+					return
+				}
+				asked[tok] = append(asked[tok], minute)
+				pct := 10.0
+				if tok == "at-"+acctA {
+					pct = min(c.pct(float64(minute)), 100)
+				}
+				fmt.Fprintf(w, `{"five_hour":{"utilization":%g,"resets_at":%q},"seven_day":null}`, pct, day.Format(time.RFC3339))
+			}))
+			t.Cleanup(srv.Close)
+			e.a.Client.HTTP, e.a.Client.APIBase = srv.Client(), srv.URL
+			for m := range 180 {
+				mu.Lock()
+				minute = m
+				mu.Unlock()
+				e.tickAt(t, time.Duration(m)*time.Minute)
+				if *e.state(t).ActiveCode == keyB {
+					if now := c.pct(float64(m)); c.stays || now >= c.before {
+						t.Errorf("switched at %v%%, want before %v%%", now, c.before)
+					}
+					break
+				}
+			}
+			if refused != 0 || !c.stays && *e.state(t).ActiveCode != keyB {
+				t.Errorf("%d refusals, Claude Code on %v", refused, *e.state(t).ActiveCode)
+			}
+		})
 	}
 }
 
