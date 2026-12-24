@@ -738,12 +738,16 @@ func (a *App) markDesktop(uuid string, has bool) error {
 	if err != nil {
 		return err
 	}
+	setDesktop(accts, uuid, has)
+	return a.Store.SaveAccounts(accts)
+}
+
+func setDesktop(accts []state.Account, uuid string, has bool) {
 	for i := range accts {
 		if accts[i].Key.AccountUUID == uuid {
 			accts[i].HasDesktop = has
 		}
 	}
-	return a.Store.SaveAccounts(accts)
 }
 
 // quitLate reports whether Desktop, which didn't quit in time when a switch asked it to, has quit since.

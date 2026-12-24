@@ -113,18 +113,19 @@ func (a *App) Add(ctx context.Context) (state.Account, error) {
 		}
 	}
 	if idx < 0 {
-		has := desktop.HasSnapshot(uuid)
-		if i := slices.IndexFunc(accts, func(x state.Account) bool { return x.Key.AccountUUID == uuid }); i >= 0 {
-			has = accts[i].HasDesktop // Desktop's login is per account: another organization has the same one, working or not
-		}
+		// Desktop's login is per account: another organization has the same one, working or not.
+		others := slices.DeleteFunc(slices.Clone(accts), func(x state.Account) bool { return x.Key.AccountUUID != uuid })
+		has := slices.ContainsFunc(others, func(x state.Account) bool { return x.HasDesktop }) || len(others) == 0 && desktop.HasSnapshot(uuid)
 		accts = append(accts, state.Account{Slot: maxSlot + 1, Key: live.Key, HasDesktop: has})
 		idx = len(accts) - 1
 	}
 	acct := &accts[idx]
 	acct.Email, acct.OrgName, acct.OAuthAccount = email, orgName, live.OAuthAccount
 	acct.HasCode = true
-	acct.Unhealthy, acct.RefreshFailures = false, 0                             // the profile request just showed the login works
-	acct.HasDesktop = acct.HasDesktop || captured && !st.DesktopSignedOut(uuid) // a snapshot alone may hold a login that stopped working
+	acct.Unhealthy, acct.RefreshFailures = false, 0 // the profile request just showed the login works
+	if captured && !st.DesktopSignedOut(uuid) {     // a snapshot alone may hold a login that stopped working
+		setDesktop(accts, uuid, true)
+	}
 	if err := a.Store.SaveAccounts(accts); err != nil {
 		return state.Account{}, err
 	}

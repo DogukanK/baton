@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DogukanK/baton/internal/desktop"
 	"github.com/DogukanK/baton/internal/keychain"
 	"github.com/DogukanK/baton/internal/oauth"
 	"github.com/DogukanK/baton/internal/paths"
@@ -194,6 +195,20 @@ func TestAddAgainKeepsADeadDesktopLogin(t *testing.T) {
 	}
 }
 
+// The list of accounts was lost, the saved logins were not.
+func TestAddFindsASavedDesktopLogin(t *testing.T) {
+	e := newEnv(t)
+	e.desktopLogin(t, acctB)
+	if err := desktop.Save(acctB); err != nil {
+		t.Fatal(err)
+	}
+	e.desktopLogin(t, acctA)
+	e.login(t, acctB, orgB, hour())
+	if acct, err := e.a.Add(context.Background()); err != nil || !acct.HasDesktop {
+		t.Fatalf("%+v %v", acct, err)
+	}
+}
+
 // Desktop's login is per account, so another organization of it comes with the same one, working or not.
 func TestAddAnotherOrgKeepsADeadDesktopLogin(t *testing.T) {
 	for _, works := range []bool{true, false} {
@@ -210,6 +225,21 @@ func TestAddAnotherOrgKeepsADeadDesktopLogin(t *testing.T) {
 		e.kc.Set("Claude Code-credentials", "tester", []byte(`{"claudeAiOauth":`+credsJSON("b2", hour())+`}`)) // each organization has its own token
 		if acct, err := e.a.Add(context.Background()); err != nil || acct.Slot != 2 || acct.HasDesktop != works {
 			t.Errorf("works %v: %+v %v", works, acct, err)
+		}
+
+		e.desktopLogin(t, acctB) // Desktop is signed in to it again
+		e.a.Add(context.Background())
+		if accts, _ := e.a.Store.Accounts(); len(accts) != 2 || !accts[0].HasDesktop || !accts[1].HasDesktop {
+			t.Errorf("signed in again: %+v", accts)
+		}
+		accts, _ = e.a.Store.Accounts()
+		accts[0].HasDesktop = false // as an older baton left it
+		e.a.Store.SaveAccounts(accts)
+		e.desktopLogin(t, acctA)
+		e.login(t, acctB, "org-b3", hour())
+		e.kc.Set("Claude Code-credentials", "tester", []byte(`{"claudeAiOauth":`+credsJSON("b3", hour())+`}`))
+		if acct, err := e.a.Add(context.Background()); err != nil || acct.Slot != 3 || !acct.HasDesktop {
+			t.Errorf("a third organization: %+v %v", acct, err)
 		}
 	}
 }
