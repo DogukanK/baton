@@ -791,22 +791,17 @@ func (a *App) goOn(from *state.AccountKey, to state.AccountKey) error {
 	}
 	now := time.Now()
 	var at time.Time
-	var also []string
+	var also []sessions.StoppedChat
 	if set.AutoContinue && engine.HasRoom(us[to], "", now) {
 		at = now
-		live, _ := sessions.Live(paths.ClaudeHome(), sessions.PidAlive) // unreadable: no chat counts as open in a terminal
-		chats, serr := sessions.Stopped(paths.DesktopDir(), paths.ClaudeHome(), to, live, now.Add(-goOnSpan))
-		err = serr
-		for _, c := range chats {
-			if engine.HasRoom(us[to], c.Limit.Model, now) {
-				also = append(also, c.ID)
-			}
-		}
+		also, err = sessions.Stopped(paths.DesktopDir(), paths.ClaudeHome(), to, now.Add(-goOnSpan))
+		also = slices.DeleteFunc(also, func(c sessions.StoppedChat) bool { return !engine.HasRoom(us[to], c.Limit.Model, now) })
 	}
 	if from == nil {
 		from = &state.AccountKey{}
 	}
-	n, gerr := sessions.GoOn(paths.DesktopDir(), *from, to, also, at, now)
+	live, _ := sessions.Live(paths.ClaudeHome(), sessions.PidAlive) // unreadable: no chat counts as open in a terminal
+	n, gerr := sessions.GoOn(paths.DesktopDir(), *from, to, also, live, at, now)
 	if n > 0 {
 		a.logf("%d chats that a limit stopped go on by themselves under account %s", n, to.AccountUUID)
 	}

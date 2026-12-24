@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -100,6 +101,11 @@ func CodeTabOf(s []LiveSession) (t CodeTab) {
 		}
 	}
 	return t
+}
+
+// inTerminal reports whether the session with this id is open outside Desktop.
+func inTerminal(s []LiveSession, id string) bool {
+	return id != "" && slices.ContainsFunc(s, func(x LiveSession) bool { return x.ID == id && x.Entrypoint != desktopEntrypoint })
 }
 
 // InDesktop reports whether the session with this id runs in Claude Desktop's Code tab. The live sessions decide; when

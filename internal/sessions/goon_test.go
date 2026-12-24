@@ -37,7 +37,6 @@ func TestStoppedChats(t *testing.T) {
 	add(2, `{"isArchived":false}`, userLine, fable)
 	add(3, `{"isArchived":true}`, userLine, fiveHour)
 	add(4, `{"isArchived":false}`, userLine, fiveHour, reply)
-	add(5, `{"isArchived":false}`, userLine, fiveHour)                                     // open in a terminal
 	add(6, `{"isArchived":false,"scheduledTaskId":"daily"}`, userLine, fiveHour)           // nobody waits for it: Desktop never goes on with those
 	add(7, `{"isArchived":false}`, userLine, strings.Replace(fiveHour, "-24T", "-22T", 1)) // two days ago; the file was only touched
 	add(8, `{"isArchived":false}`, userLine, fiveHour)
@@ -48,8 +47,7 @@ func TestStoppedChats(t *testing.T) {
 	put(t, desk, kb, "local_12.json", 0, `not json`)
 	put(t, desk, ka, "local_13.json", 0, `{"cliSessionId":"cli-1"}`) // not on this account
 
-	live := []LiveSession{{ID: "cli-5", Entrypoint: "cli"}, {ID: "cli-1", Entrypoint: "claude-desktop"}}
-	got, err := Stopped(desk, claude, kb, live, at.Add(-24*time.Hour))
+	got, err := Stopped(desk, claude, kb, at.Add(-24*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,10 +55,10 @@ func TestStoppedChats(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 
-	if got, err := Stopped(desk, filepath.Join(claude, "none"), kb, nil, at); len(got) != 0 || err != nil {
+	if got, err := Stopped(desk, filepath.Join(claude, "none"), kb, at); len(got) != 0 || err != nil {
 		t.Fatalf("no Claude Code folder: %+v %v", got, err)
 	}
-	if got, err := Stopped(t.TempDir(), claude, kb, nil, at); len(got) != 0 || err != nil {
+	if got, err := Stopped(t.TempDir(), claude, kb, at); len(got) != 0 || err != nil {
 		t.Fatalf("no chats: %+v %v", got, err)
 	}
 }
@@ -85,8 +83,8 @@ func lists(t *testing.T, main, prefs string) string {
 		}
 	}
 	for _, id := range []string{"x", "y", "z", "w"} {
-		put(t, desk, ka, "local_"+id+".json", 1, "")
-		put(t, desk, kb, "local_"+id+".json", 1, "")
+		put(t, desk, ka, "local_"+id+".json", 1, `{"cliSessionId":"cli-`+id+`"}`)
+		put(t, desk, kb, "local_"+id+".json", 1, `{"cliSessionId":"cli-`+id+`"}`)
 	}
 	return desk
 }
@@ -156,7 +154,7 @@ func TestGoOnMovesTheListToTheNewAccount(t *testing.T) {
   },
   "alpha": {}
 }`)
-	n, err := GoOn(desk, ka, kb, nil, goNow, goNow)
+	n, err := GoOn(desk, ka, kb, nil, nil, goNow, goNow)
 	if n != 1 || err != nil {
 		t.Fatal(n, err)
 	}
@@ -213,7 +211,15 @@ func TestGoOnMovesTheListToTheNewAccount(t *testing.T) {
 	}
 }
 
+// stopped is a chat that its weekly limit stopped so long ago.
+func stopped(id string, ago time.Duration) StoppedChat {
+	return StoppedChat{ID: "local_" + id, Limit: Limit{Kind: SevenDay, At: goNow.Add(-ago), Resets: goNow.Add(50 * time.Hour)}}
+}
+
 func TestGoOn(t *testing.T) {
+	x, z := []StoppedChat{stopped("x", time.Hour)}, []StoppedChat{stopped("z", time.Hour)}
+	over := stopped("z", 12*time.Hour)
+	over.Limit.Kind, over.Limit.Resets = FiveHour, goNow.Add(-7*time.Hour)
 	entry := func(id, reset, rest string) string {
 		return `"local_` + id + `":{"resetsAt":` + reset + `,"attempt":0,` + rest + `}`
 	}
@@ -227,36 +233,45 @@ func TestGoOn(t *testing.T) {
 	for _, c := range []struct {
 		name        string
 		main, prefs string
-		also        []string
+		also        []StoppedChat
 		ownReset    bool
 		setup       func(desk string)
 		want        string // what b's main list says after it, "" when neither file may change
 	}{
 		{"each keeps its own reset", main("a/o", entry("x", in2h, armed)), `{}`, nil, true, nil, `{"local_x":{"resetsAt":1798142400,"attempt":0,"optedIn":true,"armed":true}}`},
 		{"only the page kept a list", "", page("a", entry("x", in2h, plain)), nil, false, nil, `{"local_x":{"resetsAt":1798135200,"attempt":0,"optedIn":true,"armed":true}}`},
-		{"a chat Desktop doesn't list", main("a/o", ""), `{}`, []string{"local_z"}, false, nil, `{"local_z":{"resetsAt":1798135200,"attempt":0,"optedIn":true,"armed":true}}`},
-		{"Desktop never kept a list", "", "", []string{"local_z"}, false, nil, `{"local_z":{"resetsAt":1798135200,"attempt":0,"optedIn":true,"armed":true}}`},
-		{"listed and found again", main("a/o", entry("x", in2h, armed)), `{}`, []string{"local_x", "local_z"}, false, nil,
+		{"a chat Desktop doesn't list", main("a/o", ""), `{}`, z, false, nil, `{"local_z":{"resetsAt":1798135200,"attempt":0,"optedIn":true,"armed":true}}`},
+		{"Desktop never kept a list", "", "", z, false, nil, `{"local_z":{"resetsAt":1798135200,"attempt":0,"optedIn":true,"armed":true}}`},
+		{"listed and found again", main("a/o", entry("x", in2h, armed)), `{}`, []StoppedChat{stopped("x", time.Hour), stopped("z", time.Hour)}, false, nil,
 			`{"local_x":{"resetsAt":1798135200,"attempt":0,"optedIn":true,"armed":true},"local_z":{"resetsAt":1798135200,"attempt":0,"optedIn":true,"armed":true}}`},
-		{"an old entry of the new account", main("b/p", entry("z", in2h, `"optedIn":true,"armed":false`)), `{}`, []string{"local_z"}, false, nil,
+		{"an old entry of the new account", main("b/p", entry("z", in2h, `"optedIn":true,"armed":false`)), `{}`, z, false, nil,
 			`{"local_z":{"resetsAt":1798135200,"attempt":0,"optedIn":true,"armed":true}}`},
 
-		{"what is too old for Desktop goes", main("b/p", entry("w", hours, armed)), page("b", entry("w", hours, plain)), []string{"local_z"}, false, nil,
+		{"what is too old for Desktop goes", main("b/p", entry("w", hours, armed)), page("b", entry("w", hours, plain)), z, false, nil,
 			`{"local_z":{"resetsAt":1798135200,"attempt":0,"optedIn":true,"armed":true}}`},
+
+		{"the page's list is the newer one", main("a/o", entry("x", hours, armed)), page("a", entry("x", in2h, plain)), nil, false, nil,
+			`{"local_x":{"resetsAt":1798135200,"attempt":0,"optedIn":true,"armed":true}}`},
+
+		{"unticked at an earlier stop", main("a/o", entry("x", hours, `"optedIn":false,"armed":false`)), `{}`, x, false, nil,
+			`{"local_x":{"resetsAt":1798135200,"attempt":0,"optedIn":true,"armed":true}}`},
 
 		{"nothing waits", main("a/o", ""), `{}`, nil, false, nil, ""},
 		{"Desktop went on with it, the page's list is older", main("a/o", `"local_x":{"resetsAt":`+in2h+`,"attempt":1,"optedIn":true,"armed":false}`), page("a", entry("x", in2h, plain)), nil, false, nil, ""},
-		{"the user unticked it", main("a/o", entry("x", in2h, `"optedIn":false,"armed":false`)), `{}`, []string{"local_x"}, false, nil, ""},
-		{"unticked on the page", "", page("a", entry("x", in2h, `"optedIn":false`)), []string{"local_x"}, false, nil, ""},
+		{"the user unticked it", main("a/o", entry("x", in2h, `"optedIn":false,"armed":false`)), `{}`, x, false, nil, ""},
+		{"unticked so long ago that Desktop drops the entry", main("a/o", entry("x", hours, `"optedIn":false,"armed":false`)), `{}`, []StoppedChat{stopped("x", 12*time.Hour)}, false, nil, ""},
+		{"its limit reset too long ago for Desktop", main("a/o", ""), `{}`, []StoppedChat{over}, false, nil, ""},
+		{"unticked on the page", "", page("a", entry("x", in2h, `"optedIn":false`)), x, false, nil, ""},
 		{"unticked on the new account", `{"windows":{"a/o":{` + entry("x", in2h, armed) + `},"b/p":{` + entry("x", in2h, `"optedIn":false,"armed":false`) + `}}}`, `{}`, nil, false, nil, ""},
-		{"it already went on three times without the user", main("a/o", entry("x", in2h, `"optedIn":true,"armed":true,"personCapped":true`)), `{}`, []string{"local_x"}, false, nil, ""},
-		{"switched off on the account it leaves", `{"choices":{"a":false}}`, `{}`, []string{"local_x"}, false, nil, ""},
-		{"switched off there on the page", "", `{"preferences":{"epitaxyPrefs":{"autoResumeRateLimitOptIn.a":false,"autoResumeRateLimit.a":{` + entry("x", in2h, plain) + `}}}}`, []string{"local_x"}, false, nil, ""},
-		{"switched off on the new account", `{"choices":{"b":false},"windows":{"a/o":{` + entry("x", in2h, armed) + `}}}`, `{}`, []string{"local_z"}, false, nil, ""},
+		{"it already went on three times without the user", main("a/o", entry("x", in2h, `"optedIn":true,"armed":true,"personCapped":true`)), `{}`, x, false, nil, ""},
+		{"switched off on the account it leaves", `{"choices":{"a":false}}`, `{}`, x, false, nil, ""},
+		{"switched off there on the page", "", `{"preferences":{"epitaxyPrefs":{"autoResumeRateLimitOptIn.a":false,"autoResumeRateLimit.a":{` + entry("x", in2h, plain) + `}}}}`, x, false, nil, ""},
+		{"switched off on a third account it waits on", `{"choices":{"c":false},"windows":{"c/q":{` + entry("x", in2h, armed) + `}}}`, `{}`, nil, false, nil, ""},
+		{"switched off on the new account", `{"choices":{"b":false},"windows":{"a/o":{` + entry("x", in2h, armed) + `}}}`, `{}`, z, false, nil, ""},
 		{"too old for Desktop", main("a/o", entry("x", hours, armed)), `{}`, nil, false, nil, ""},
-		{"not on the new account", main("a/o", entry("other", in2h, armed)), `{}`, []string{"local_another"}, false, nil, ""},
+		{"not on the new account", main("a/o", entry("other", in2h, armed)), `{}`, []StoppedChat{stopped("another", time.Hour)}, false, nil, ""},
 		{"odd entries", main("a/o", `"local_x":7,"local_y":{"resetsAt":"soon","attempt":0,"optedIn":true,"armed":true},"local_z":{"resetsAt":`+in2h+`,"attempt":0.5,"optedIn":true,"armed":true}`), `{}`, nil, false, nil, ""},
-		{"the user typed the next message already", main("a/o", entry("x", in2h, armed)), `{}`, []string{"local_x"}, false, func(desk string) {
+		{"the user typed the next message already", main("a/o", entry("x", in2h, armed)), `{}`, x, false, func(desk string) {
 			p := filepath.Join(desk, "claude-code-sessions", "a", "o", "waiting-input")
 			os.MkdirAll(p, 0o700)
 			os.WriteFile(filepath.Join(p, "local_x.json"), []byte(`{}`), 0o600)
@@ -271,7 +286,7 @@ func TestGoOn(t *testing.T) {
 			if c.ownReset {
 				at = time.Time{}
 			}
-			n, err := GoOn(desk, ka, kb, c.also, at, goNow)
+			n, err := GoOn(desk, ka, kb, c.also, nil, at, goNow)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -305,11 +320,28 @@ func TestGoOnLeavesWhatItCannotRead(t *testing.T) {
 	good, bad := `{"windows":{"a/o":{"local_x":{"resetsAt":`+in2h+`,"attempt":0,"optedIn":true,"armed":true}}}}`, `{"windows":{`
 	for _, f := range [][2]string{{good, bad}, {bad, `{}`}, {good, `[]`}} {
 		desk := lists(t, f[0], f[1])
-		if n, err := GoOn(desk, ka, kb, []string{"local_z"}, goNow, goNow); n != 0 || err == nil || strings.Contains(err.Error(), "local_") {
+		if n, err := GoOn(desk, ka, kb, []StoppedChat{stopped("z", time.Hour)}, nil, goNow, goNow); n != 0 || err == nil || strings.Contains(err.Error(), "local_") {
 			t.Errorf("%q: %d %v", f, n, err)
 		}
 		if file(t, desk, mainList) != f[0] || file(t, desk, prefsList) != f[1] {
 			t.Errorf("%q changed", f)
 		}
+	}
+}
+
+// A chat that is open in a terminal is left to the terminal: two of them on one chat would work against each other.
+func TestGoOnLeavesChatsOpenInATerminal(t *testing.T) {
+	list := `{"windows":{"a/o":{"local_x":{"resetsAt":` + in2h + `,"attempt":0,"optedIn":true,"armed":true},"local_y":{"resetsAt":` + in2h + `,"attempt":0,"optedIn":true,"armed":true}}}}`
+	live := []LiveSession{{ID: "cli-x", Entrypoint: "cli"}, {ID: "cli-z", Entrypoint: "cli"}, {ID: "cli-y", Entrypoint: "claude-desktop"}, {Entrypoint: "cli"}}
+	desk := lists(t, list, `{}`)
+	put(t, desk, kb, "local_w.json", 0, `{}`) // names no session: nothing says it is open anywhere
+	n, err := GoOn(desk, ka, kb, []StoppedChat{stopped("z", time.Hour), stopped("w", time.Hour)}, live, goNow, goNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(strings.Fields(file(t, desk, mainList)), "")
+	const e = `{"resetsAt":1798135200,"attempt":0,"optedIn":true,"armed":true}`
+	if want := `"b/p":{"local_w":` + e + `,"local_y":` + e + `}`; n != 2 || !strings.Contains(got, want) {
+		t.Errorf("n = %d, main list: %s", n, got)
 	}
 }

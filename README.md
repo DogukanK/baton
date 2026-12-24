@@ -208,7 +208,7 @@ Off by default. With it on, work that a limit stopped goes on by itself once bat
 baton config autocontinue on
 ```
 
-**Desktop's Code tab** needs nothing else. Desktop keeps a list of chats that wait for a limit to reset, one per account. While Desktop is quit for a switch, baton moves that list to the new account and adds the chats of the last 24 hours that stopped at a weekly or a single model's limit, which Desktop never lists itself. About a minute and a half after Desktop opens it goes on with them, one after another, and shows a countdown that you can stop. It leaves out chats that are finished, archived or answered.
+**Desktop's Code tab** needs nothing else. Desktop keeps a list of chats that wait for a limit to reset, one per account. While Desktop is quit for a switch, baton moves that list to the new account and adds the chats of the last 24 hours that stopped at a weekly or a single model's limit, which Desktop never lists itself. About a minute and a half after Desktop opens it goes on with them, one after another, and shows a countdown that you can stop. It leaves out chats that are finished, archived, answered or unticked, and those you have open in a terminal.
 
 **Terminal sessions** need [Keep open sessions going](#keep-open-sessions-going) as well, and a second hook next to `baton hook`:
 

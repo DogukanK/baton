@@ -88,7 +88,11 @@ func TestStoppedDesktopChatsGoOnAfterTheSwitch(t *testing.T) {
 			desktopChat(t, "week", "seven_day", "weekly", week)
 			desktopChat(t, "fable", "seven_day_overage_included", "Fable", week)
 			desktopChat(t, "done", "", "", own)
-			writeAll(t, map[string]string{filepath.Join(paths.DesktopDir(), continueList): armedOnA("five", own)})
+			desktopChat(t, "terminal", "seven_day", "weekly", week)
+			writeAll(t, map[string]string{
+				filepath.Join(paths.DesktopDir(), continueList):         armedOnA("five", own),
+				filepath.Join(paths.ClaudeHome(), "sessions", "1.json"): fmt.Sprintf(`{"pid":%d,"entrypoint":"cli","status":"idle","sessionId":"cli-terminal"}`, os.Getpid()),
+			})
 			e.pendingB(t)
 			var atLaunch map[string]time.Time
 			e.a.Desktop = &hookDesktop{fakeDesktop: e.dt, atLaunch: func() { atLaunch = goingOn(t, keyB) }}

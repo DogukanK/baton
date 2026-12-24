@@ -23,8 +23,8 @@ type StoppedChat struct {
 }
 
 // Stopped finds the chats in k's Code tab that a usage limit stopped after since and that nobody went on with. It leaves
-// out archived ones, those open in a terminal (live), and those of scheduled tasks, which Desktop never goes on with.
-func Stopped(desktopDir, claudeHome string, k state.AccountKey, live []LiveSession, since time.Time) ([]StoppedChat, error) {
+// out archived ones, and those of scheduled tasks, which Desktop never goes on with.
+func Stopped(desktopDir, claudeHome string, k state.AccountKey, since time.Time) ([]StoppedChat, error) {
 	records, err := readRecords(filepath.Join(desktopDir, "claude-code-sessions", k.AccountUUID, k.OrgUUID))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
@@ -51,8 +51,7 @@ func Stopped(desktopDir, claudeHome string, k state.AccountKey, live []LiveSessi
 			Archived bool   `json:"isArchived"`
 			Task     string `json:"scheduledTaskId"`
 		}
-		if json.Unmarshal(records[name].data, &r) != nil || r.Archived || r.Task != "" ||
-			slices.ContainsFunc(live, func(s LiveSession) bool { return s.ID == r.Session && s.Entrypoint != desktopEntrypoint }) {
+		if json.Unmarshal(records[name].data, &r) != nil || r.Archived || r.Task != "" {
 			continue
 		}
 		var path string
@@ -80,7 +79,7 @@ const (
 	prefsFile  = "claude_desktop_config.json"
 	prefsChats = "autoResumeRateLimit."      // + account: its chats
 	prefsOn    = "autoResumeRateLimitOptIn." // + account: false once the user switched it off
-	listSpan   = 6 * time.Hour               // Desktop drops an entry with a reset further from now than this
+	listSpan   = 6 * time.Hour               // see kept
 )
 
 // waiting is a chat's entry in either list.
@@ -92,19 +91,24 @@ type waiting struct {
 	Capped   bool    `json:"personCapped"` // it went on three times without the user
 }
 
-// parseWaiting reads an entry. ok is false for one that Desktop drops.
-func parseWaiting(raw json.RawMessage, now time.Time) (w waiting, ok bool) {
+// parseWaiting reads an entry. ok is false for one that Desktop can't read.
+func parseWaiting(raw json.RawMessage) (w waiting, ok bool) {
 	err := json.Unmarshal(raw, &w)
-	return w, err == nil && w.OptedIn != nil && w.Attempt != nil && math.Abs(w.ResetsAt-float64(now.Unix())) < listSpan.Seconds()
+	return w, err == nil && w.OptedIn != nil && w.Attempt != nil
+}
+
+// kept reports whether Desktop keeps an entry with this reset at now. It drops those far from now either way.
+func kept(reset float64, now time.Time) bool {
+	return math.Abs(reset-float64(now.Unix())) < listSpan.Seconds()
 }
 
 // GoOn makes the chats that a usage limit stopped go on by themselves under account to, which Desktop changes to: those
 // that wait for their reset on another account, and also. at is when; the zero time leaves each its own reset and also
-// out. A chat stays as it is when the user unticked it, or has typed the next message already (Desktop keeps that with
-// the account it was typed on). also counts for nothing when the user switched all this off on account from. Desktop
-// looks at each chat once more before it sends anything. n is how many go on.
+// out. A chat stays as it is when the user unticked it after that stop, has it open in a terminal (live), or has typed
+// the next message already (Desktop keeps that with the account it was typed on). So does one on an account where the
+// user switched all this off. Desktop looks at each chat once more before it sends anything. n is how many go on.
 // Call only while Desktop is quit.
-func GoOn(desktopDir string, from, to state.AccountKey, also []string, at, now time.Time) (n int, err error) {
+func GoOn(desktopDir string, from, to state.AccountKey, also []StoppedChat, live []LiveSession, at, now time.Time) (n int, err error) {
 	list, _, err := readObject(filepath.Join(desktopDir, listFile))
 	if err != nil { // without knowing what the user unticked, nothing may start
 		return 0, err
@@ -122,19 +126,24 @@ func GoOn(desktopDir string, from, to state.AccountKey, also []string, at, now t
 		return 0, nil
 	}
 
-	going, held := map[string]waiting{}, map[string]bool{}
+	going := map[string]waiting{}
+	refused := map[string]float64{} // unticked, or Desktop gave up on it: the last reset that was about
 	mine, listed := to.AccountUUID+"/"+to.OrgUUID, map[string]bool{}
-	look := func(id string, w waiting, armed bool) {
-		if held[id] = held[id] || !*w.OptedIn || w.Capped; armed && !held[id] {
+	look := func(id string, w waiting, moves bool) {
+		switch {
+		case !*w.OptedIn || w.Capped:
+			refused[id] = max(refused[id], w.ResetsAt)
+		case moves && kept(w.ResetsAt, now):
 			going[id] = w
 		}
 	}
 	for _, k := range windows.keys {
 		chats := windows.child(k)
+		account, _, _ := strings.Cut(k, "/")
 		for _, id := range chats.keys {
-			if w, ok := parseWaiting(chats.vals[id], now); ok {
-				listed[id] = true
-				look(id, w, w.Armed && k != mine)
+			if w, ok := parseWaiting(chats.vals[id]); ok {
+				listed[id] = listed[id] || kept(w.ResetsAt, now)
+				look(id, w, w.Armed && k != mine && !off(account))
 			}
 		}
 	}
@@ -145,26 +154,31 @@ func GoOn(desktopDir string, from, to state.AccountKey, also []string, at, now t
 		}
 		chats := page.child(k)
 		for _, id := range chats.keys {
-			if w, ok := parseWaiting(chats.vals[id], now); ok && !listed[id] { // Desktop doesn't keep both up to date
+			if w, ok := parseWaiting(chats.vals[id]); ok && !listed[id] { // Desktop doesn't keep both up to date
 				look(id, w, account != to.AccountUUID && !off(account))
 			}
 		}
 	}
+	maps.DeleteFunc(going, func(id string, _ waiting) bool { return kept(refused[id], now) })
 	if !at.IsZero() && !off(from.AccountUUID) {
-		for _, id := range also {
-			if _, ok := going[id]; !ok {
-				going[id] = waiting{Attempt: new(int)}
+		for _, c := range also {
+			_, ok := going[c.ID]
+			if ok || refused[c.ID] >= float64(c.Limit.At.Unix()) || !c.Limit.Resets.IsZero() && now.Sub(c.Limit.Resets) >= listSpan {
+				continue // with room again for that long, Desktop would have let it go too
 			}
+			going[c.ID] = waiting{Attempt: new(int)}
 		}
 	}
 	chats := os.DirFS(filepath.Join(desktopDir, "claude-code-sessions"))
-	for id := range going {
-		_, err := fs.Stat(chats, mine+"/"+id+".json")
-		typed, _ := fs.Glob(chats, "*/*/waiting-input/"+id+".json")
-		if held[id] || err != nil || slices.ContainsFunc(typed, func(p string) bool { return !strings.HasPrefix(p, mine+"/") }) {
-			delete(going, id)
+	maps.DeleteFunc(going, func(id string, _ waiting) bool {
+		var r struct {
+			Session string `json:"cliSessionId"`
 		}
-	}
+		b, err := fs.ReadFile(chats, mine+"/"+id+".json")
+		_ = json.Unmarshal(b, &r) // Desktop passes over a record it can't read
+		typed, _ := fs.Glob(chats, "*/*/waiting-input/"+id+".json")
+		return err != nil || inTerminal(live, r.Session) || slices.ContainsFunc(typed, func(p string) bool { return !strings.HasPrefix(p, mine+"/") })
+	})
 	if len(going) == 0 {
 		return 0, nil
 	}
@@ -199,7 +213,7 @@ func moveTo(lists *object, prefix, mine, entry string, going map[string]waiting,
 	}
 	c := lists.child(mine)
 	for _, id := range slices.Clone(c.keys) {
-		if _, ok := parseWaiting(c.vals[id], now); !ok {
+		if w, ok := parseWaiting(c.vals[id]); !ok || !kept(w.ResetsAt, now) {
 			c.del(id)
 		}
 	}
