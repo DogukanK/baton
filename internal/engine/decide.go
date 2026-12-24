@@ -250,8 +250,8 @@ func TargetLimit(cur state.Usage, set state.Settings, now time.Time) float64 {
 }
 
 // Decide picks a switch target for Claude Code with the strategy in set. An account that is out leaves for any with
-// room, unless it has room again soon (BackSoon). One that is only out of a single model (StoppedModel) leaves just for
-// an account with room for that model.
+// room, unless auto-continue is off and it has room again soon (BackSoon). One that is only out of a single model
+// (StoppedModel) leaves just for an account with room for that model.
 func Decide(now time.Time, st state.State, set state.Settings, accts []state.Account, usage map[state.AccountKey]state.Usage) Decision {
 	if !st.AutoSwitch || st.ActiveCode == nil {
 		return Decision{}
@@ -275,7 +275,8 @@ func Decide(now time.Time, st state.State, set state.Settings, accts []state.Acc
 	if !out {
 		return Decision{Switch: true, Target: target, Reason: "active account stopped at its " + model + " limit"}
 	}
-	if at := BackSoon(cur, set.ThresholdPct, now); !at.IsZero() {
+	// Claude goes on by itself only where the user left that on. With auto-continue baton wakes the session after a switch.
+	if at := BackSoon(cur, set.ThresholdPct, now); !at.IsZero() && !set.AutoContinue {
 		return Decision{StayUntil: at}
 	}
 	curPct, _ := maxPct(cur, now)
