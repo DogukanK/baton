@@ -3,6 +3,7 @@ package sessions
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -68,6 +69,7 @@ var goNow = time.Unix(1798135200, 0)
 
 const (
 	in2h  = "1798142400"
+	ago2h = "1798128000"
 	hours = "1798113000" // over 6 hours ago
 )
 
@@ -154,9 +156,9 @@ func TestGoOnMovesTheListToTheNewAccount(t *testing.T) {
   },
   "alpha": {}
 }`)
-	n, err := GoOn(desk, ka, kb, nil, nil, goNow, goNow)
-	if n != 1 || err != nil {
-		t.Fatal(n, err)
+	ids, err := GoOn(desk, ka, kb, nil, nil, goNow, goNow)
+	if !slices.Equal(ids, []string{"local_x"}) || err != nil {
+		t.Fatal(ids, err)
 	}
 	if got, want := file(t, desk, mainList), `{
 	"choices": {
@@ -253,6 +255,8 @@ func TestGoOn(t *testing.T) {
 		{"the page's list is the newer one", main("a/o", entry("x", hours, armed)), page("a", entry("x", in2h, plain)), nil, false, nil,
 			`{"local_x":{"resetsAt":1798135200,"attempt":0,"optedIn":true,"armed":true}}`},
 
+		{"unticked for an earlier reset on another account", `{"windows":{"a/o":{` + entry("x", in2h, armed) + `},"c/q":{` + entry("x", ago2h, `"optedIn":false,"armed":false`) + `}}}`, `{}`, nil, true, nil,
+			`{"local_x":{"resetsAt":1798142400,"attempt":0,"optedIn":true,"armed":true}}`},
 		{"unticked at an earlier stop", main("a/o", entry("x", hours, `"optedIn":false,"armed":false`)), `{}`, x, false, nil,
 			`{"local_x":{"resetsAt":1798135200,"attempt":0,"optedIn":true,"armed":true}}`},
 
@@ -286,10 +290,11 @@ func TestGoOn(t *testing.T) {
 			if c.ownReset {
 				at = time.Time{}
 			}
-			n, err := GoOn(desk, ka, kb, c.also, nil, at, goNow)
+			ids, err := GoOn(desk, ka, kb, c.also, nil, at, goNow)
 			if err != nil {
 				t.Fatal(err)
 			}
+			n := len(ids)
 			main, prefs := file(t, desk, mainList), file(t, desk, prefsList)
 			if c.want == "" {
 				if n != 0 || main != c.main || prefs != c.prefs {
@@ -320,8 +325,8 @@ func TestGoOnLeavesWhatItCannotRead(t *testing.T) {
 	good, bad := `{"windows":{"a/o":{"local_x":{"resetsAt":`+in2h+`,"attempt":0,"optedIn":true,"armed":true}}}}`, `{"windows":{`
 	for _, f := range [][2]string{{good, bad}, {bad, `{}`}, {good, `[]`}} {
 		desk := lists(t, f[0], f[1])
-		if n, err := GoOn(desk, ka, kb, []StoppedChat{stopped("z", time.Hour)}, nil, goNow, goNow); n != 0 || err == nil || strings.Contains(err.Error(), "local_") {
-			t.Errorf("%q: %d %v", f, n, err)
+		if ids, err := GoOn(desk, ka, kb, []StoppedChat{stopped("z", time.Hour)}, nil, goNow, goNow); len(ids) != 0 || err == nil || strings.Contains(err.Error(), "local_") {
+			t.Errorf("%q: %v %v", f, ids, err)
 		}
 		if file(t, desk, mainList) != f[0] || file(t, desk, prefsList) != f[1] {
 			t.Errorf("%q changed", f)
@@ -335,13 +340,13 @@ func TestGoOnLeavesChatsOpenInATerminal(t *testing.T) {
 	live := []LiveSession{{ID: "cli-x", Entrypoint: "cli"}, {ID: "cli-z", Entrypoint: "cli"}, {ID: "cli-y", Entrypoint: "claude-desktop"}, {Entrypoint: "cli"}}
 	desk := lists(t, list, `{}`)
 	put(t, desk, kb, "local_w.json", 0, `{}`) // names no session: nothing says it is open anywhere
-	n, err := GoOn(desk, ka, kb, []StoppedChat{stopped("z", time.Hour), stopped("w", time.Hour)}, live, goNow, goNow)
+	ids, err := GoOn(desk, ka, kb, []StoppedChat{stopped("z", time.Hour), stopped("w", time.Hour)}, live, goNow, goNow)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := strings.Join(strings.Fields(file(t, desk, mainList)), "")
 	const e = `{"resetsAt":1798135200,"attempt":0,"optedIn":true,"armed":true}`
-	if want := `"b/p":{"local_w":` + e + `,"local_y":` + e + `}`; n != 2 || !strings.Contains(got, want) {
-		t.Errorf("n = %d, main list: %s", n, got)
+	if want := `"b/p":{"local_w":` + e + `,"local_y":` + e + `}`; !slices.Equal(ids, []string{"local_w", "local_y"}) || !strings.Contains(got, want) {
+		t.Errorf("%v, main list: %s", ids, got)
 	}
 }

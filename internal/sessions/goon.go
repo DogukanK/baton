@@ -106,16 +106,16 @@ func kept(reset float64, now time.Time) bool {
 // that wait for their reset on another account, and also. at is when; the zero time leaves each its own reset and also
 // out. A chat stays as it is when the user unticked it after that stop, has it open in a terminal (live), or has typed
 // the next message already (Desktop keeps that with the account it was typed on). So does one on an account where the
-// user switched all this off. Desktop looks at each chat once more before it sends anything. n is how many go on.
+// user switched all this off. Desktop looks at each chat once more before it sends anything. ids are those that go on.
 // Call only while Desktop is quit.
-func GoOn(desktopDir string, from, to state.AccountKey, also []StoppedChat, live []LiveSession, at, now time.Time) (n int, err error) {
+func GoOn(desktopDir string, from, to state.AccountKey, also []StoppedChat, live []LiveSession, at, now time.Time) (ids []string, err error) {
 	list, _, err := readObject(filepath.Join(desktopDir, listFile))
 	if err != nil { // without knowing what the user unticked, nothing may start
-		return 0, err
+		return nil, err
 	}
 	prefs, hasPrefs, err := readObject(filepath.Join(desktopDir, prefsFile))
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	choices, windows, preferences := list.child("choices"), list.child("windows"), prefs.child("preferences")
 	page := preferences.child("epitaxyPrefs")
@@ -123,7 +123,7 @@ func GoOn(desktopDir string, from, to state.AccountKey, also []StoppedChat, live
 		return string(choices.vals[account]) == "false" || string(page.vals[prefsOn+account]) == "false"
 	}
 	if off(to.AccountUUID) {
-		return 0, nil
+		return nil, nil
 	}
 
 	going := map[string]waiting{}
@@ -159,7 +159,7 @@ func GoOn(desktopDir string, from, to state.AccountKey, also []StoppedChat, live
 			}
 		}
 	}
-	maps.DeleteFunc(going, func(id string, _ waiting) bool { return kept(refused[id], now) })
+	maps.DeleteFunc(going, func(id string, w waiting) bool { return refused[id] >= w.ResetsAt })
 	if !at.IsZero() && !off(from.AccountUUID) {
 		for _, c := range also {
 			_, ok := going[c.ID]
@@ -180,7 +180,7 @@ func GoOn(desktopDir string, from, to state.AccountKey, also []StoppedChat, live
 		return err != nil || inTerminal(live, r.Session) || slices.ContainsFunc(typed, func(p string) bool { return !strings.HasPrefix(p, mine+"/") })
 	})
 	if len(going) == 0 {
-		return 0, nil
+		return nil, nil
 	}
 
 	moveTo(&windows, "", mine, `{"resetsAt":%d,"attempt":%d,"optedIn":true,"armed":true}`, going, at, now)
@@ -192,7 +192,7 @@ func GoOn(desktopDir string, from, to state.AccountKey, also []StoppedChat, live
 		prefs.set("preferences", preferences.raw())
 		err = errors.Join(err, prefs.write(filepath.Join(desktopDir, prefsFile), "  "))
 	}
-	return len(going), err
+	return slices.Sorted(maps.Keys(going)), err
 }
 
 // moveTo enters the chats in going under mine, as entry with their reset (at, if set) and attempt, and takes them out of

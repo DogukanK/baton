@@ -229,6 +229,9 @@ func (a *App) Tick(ctx context.Context) error {
 	a.followLive()
 	a.followDesktop()
 	a.checkLogin()
+	if err := a.keepGoingOn(); err != nil {
+		a.logf("keep the stopped chats for Claude Desktop: %v", err)
+	}
 	accts, err := a.Store.Accounts()
 	if err != nil {
 		return err

@@ -153,3 +153,106 @@ func TestUnreadableContinueListDoesNotStopTheSwitch(t *testing.T) {
 	}
 	e.wantDesktopOn(t, keyB, 1)
 }
+
+// baton has a chat go on once for each stop. The user may have unticked it then, and Desktop forgets that after 6 hours.
+func TestAStoppedChatGoesOnOnlyOnce(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.setPct(keyA, 10)
+	e.a.Store.SaveSettings(state.Settings{AutoContinue: true})
+	week := time.Now().Add(50 * time.Hour)
+	to := func(k state.AccountKey, want int) {
+		t.Helper()
+		if err := e.a.SwitchCode(context.Background(), k); err != nil {
+			t.Fatal(err)
+		}
+		if switched, _, err := e.a.TryDesktop(context.Background(), true); !switched || err != nil {
+			t.Fatal(switched, err)
+		}
+		if got := goingOn(t, k); len(got) != want {
+			t.Fatalf("going on under %s: %v, want %d", k.AccountUUID, got, want)
+		}
+	}
+	e.a.updateState(func(s *state.State) { s.WentOn = map[string]time.Time{"local_old": time.Now().Add(-25 * time.Hour)} })
+	desktopChat(t, "week", "seven_day", "weekly", week)
+	terminal := filepath.Join(paths.ClaudeHome(), "sessions", "1.json")
+	writeAll(t, map[string]string{terminal: fmt.Sprintf(`{"pid":%d,"entrypoint":"cli","status":"idle","sessionId":"cli-week"}`, os.Getpid())})
+	to(keyB, 0)
+	os.Remove(terminal) // it didn't go on, so its turn is still to come
+	to(keyA, 1)
+	writeAll(t, map[string]string{filepath.Join(paths.DesktopDir(), continueList): `{"choices":{},"windows":{}}`})
+	to(keyB, 0)
+	to(keyA, 0)
+	desktopChat(t, "week", "seven_day", "weekly", week) // the user went on with it, and the limit stopped it again
+	to(keyB, 1)
+	if _, ok := e.state(t).WentOn["local_old"]; ok {
+		t.Error("a stop that is too old to count is still remembered")
+	}
+}
+
+// Desktop drops a chat that should have gone on 6 hours ago. While it stays closed after a switch, baton keeps them.
+func TestStoppedChatsWaitForAClosedDesktop(t *testing.T) {
+	e := newSwitchEnv(t)
+	(&fakeAPI{usage: map[string]int{"at-" + acctA: 10, "at-B": 10}}).serve(t, e)
+	e.a.Store.SaveSettings(state.Settings{AutoContinue: true})
+	desktopChat(t, "week", "seven_day", "weekly", time.Now().Add(50*time.Hour))
+	e.dt.running = false
+	e.pendingB(t)
+	if switched, _, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatal(switched, err)
+	}
+	later := func(passed time.Duration, fresh bool) {
+		t.Helper()
+		then := time.Now().Add(-passed)
+		p := filepath.Join(paths.DesktopDir(), continueList)
+		writeAll(t, map[string]string{p: strings.Replace(armedOnA("week", then), acctA+"/"+orgA, acctB+"/"+orgB, 1)})
+		e.a.updateState(func(s *state.State) { s.GoingOnAt = then })
+		e.tickAt(t, 0)
+		if at := goingOn(t, keyB)["week"]; (time.Since(at) < time.Minute) != fresh {
+			t.Fatalf("%v later it goes on at %v", passed, at)
+		}
+	}
+	later(4*time.Hour, false)
+	later(5*time.Hour+time.Minute, true)
+	later(9*time.Hour, true) // the Mac slept
+	e.setPct(keyB, 100)
+	later(9*time.Hour, false)
+	e.setPct(keyB, 10) // the new account has room again
+	e.tickAt(t, 0)
+	if at := goingOn(t, keyB)["week"]; time.Since(at) > time.Minute {
+		t.Fatalf("with room again it goes on at %v", at)
+	}
+	e.dt.running = true
+	later(9*time.Hour, false)
+	e.says(t, desktopStarts, signedIn(keyB))
+	e.dt.running = false // opened and closed again: from then on it is Desktop's business
+	later(9*time.Hour, false)
+}
+
+// Only the chats of the last switch wait for a closed Desktop. One of an earlier switch went on then, or the user
+// unticked it.
+func TestChatsOfAnEarlierSwitchDoNotWait(t *testing.T) {
+	e := newSwitchEnv(t)
+	(&fakeAPI{usage: map[string]int{"at-" + acctA: 10, "at-B": 10}}).serve(t, e)
+	e.setPct(keyA, 10)
+	e.a.Store.SaveSettings(state.Settings{AutoContinue: true})
+	desktopChat(t, "week", "seven_day", "weekly", time.Now().Add(50*time.Hour))
+	e.pendingB(t)
+	e.a.TryDesktop(context.Background(), true)
+	if got := goingOn(t, keyB); len(got) != 1 {
+		t.Fatalf("going on under B: %v", got)
+	}
+	writeAll(t, map[string]string{filepath.Join(paths.DesktopDir(), continueList): `{"choices":{},"windows":{}}`}) // unticked, 7 hours ago
+	desktopChat(t, "new", "seven_day", "weekly", time.Now().Add(50*time.Hour))
+	e.dt.running = false
+	if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+		t.Fatal(err)
+	}
+	if switched, _, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
+		t.Fatal(switched, err)
+	}
+	e.a.updateState(func(s *state.State) { s.GoingOnAt = time.Now().Add(-6 * time.Hour) })
+	e.tickAt(t, 0)
+	if got := goingOn(t, keyA); len(got) != 1 || got["new"].IsZero() || time.Since(e.state(t).GoingOnAt) > time.Minute {
+		t.Fatalf("going on under A: %v", got)
+	}
+}

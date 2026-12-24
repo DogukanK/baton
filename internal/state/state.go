@@ -121,6 +121,10 @@ type State struct {
 	RanVersion            string      `json:"ranVersion,omitempty"`          // the version the daemon last started as, to tell the user it was updated
 	// Resumed: Claude Code session id -> the LastSwitch `baton hook --resume` woke it for, so it wakes once per switch
 	Resumed map[string]time.Time `json:"resumed,omitempty"`
+	// WentOn: a chat in Desktop's Code tab -> the limit's stop after which baton had it go on, so it does once per stop
+	WentOn    map[string]time.Time `json:"wentOn,omitempty"`
+	GoingOn   []string             `json:"goingOn,omitempty"` // the chats that go on after the last Desktop switch
+	GoingOnAt time.Time            `json:"goingOnAt"`         // when baton last entered them in Desktop's list
 }
 
 type Settings struct {

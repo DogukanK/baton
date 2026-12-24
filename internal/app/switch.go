@@ -413,7 +413,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 			if err != nil {
 				return false, "", err
 			}
-			shareErr = errors.Join(a.shareSessions(accts), a.goOn(st.ActiveDesktop, target))
+			shareErr = errors.Join(a.shareSessions(accts), a.goOn(st.ActiveDesktop, target, false))
 		}
 		err = a.updateState(func(s *state.State) {
 			s.ActiveDesktop, s.DesktopBackoffUntil = &target, time.Time{}
@@ -647,7 +647,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		}
 	}
 
-	shareErr := errors.Join(a.shareSessions(accts), a.goOn(prev, target))
+	shareErr := errors.Join(a.shareSessions(accts), a.goOn(prev, target, false))
 	half = false
 	err = errors.Join(shareErr, a.commitDesktop(target, cur, saved), relaunch())
 	if prev != nil && *prev != target && desktop.HasSnapshot(prev.AccountUUID) {
@@ -800,15 +800,22 @@ func (a *App) shareSessions(accts []state.Account) error {
 	return err
 }
 
-// goOnSpan is how long ago a limit may have stopped a chat for goOn to pick it up.
-const goOnSpan = 24 * time.Hour
+const (
+	goOnSpan  = 24 * time.Hour // how long ago a limit may have stopped a chat for goOn to pick it up
+	goOnAgain = 5 * time.Hour  // see keepGoingOn
+)
 
 // goOn makes Desktop go on by itself, once it runs again, with the Code tab chats that a usage limit stopped before it
-// moved to another account. With auto-continue that is at once, and every chat the new account has room for. Without
-// it, or without room, it is the chats Desktop would have gone on with anyway, each at its own reset. Desktop must be
-// quit. from is nil when baton doesn't know where Desktop was.
-func (a *App) goOn(from *state.AccountKey, to state.AccountKey) error {
+// moved to another account. With auto-continue that is at once, and every chat the new account has room for, but only
+// once for each stop: the user may have unticked it then, and Desktop forgets that. Without it, or without room, it is
+// the chats Desktop would have gone on with anyway, each at its own reset. Desktop must be quit. from is nil when baton
+// doesn't know where Desktop was. again is for keepGoingOn: only the chats of the last switch, once there is room.
+func (a *App) goOn(from *state.AccountKey, to state.AccountKey, again bool) error {
 	set, err := a.Store.Settings()
+	if err != nil {
+		return err
+	}
+	st, err := a.Store.State()
 	if err != nil {
 		return err
 	}
@@ -822,17 +829,66 @@ func (a *App) goOn(from *state.AccountKey, to state.AccountKey) error {
 	if set.AutoContinue && engine.HasRoom(us[to], "", now) {
 		at = now
 		also, err = sessions.Stopped(paths.DesktopDir(), paths.ClaudeHome(), to, now.Add(-goOnSpan))
-		also = slices.DeleteFunc(also, func(c sessions.StoppedChat) bool { return !engine.HasRoom(us[to], c.Limit.Model, now) })
+		also = slices.DeleteFunc(also, func(c sessions.StoppedChat) bool {
+			went := st.WentOn[c.ID].Equal(c.Limit.At)
+			if again {
+				went = !slices.Contains(st.GoingOn, c.ID)
+			}
+			return went || !engine.HasRoom(us[to], c.Limit.Model, now)
+		})
+	} else if again {
+		return nil
 	}
 	if from == nil {
 		from = &state.AccountKey{}
 	}
 	live, _ := sessions.Live(paths.ClaudeHome(), sessions.PidAlive) // unreadable: no chat counts as open in a terminal
-	n, gerr := sessions.GoOn(paths.DesktopDir(), *from, to, also, live, at, now)
-	if n > 0 {
-		a.logf("%d chats that a limit stopped go on by themselves under account %s", n, to.AccountUUID)
+	ids, gerr := sessions.GoOn(paths.DesktopDir(), *from, to, also, live, at, now)
+	if len(ids) > 0 {
+		a.logf("%d chats that a limit stopped go on by themselves under account %s", len(ids), to.AccountUUID)
 	}
-	return errors.Join(err, gerr)
+	return errors.Join(err, gerr, a.updateState(func(s *state.State) {
+		went := map[string]time.Time{}
+		for id, at := range s.WentOn {
+			if now.Sub(at) < goOnSpan {
+				went[id] = at
+			}
+		}
+		for _, c := range also {
+			if slices.Contains(ids, c.ID) {
+				went[c.ID] = c.Limit.At
+			}
+		}
+		s.WentOn, s.GoingOn, s.GoingOnAt = went, ids, now
+	}))
+}
+
+// keepGoingOn enters the chats of the last switch anew while Desktop has stayed closed since: it drops the ones that
+// should have gone on 6 hours ago.
+func (a *App) keepGoingOn() error {
+	due := func() (to *state.AccountKey, err error) {
+		st, err := a.Store.State()
+		if err != nil || len(st.GoingOn) == 0 || time.Since(st.GoingOnAt) < goOnAgain || st.LoginCheck == nil { // no LoginCheck: it has been open
+			return nil, err
+		}
+		return st.ActiveDesktop, nil
+	}
+	if to, err := due(); to == nil {
+		return err
+	}
+	unlock, ok, err := a.Store.TryLock("desktop.lock")
+	if err != nil || !ok {
+		return err
+	}
+	defer unlock()
+	to, err := due() // again: Desktop may have been switched just now
+	if to == nil {
+		return err
+	}
+	if running, err := a.Desktop.Running(); err != nil || running {
+		return err
+	}
+	return a.goOn(nil, *to, true)
 }
 
 // nothingToSwitch answers TryDesktop when nothing is pending or Desktop switching is paused. A Desktop baton quit
