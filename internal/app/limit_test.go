@@ -242,7 +242,7 @@ func shortResume(t *testing.T) {
 func TestResumeWakesOncePerSwitch(t *testing.T) {
 	e := newSwitchEnv(t)
 	shortResume(t)
-	e.a.SetAutoContinue(true) // opt-in
+	e.a.Configure("autocontinue", "on") // opt-in
 	resumeWait = 5 * time.Second
 	go func() { // the daemon switches while the hook waits
 		time.Sleep(50 * time.Millisecond)
@@ -282,7 +282,7 @@ func TestResumeWakesOncePerSwitch(t *testing.T) {
 func TestResumeLeavesSessionAlone(t *testing.T) {
 	e := newSwitchEnv(t)
 	shortResume(t)
-	e.a.SetAutoContinue(true) // opt-in
+	e.a.Configure("autocontinue", "on") // opt-in
 	for _, in := range []string{`not json`, `{"hook_event_name":"StopFailure","error":"server_error","session_id":"s1"}`, `{"hook_event_name":"StopFailure","error":"rate_limit"}`} {
 		if msg, err := e.a.ResumeAfterSwitch(strings.NewReader(in)); msg != "" || err != nil {
 			t.Fatalf("%s: %q, %v", in, msg, err)
@@ -303,11 +303,11 @@ func TestResumeLeavesSessionAlone(t *testing.T) {
 	}
 	// switched to room, but auto-continue is off
 	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{})
-	e.a.SetAutoContinue(false)
+	e.a.Configure("autocontinue", "off")
 	if msg, _ := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); msg != "" {
 		t.Fatalf("woke with auto-continue off: %q", msg)
 	}
-	e.a.SetAutoContinue(true)
+	e.a.Configure("autocontinue", "on")
 	if msg, _ := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); msg == "" {
 		t.Fatal("no wake with auto-continue back on")
 	}
@@ -318,7 +318,7 @@ func TestResumeLeavesSessionAlone(t *testing.T) {
 	go func() {
 		defer close(done)
 		time.Sleep(50 * time.Millisecond)
-		e.a.SetAutoContinue(false)
+		e.a.Configure("autocontinue", "off")
 		e.a.updateState(func(s *state.State) { s.LastSwitch = time.Now() })
 	}()
 	start = time.Now()
@@ -346,7 +346,7 @@ func TestLimitHitWithLastSwitchAhead(t *testing.T) {
 func TestResumeWaitsForClaudeCodeToPickUpTheSwitch(t *testing.T) {
 	e := newSwitchEnv(t)
 	shortResume(t)
-	e.a.SetAutoContinue(true)
+	e.a.Configure("autocontinue", "on")
 	resumeWait, resumeSettle = 100*time.Millisecond, 400*time.Millisecond // a switch seen in time still gets its full delay
 	at := time.Now()
 	e.a.updateState(func(s *state.State) { s.ActiveCode, s.LastSwitch = &keyB, at })
@@ -454,7 +454,7 @@ func TestLimitHitAfterADesktopSignInByHand(t *testing.T) {
 func TestResumeLeavesDesktopSessionsAlone(t *testing.T) {
 	e := newSwitchEnv(t)
 	shortResume(t)
-	e.a.SetAutoContinue(true)
+	e.a.Configure("autocontinue", "on")
 	e.a.updateState(func(s *state.State) { s.ActiveCode, s.LastSwitch = &keyB, time.Now() })
 	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
 	if msg, err := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); msg != "" || err != nil {
@@ -471,7 +471,7 @@ func TestResumeNeedsRoomForTheModel(t *testing.T) {
 	for _, full := range []bool{false, true} {
 		e := newSwitchEnv(t)
 		shortResume(t)
-		e.a.SetAutoContinue(true)
+		e.a.Configure("autocontinue", "on")
 		u := state.Usage{FiveHour: &state.Window{Pct: 10, ResetsAt: time.Now().Add(time.Hour)}}
 		if full {
 			u.Models = []state.Model{{Name: "Fable", Window: state.Window{Pct: 100, ResetsAt: time.Now().Add(50 * time.Hour)}}}

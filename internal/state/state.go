@@ -128,16 +128,6 @@ type State struct {
 	WentOn map[string]time.Time `json:"wentOn,omitempty"`
 }
 
-type Settings struct {
-	ThresholdPct, HysteresisPct    float64
-	Cooldown, PollEvery, InputIdle time.Duration
-	Strategy                       string
-	ChatHandoff                    bool // off by default: it reads claude.ai's undocumented API
-	AutoContinue                   bool // opt-in, off by default: `baton hook --resume` wakes a session stopped by a limit after a switch
-	AutoUpdate                     bool // off by default: the daemon installs a new release by itself
-	KeepSessions                   bool // off until the user says yes: Claude Code doesn't stop open sessions after a switch to ask about the account
-}
-
 // DesktopSignedOut reports whether the last switch brought Desktop up at its login page for the account with this uuid,
 // and nobody has signed in there since.
 func (st State) DesktopSignedOut(uuid string) bool {
@@ -148,24 +138,6 @@ func (st State) DesktopSignedOut(uuid string) bool {
 func (st *State) ClearPending() {
 	st.PendingDesktop, st.PendingReason, st.PendingSince, st.PostponedUntil, st.PendingManual = nil, "", time.Time{}, time.Time{}, false
 	st.NoticeSince, st.QuitUnfinished = time.Time{}, false
-}
-
-// settingsFile stores durations as readable strings like "5m0s".
-type settingsFile struct {
-	ThresholdPct  float64 `json:"thresholdPct"`
-	HysteresisPct float64 `json:"hysteresisPct"`
-	Cooldown      string  `json:"cooldown"`
-	PollEvery     string  `json:"pollEvery"`
-	InputIdle     string  `json:"inputIdle"`
-	Strategy      string  `json:"strategy"`
-	ChatHandoff   bool    `json:"chatHandoff"`
-	AutoContinue  bool    `json:"autoContinue"`
-	AutoUpdate    bool    `json:"autoUpdate"`
-	KeepSessions  bool    `json:"keepSessions"`
-}
-
-func defaultSettings() Settings {
-	return Settings{95, 10, 5 * time.Minute, 60 * time.Second, 60 * time.Second, "best", false, false, false, false}
 }
 
 type Store struct {
@@ -222,31 +194,6 @@ func (s *Store) Usage() (u map[AccountKey]Usage, err error) {
 	return
 }
 func (s *Store) SaveUsage(u map[AccountKey]Usage) error { return s.save("usage.json", u) }
-
-func (s *Store) Settings() (Settings, error) {
-	d := defaultSettings()
-	f := settingsFile{d.ThresholdPct, d.HysteresisPct, d.Cooldown.String(), d.PollEvery.String(), d.InputIdle.String(), d.Strategy, d.ChatHandoff, d.AutoContinue, d.AutoUpdate, d.KeepSessions}
-	if err := s.load("settings.json", &f); err != nil {
-		return d, err
-	}
-	out := Settings{ThresholdPct: f.ThresholdPct, HysteresisPct: f.HysteresisPct, Strategy: f.Strategy, ChatHandoff: f.ChatHandoff, AutoContinue: f.AutoContinue, AutoUpdate: f.AutoUpdate, KeepSessions: f.KeepSessions}
-	for _, p := range []struct {
-		src string
-		dst *time.Duration
-	}{{f.Cooldown, &out.Cooldown}, {f.PollEvery, &out.PollEvery}, {f.InputIdle, &out.InputIdle}} {
-		v, err := time.ParseDuration(p.src)
-		if err != nil {
-			return d, fmt.Errorf("settings.json: %w", err)
-		}
-		*p.dst = v
-	}
-	return out, nil
-}
-
-func (s *Store) SaveSettings(v Settings) error {
-	return s.save("settings.json", settingsFile{v.ThresholdPct, v.HysteresisPct,
-		v.Cooldown.String(), v.PollEvery.String(), v.InputIdle.String(), v.Strategy, v.ChatHandoff, v.AutoContinue, v.AutoUpdate, v.KeepSessions})
-}
 
 // Find matches in five passes: slot number, then email (case-insensitive), then alias (exact), then "<email> #<number>", then the part of the
 // email before the @ of an account without an alias, which is how baton shows it. An email or a part of it that fits

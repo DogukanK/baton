@@ -1,0 +1,164 @@
+package state
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestSettingsDefaults(t *testing.T) {
+	got, err := open(t).Settings()
+	want := Settings{ThresholdPct: 95, HysteresisPct: 10, Strategy: "best", Cooldown: 5 * time.Minute, PollEvery: time.Minute, InputIdle: time.Minute}
+	if err != nil || got != want {
+		t.Fatalf("got %+v, err %v, want %+v", got, err, want)
+	}
+}
+
+func TestSettingsRoundTrip(t *testing.T) {
+	s := open(t)
+	in := Settings{ThresholdPct: 87.5, HysteresisPct: 5, Strategy: "order", Cooldown: 150 * time.Second, PollEvery: 30 * time.Second,
+		InputIdle: 15 * time.Second, ChatHandoff: true, AutoUpdate: true, KeepSessions: true}
+	if err := s.SaveSettings(in); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Settings(); err != nil || got != in {
+		t.Fatalf("got %+v, err %v", got, err)
+	}
+}
+
+func settingsFrom(t *testing.T, json string) (Settings, error) {
+	t.Helper()
+	s := open(t)
+	if err := os.WriteFile(filepath.Join(s.dir, "settings.json"), []byte(json), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return s.Settings()
+}
+
+// The file baton 0.2 wrote, with a value of the user's own in it.
+func TestSettingsFromAnOldFile(t *testing.T) {
+	got, err := settingsFrom(t, `{"thresholdPct": 80, "hysteresisPct": 10, "cooldown": "5m0s", "pollEvery": "1m0s", "inputIdle": "2m0s",
+		"strategy": "order", "chatHandoff": true, "autoContinue": true, "autoUpdate": false, "keepSessions": true}`)
+	want := DefaultConfig().Settings
+	want.ThresholdPct, want.InputIdle, want.Strategy = 80, 2*time.Minute, "order"
+	want.ChatHandoff, want.AutoContinue, want.KeepSessions = true, true, true
+	if err != nil || got != want {
+		t.Fatalf("got %+v, err %v, want %+v", got, err, want)
+	}
+}
+
+// Someone edits the file by hand: a value baton can't work with becomes the nearest one it can.
+func TestSettingsOutOfRange(t *testing.T) {
+	got, err := settingsFrom(t, `{"thresholdPct": 0, "hysteresisPct": -5, "pollEvery": "1s", "cooldown": "0s", "inputIdle": "90 days", "strategy": "random"}`)
+	if err != nil || got.ThresholdPct != 20 || got.HysteresisPct != 0 || got.PollEvery != 20*time.Second || got.Cooldown != 0 ||
+		got.InputIdle != time.Hour || got.Strategy != "best" {
+		t.Fatalf("got %+v, err %v", got, err)
+	}
+	if got, err := settingsFrom(t, `{"thresholdPct": 500}`); err != nil || got.ThresholdPct != 100 {
+		t.Fatalf("got %+v, err %v", got, err)
+	}
+}
+
+func TestBrokenSettingSaysWhich(t *testing.T) {
+	for _, json := range []string{`{"cooldown": "soon"}`, `{"cooldown": 5}`, `{"autoUpdate": "yes"}`, `{"thresholdPct": "95%"}`, `{"strategy": 1}`} {
+		key := strings.Split(json, `"`)[1]
+		if _, err := settingsFrom(t, json); err == nil || !strings.Contains(err.Error(), "settings.json: "+key) {
+			t.Errorf("%s: err %v", json, err)
+		}
+	}
+}
+
+// `baton config`, the menu and settings.json are made from AllSettings: a field without a row would be in none of them.
+func TestEverySettingIsListed(t *testing.T) {
+	var c Config
+	rows, names, keys := map[any]string{}, map[string]bool{}, map[string]bool{}
+	for _, x := range AllSettings {
+		if p := x.at(&c); rows[p] != "" {
+			t.Errorf("%s and %s are the same setting", rows[p], x.Name)
+		} else {
+			rows[p] = x.Name
+		}
+		if names[x.Name] || !regexp.MustCompile(`^[a-z]+$`).MatchString(x.Name) || x.Name == "reset" {
+			t.Errorf("%q can't be the name of a setting", x.Name)
+		}
+		if x.key != "" && keys[x.key] {
+			t.Errorf("%s: key %q is taken", x.Name, x.key)
+		}
+		names[x.Name], keys[x.key] = true, true
+		if x.Label == "" || x.Help == "" {
+			t.Errorf("%s has no label or no help", x.Name)
+		}
+		for _, v := range append([]string{x.Default}, x.Offer...) { // the menu ticks the value that is set by its text
+			c := DefaultConfig()
+			if err := x.Set(&c, v); err != nil || x.Text(c) != v {
+				t.Errorf("%s: %q reads back as %q, err %v", x.Name, v, x.Text(c), err)
+			}
+		}
+	}
+	var fields func(v reflect.Value)
+	fields = func(v reflect.Value) {
+		for i := range v.NumField() {
+			if f := v.Field(i); f.Kind() == reflect.Struct {
+				fields(f)
+			} else if rows[f.Addr().Interface()] == "" {
+				t.Errorf("%s has no row in AllSettings", v.Type().Field(i).Name)
+			}
+		}
+	}
+	fields(reflect.ValueOf(&c).Elem())
+}
+
+func TestSettingValues(t *testing.T) {
+	for _, c := range []struct{ name, in, want string }{ // want "": refused
+		{"threshold", "85", "85%"}, {"threshold", " 85 % ", "85%"}, {"threshold", "87.5", "87.5%"}, {"threshold", "20", "20%"}, {"threshold", "100%", "100%"},
+		{"threshold", "default", "95%"}, {"threshold", "19.9", ""}, {"threshold", "101", ""}, {"threshold", "NaN", ""}, {"threshold", "", ""}, {"threshold", "off", ""},
+		{"margin", "0", "0"}, {"margin", "15", "15"}, {"margin", "51", ""}, {"margin", "-1", ""},
+		{"cooldown", "90s", "1m30s"}, {"cooldown", "2 hours", "2h"}, {"cooldown", "1 h 30 min", "1h30m"}, {"cooldown", "1.5h", "1h30m"},
+		{"cooldown", "5m0s", "5m"}, {"cooldown", "1 Day", "1d"}, {"cooldown", "off", "off"}, {"cooldown", "0", "off"}, {"cooldown", "0s", "off"},
+		{"cooldown", "5", ""}, {"cooldown", "25h", ""}, {"cooldown", "-5m", ""}, {"cooldown", "5 apples", ""}, {"cooldown", "", ""}, {"cooldown", "5m x", ""},
+		{"poll", "10s", ""}, {"poll", "off", ""}, {"poll", "0", ""},
+		{"strategy", "order", "order"}, {"strategy", "ORDER", "order"}, {"strategy", "random", ""},
+		{"autoupdate", "on", "on"}, {"autoupdate", "off", "off"}, {"autoupdate", "default", "off"}, {"autoupdate", "maybe", ""},
+		{"autoswitch", "off", "off"}, {"autoswitch", "default", "on"},
+	} {
+		x, ok := FindSetting(c.name)
+		if !ok {
+			t.Fatalf("no setting %s", c.name)
+		}
+		cfg := DefaultConfig()
+		before := cfg
+		switch err := x.Set(&cfg, c.in); {
+		case c.want == "" && (err == nil || cfg != before):
+			t.Errorf("%s %q was taken: %q", c.name, c.in, x.Text(cfg))
+		case c.want != "" && (err != nil || x.Text(cfg) != c.want):
+			t.Errorf("%s %q gives %q, err %v, want %q", c.name, c.in, x.Text(cfg), err, c.want)
+		}
+	}
+	if x, ok := FindSetting("Threshold"); !ok || x.Name != "threshold" {
+		t.Error("a name in capitals isn't found")
+	}
+	if _, ok := FindSetting("nosuch"); ok {
+		t.Error("found a setting that isn't there")
+	}
+}
+
+// What a refusal says is all the user has to go by, in the menu as well.
+func TestSettingRefusals(t *testing.T) {
+	for name, want := range map[string]string{
+		"threshold":  "Pick a number from 20 to 100.",
+		"cooldown":   "Pick a time from 10s to 1d, like 5m, or off.",
+		"poll":       "Pick a time from 20s to 1h, like 5m.",
+		"strategy":   "Pick best or order.",
+		"autoupdate": "Pick on or off.",
+	} {
+		x, _ := FindSetting(name)
+		c := DefaultConfig()
+		if err := x.Set(&c, "?"); err == nil || err.Error() != want {
+			t.Errorf("%s: %v, want %s", name, err, want)
+		}
+	}
+}

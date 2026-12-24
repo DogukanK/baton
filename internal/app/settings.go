@@ -1,0 +1,186 @@
+package app
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/DogukanK/baton/internal/state"
+)
+
+// Config is what the user has set.
+func (a *App) Config() (state.Config, error) {
+	set, err := a.Store.Settings()
+	if err != nil {
+		return state.Config{}, err
+	}
+	st, err := a.Store.State()
+	return state.Config{Settings: set, AutoSwitch: st.AutoSwitch}, err
+}
+
+// FindSetting is state.FindSetting with an error for people.
+func FindSetting(name string) (state.Setting, error) {
+	x, ok := state.FindSetting(name)
+	if !ok {
+		return x, fmt.Errorf("There is no setting called %q. baton config shows them all.", name)
+	}
+	return x, nil
+}
+
+// Configure sets the setting called name to value, as `baton config <name> <value>` has them. Its errors are for people.
+func (a *App) Configure(name, value string) error {
+	x, err := FindSetting(name)
+	if err != nil {
+		return err
+	}
+	if x.Name == "sessions" { // that one is in Claude Code's settings too
+		var c state.Config
+		if err := x.Set(&c, value); err != nil {
+			return err
+		}
+		return a.SetKeepSessions(c.KeepSessions)
+	}
+	unlock, err := a.Store.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	c, err := a.Config()
+	if err != nil {
+		return err
+	}
+	if err := x.Set(&c, value); err != nil {
+		return err
+	}
+	return a.saveConfig(c)
+}
+
+// saveConfig saves c. The caller holds the store lock.
+func (a *App) saveConfig(c state.Config) error {
+	st, err := a.Store.State()
+	if err != nil {
+		return err
+	}
+	st.AutoSwitch = c.AutoSwitch
+	return errors.Join(a.Store.SaveSettings(c.Settings), a.Store.SaveState(st))
+}
+
+// ResetConfig puts every setting back to its default, also when settings.json can't be read any more.
+func (a *App) ResetConfig() error {
+	if set, err := a.Store.Settings(); err == nil && set.KeepSessions {
+		if err := a.SetKeepSessions(false); err != nil {
+			return err
+		}
+	}
+	unlock, err := a.Store.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return a.saveConfig(state.DefaultConfig())
+}
+
+// ConfigText is what `baton config` prints: every setting with its value in c, and the default of those that differ.
+func ConfigText(c state.Config) string {
+	var b strings.Builder
+	group := ""
+	for _, x := range state.AllSettings {
+		if x.Group != group {
+			group = x.Group
+			b.WriteString("\n" + group)
+		}
+		fmt.Fprintf(&b, "\n  %-13s %-7s %s%s", x.Name, x.Text(c), x.Help, unlessDefault(x, c))
+	}
+	return "Settings" + b.String() + "\n"
+}
+
+// SettingText is what `baton config <name>` prints.
+func SettingText(x state.Setting, c state.Config) string {
+	return fmt.Sprintf("%s is %s%s.\n%s.\nIt takes %s.\n", x.Name, x.Text(c), unlessDefault(x, c), strings.ToUpper(x.Help[:1])+x.Help[1:], x.Takes())
+}
+
+func unlessDefault(x state.Setting, c state.Config) string {
+	if x.Text(c) == x.Default {
+		return ""
+	}
+	return " (default " + x.Default + ")"
+}
+
+// ConfigValues are the settings in c by the names `baton config --json` has for them.
+func ConfigValues(c state.Config) map[string]any {
+	names := map[string]string{"autoswitch": "autoSwitch", "handoff": "chatHandoff", "sessions": "keepSessions", "autocontinue": "autoContinue", "autoupdate": "autoUpdate"} // since 0.2; the others are called what they are called
+	all := map[string]any{}
+	for _, x := range state.AllSettings {
+		name := x.Name
+		if n, ok := names[name]; ok {
+			name = n
+		}
+		all[name] = x.Value(c)
+	}
+	return all
+}
+
+// MenuItem is a line of the Settings menu, for internal/ui to show.
+type MenuItem struct {
+	Name    string // the setting it is about
+	Label   string // "" is a line between items
+	Checked bool
+	Sub     []MenuItem
+	Click   func(answer string) error // nil: there is nothing to click
+	Ask     string                    // to ask before Click, which gets the answer
+	Answer  string                    // the answer to begin with
+}
+
+// AutoSwitchItem is auto-switch's line in the main menu.
+func (a *App) AutoSwitchItem(c state.Config) MenuItem {
+	x, _ := state.FindSetting("autoswitch")
+	return a.settingItem(x, c)
+}
+
+// SettingsMenu has all the other settings: those without a group first, then a submenu for each group.
+func (a *App) SettingsMenu(c state.Config) []MenuItem {
+	var top, groups []MenuItem
+	for _, x := range state.AllSettings {
+		if x.Name == "autoswitch" {
+			continue
+		}
+		item := a.settingItem(x, c)
+		if x.Group == "" {
+			top = append(top, item)
+			continue
+		}
+		i := slices.IndexFunc(groups, func(g MenuItem) bool { return g.Label == x.Group })
+		if i < 0 {
+			i, groups = len(groups), append(groups, MenuItem{Label: x.Group})
+		}
+		groups[i].Sub = append(groups[i].Sub, item)
+	}
+	return slices.Concat(top, []MenuItem{{}}, groups)
+}
+
+// settingItem is x in a menu: a check mark for on and off, else a submenu with the values to pick from.
+func (a *App) settingItem(x state.Setting, c state.Config) MenuItem {
+	to := func(value string) func(string) error {
+		return func(string) error { return a.Configure(x.Name, value) }
+	}
+	now := x.Text(c)
+	if on, ok := x.Value(c).(bool); ok {
+		return MenuItem{Name: x.Name, Label: x.Label, Checked: on, Click: to(map[bool]string{true: "off", false: "on"}[on])}
+	}
+	item, other := MenuItem{Name: x.Name, Label: x.Label + ": " + x.Shown(c)}, true
+	for _, v := range x.Choices() {
+		item.Sub = append(item.Sub, MenuItem{Name: x.Name, Label: v.Label, Checked: v.Value == now, Click: to(v.Value)})
+		other = other && v.Value != now
+	}
+	if x.Open() {
+		custom := MenuItem{Name: x.Name, Label: "Custom…", Checked: other, Answer: now,
+			Ask:   x.Label + ": " + x.Help + ".\n\nType " + x.Takes() + ".",
+			Click: func(answer string) error { return a.Configure(x.Name, answer) }}
+		if other {
+			custom.Label = "Custom (" + x.Shown(c) + ")…"
+		}
+		item.Sub = append(item.Sub, custom)
+	}
+	return item
+}

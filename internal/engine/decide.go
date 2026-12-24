@@ -228,17 +228,11 @@ func inOrder(accts []state.Account, usage map[state.AccountKey]state.Usage, excl
 
 // Next picks the auto-switch target with the strategy in set: "order" uses InOrder, anything else Best.
 func Next(accts []state.Account, usage map[state.AccountKey]state.Usage, exclude state.AccountKey, limitPct float64, now time.Time, set state.Settings) (state.AccountKey, bool) {
-	if set.Strategy == StrategyOrder {
+	if set.Strategy == state.StrategyOrder {
 		return InOrder(accts, usage, exclude, limitPct, now)
 	}
 	return Best(accts, usage, exclude, limitPct, now)
 }
-
-// Strategies for picking the next account.
-const (
-	StrategyBest  = "best"  // the account with the most room
-	StrategyOrder = "order" // the first account with room, by slot
-)
 
 // TargetLimit is the most a switch target may have used. Below a real limit the hysteresis margin keeps baton
 // from flapping between two nearly full accounts; at a real limit any account with room beats staying.

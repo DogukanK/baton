@@ -17,29 +17,6 @@ func open(t *testing.T) *Store {
 	return s
 }
 
-func TestSettingsDefaults(t *testing.T) {
-	got, err := open(t).Settings()
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := Settings{95, 10, 5 * time.Minute, 60 * time.Second, 60 * time.Second, "best", false, false, false, false}
-	if got != want {
-		t.Fatalf("got %+v want %+v", got, want)
-	}
-}
-
-func TestSettingsRoundTrip(t *testing.T) {
-	s := open(t)
-	in := Settings{90, 5, 2 * time.Minute, 30 * time.Second, 15 * time.Second, "round-robin", true, false, true, true}
-	if err := s.SaveSettings(in); err != nil {
-		t.Fatal(err)
-	}
-	got, err := s.Settings()
-	if err != nil || got != in {
-		t.Fatalf("got %+v err %v", got, err)
-	}
-}
-
 func TestAccountsRoundTrip(t *testing.T) {
 	s := open(t)
 	in := []Account{{Slot: 1, Key: AccountKey{"a", "o"}, Email: "a@x.com", Alias: "work", HasCode: true,

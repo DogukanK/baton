@@ -131,7 +131,7 @@ func (e *switchEnv) account(t *testing.T, k state.AccountKey) state.Account {
 
 func (e *switchEnv) autoSwitch(t *testing.T) {
 	t.Helper()
-	if err := e.a.SetAutoSwitch(true); err != nil {
+	if err := e.a.Configure("autoswitch", "on"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -288,23 +288,6 @@ func TestNotifyDedup(t *testing.T) {
 	e.a.Report("switch", errors.New("x"))
 	if !slices.Equal(e.notes, []string{"x", "x"}) {
 		t.Fatalf("Report deduped: %q", e.notes)
-	}
-}
-
-func TestSetAutoSwitchAndThresholdPersist(t *testing.T) {
-	e := newSwitchEnv(t)
-	e.autoSwitch(t)
-	if st := e.state(t); !st.AutoSwitch || *st.ActiveCode != keyA {
-		t.Fatalf("state = %+v", st)
-	}
-	if err := e.a.SetAutoSwitch(false); err != nil || e.state(t).AutoSwitch {
-		t.Fatal("auto-switch not turned off")
-	}
-	if err := e.a.SetThreshold(90); err != nil {
-		t.Fatal(err)
-	}
-	if set, _ := e.a.Store.Settings(); set.ThresholdPct != 90 || set.Cooldown != 5*time.Minute {
-		t.Fatalf("settings = %+v", set)
 	}
 }
 
@@ -694,13 +677,12 @@ func TestEarliestReset(t *testing.T) {
 
 func TestPollEvery(t *testing.T) {
 	e := newEnv(t)
-	for set, want := range map[time.Duration]time.Duration{0: time.Minute, 5 * time.Second: minPollEvery, 2 * time.Minute: 2 * time.Minute} {
-		s, _ := e.a.Store.Settings()
-		s.PollEvery = set
-		e.a.Store.SaveSettings(s)
-		if got := e.a.pollEvery(); got != want {
-			t.Fatalf("pollEvery setting %v: got %v, want %v", set, got, want)
-		}
+	if e.set(t, "poll", "2m"); e.a.pollEvery() != 2*time.Minute {
+		t.Fatalf("pollEvery = %v", e.a.pollEvery())
+	}
+	os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte("{"), 0o600)
+	if e.a.pollEvery() != time.Minute { // the tick says what is wrong, a minute from now again
+		t.Fatalf("with a broken file: %v", e.a.pollEvery())
 	}
 }
 
@@ -975,29 +957,6 @@ func TestTickOnStartSkipsFreshReadings(t *testing.T) {
 	e.tickAt(t, 0)
 	if a, b := api.count("at-"+acctA), api.count("at-B"); a != 0 || b != 1 {
 		t.Fatalf("A fetched %d (fresh, want 0), B %d (stale, want 1)", a, b)
-	}
-}
-
-func TestThresholdValidation(t *testing.T) {
-	for in, want := range map[string]float64{"85": 85, " 90% ": 90, "100": 100, "20": 20} {
-		if got, err := ParseThreshold(in); err != nil || got != want {
-			t.Errorf("ParseThreshold(%q) = %v %v", in, got, err)
-		}
-	}
-	for _, in := range []string{"", "abc", "19", "101", "-5"} {
-		if _, err := ParseThreshold(in); err == nil {
-			t.Errorf("ParseThreshold(%q) accepted", in)
-		}
-	}
-	e := newSwitchEnv(t)
-	if err := e.a.SetThreshold(150); err == nil {
-		t.Fatal("150% accepted")
-	}
-	if err := e.a.SetThreshold(85); err != nil {
-		t.Fatal(err)
-	}
-	if set, _ := e.a.Store.Settings(); set.ThresholdPct != 85 {
-		t.Fatalf("threshold = %v", set.ThresholdPct)
 	}
 }
 
@@ -1432,7 +1391,7 @@ func TestUpdateWaitsForAnUnsavedLogin(t *testing.T) {
 	asked := 0
 	e.a.updateTransport = roundTrip(func(*http.Request) (*http.Response, error) { asked++; return nil, errors.New("offline") })
 	e.a.version, e.a.appPath = "v1.2.0", filepath.Join(e.dir, "baton.app") // a place it can be replaced in
-	e.a.SetAutoUpdate(true)
+	e.a.Configure("autoupdate", "on")
 	e.a.updateState(func(s *state.State) { s.UpdateVersion = "1.3.0" })
 	saved := func() string { b, _ := e.kc.Get("baton", acctB+":"+orgB+":code"); return string(b) }
 	e.a.unsaved = map[state.AccountKey]oauth.Creds{keyB: {AccessToken: "at-B2", RefreshToken: "rt-B2", ExpiresAt: hour().Add(time.Hour).UnixMilli()}}

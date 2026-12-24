@@ -43,7 +43,7 @@ func TestOfferHandoffNamesAccountAndMarks(t *testing.T) {
 	if _, ok := a.HandoffOffer(); ok || got != "" {
 		t.Fatalf("offered with handoff off: %q", got)
 	}
-	a.SetChatHandoff(true)
+	a.Configure("handoff", "on")
 	a.Notify = nil
 	a.OfferHandoff(key) // nil Notify must not panic
 	a.Notify = func(s string) { got = s }
@@ -169,7 +169,7 @@ func newHandoffEnv(t *testing.T) *handoffEnv {
 		t.Fatal(err)
 	}
 	e.a = NewForTest(st, kc, nil)
-	e.a.SetChatHandoff(true)
+	e.a.Configure("handoff", "on")
 	e.a.Desktop = e.dt
 	e.a.Notify = func(s string) { e.notes = append(e.notes, s) }
 	e.a.copyToClip = func(s string) error { e.clip = s; return nil }

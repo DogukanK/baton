@@ -266,7 +266,7 @@ func TestNearingWarnsOnlyJustBelowTheThreshold(t *testing.T) {
 
 func TestOrderStrategyUsesAccountsInSlotOrder(t *testing.T) {
 	order := set
-	order.Strategy = StrategyOrder
+	order.Strategy = state.StrategyOrder
 	accts := []state.Account{{Key: kA, Slot: 1}, {Key: kB, Slot: 3}, {Key: kC, Slot: 2}}
 	u := map[state.AccountKey]state.Usage{kA: use(96, 0, later), kB: use(5, 0, later), kC: use(60, 0, later)}
 	if d := Decide(now, active(), order, accts, u); !d.Switch || d.Target != kC {
@@ -367,7 +367,7 @@ func TestAFullModelLimitComesLast(t *testing.T) {
 	}
 	accts := []state.Account{{Slot: 1, Key: kA}, {Slot: 2, Key: kB}, {Slot: 3, Key: kC}}
 	us := map[state.AccountKey]state.Usage{kA: use(99, 0, now.Add(time.Hour)), kB: full(now.Add(time.Hour)), kC: use(50, 50, now.Add(time.Hour))}
-	for _, s := range []string{StrategyBest, StrategyOrder} {
+	for _, s := range []string{state.StrategyBest, state.StrategyOrder} {
 		set := state.Settings{Strategy: s}
 		if k, ok := Next(accts, us, kA, 90, now, set); !ok || k != kC {
 			t.Errorf("%s: %v %v, want C", s, k, ok)

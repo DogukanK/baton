@@ -503,7 +503,7 @@ func autoUpdateEnv(t *testing.T) *updateEnv {
 	t.Helper()
 	e := newUpdateEnv(t)
 	e.body = `* feat(update): install updates by themselves by @DogukanK in https://github.com/DogukanK/baton/pull/8`
-	if err := e.a.SetAutoUpdate(true); err != nil {
+	if err := e.a.Configure("autoupdate", "on"); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.a.CheckUpdate(context.Background(), false); err != nil {
@@ -520,7 +520,7 @@ func autoUpdateEnv(t *testing.T) *updateEnv {
 
 func TestAutoInstallUpdate(t *testing.T) {
 	e := autoUpdateEnv(t)
-	e.a.SetAutoUpdate(false)
+	e.a.Configure("autoupdate", "off")
 	e.a.autoInstallUpdate(e.ctx)
 	if e.installed(t) != "old" || len(e.launch) != 0 {
 		t.Fatal("installed with auto-update off")

@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -53,6 +55,61 @@ func (closedDesktop) Activate() error                  { return nil }
 
 // A bare --now finishes the waiting Desktop switch even when Claude Code is on a login baton hasn't saved, and leaves
 // that login alone.
+// printed is what baton prints for args.
+func printed(t *testing.T, jsonOut bool, args ...string) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stdout
+	os.Stdout = w
+	err = run(args, jsonOut)
+	os.Stdout = old
+	w.Close()
+	if err != nil {
+		t.Fatalf("baton %v: %v", args, err)
+	}
+	b, _ := io.ReadAll(r)
+	return string(b)
+}
+
+func TestConfigCommand(t *testing.T) {
+	t.Setenv("BATON_HOME", filepath.Join(t.TempDir(), ".baton"))
+	t.Setenv("BATON_CLAUDE_HOME", filepath.Join(t.TempDir(), ".claude"))
+	for _, c := range []struct{ args, want string }{
+		{"config cooldown 10 minutes", "cooldown is now 10m.\n"},
+		{"config cooldown", "cooldown is 10m (default 5m).\nHow long auto-switch rests after a switch.\nIt takes a time from 10s to 1d, like 5m, or off.\n"},
+		{"config", "cooldown      10m "},
+		{"config cooldown default", "cooldown is now 5m.\n"},
+		{"config autoupdate on", "autoupdate is now on.\n"},
+		{"config reset", "Every setting is back to its default.\n"},
+		{"config autoupdate", "autoupdate is off.\nInstall new versions of baton by itself.\nIt takes on or off.\n"},
+	} {
+		if got := printed(t, false, strings.Fields(c.args)...); got != c.want && (c.args != "config" || !strings.Contains(got, c.want)) {
+			t.Errorf("baton %s printed\n%s\nwant\n%s", c.args, got, c.want)
+		}
+	}
+	for _, args := range []string{"config", "config threshold", "config threshold 80"} { // for a script it is always all of them
+		var got map[string]any
+		if err := json.Unmarshal([]byte(printed(t, true, strings.Fields(args)...)), &got); err != nil || len(got) != len(state.AllSettings) {
+			t.Errorf("baton %s --json: %v, err %v", args, got, err)
+		} else if want := map[bool]float64{true: 80, false: 95}[args == "config threshold 80"]; got["threshold"] != want {
+			t.Errorf("baton %s --json: threshold %v", args, got["threshold"])
+		}
+	}
+	for args, want := range map[string]string{
+		"config treshold 80":   `no setting called "treshold"`,
+		"config treshold":      `no setting called "treshold"`,
+		"config threshold ten": "Pick a number from 20 to 100.",
+		"config reset all":     `no setting called "reset"`,
+	} {
+		if err := run(strings.Fields(args), false); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("baton %s: %v", args, err)
+		}
+	}
+}
+
 func TestBareNowOnlyMovesDesktop(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("BATON_HOME", filepath.Join(dir, ".baton"))

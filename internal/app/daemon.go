@@ -6,13 +6,10 @@ import (
 	"fmt"
 	"log"
 	"maps"
-	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -201,15 +198,13 @@ func (a *App) loop(ctx context.Context, refresh func()) {
 	}
 }
 
-// minPollEvery keeps a small pollEvery setting from polling faster than the tick's jitter allows.
-const minPollEvery = 20 * time.Second
-
-// pollEvery is the tick interval: the setting, at least minPollEvery, or a minute when unset or unreadable.
+// pollEvery is the time between two ticks: the setting, or a minute while settings.json can't be read.
 func (a *App) pollEvery() time.Duration {
-	if set, err := a.Store.Settings(); err == nil && set.PollEvery > 0 {
-		return max(set.PollEvery, minPollEvery)
+	set, err := a.Store.Settings()
+	if err != nil {
+		return time.Minute
 	}
-	return time.Minute
+	return set.PollEvery
 }
 
 type pollResult struct {
@@ -1110,67 +1105,6 @@ func clockLabel(t, now time.Time) string {
 		return t.Format("15:04")
 	}
 	return t.Format("Jan 2 15:04")
-}
-
-func (a *App) SetAutoSwitch(on bool) error {
-	return a.updateState(func(s *state.State) { s.AutoSwitch = on })
-}
-
-// SetThreshold sets the usage at which auto-switch moves to another account.
-func (a *App) SetThreshold(pct float64) error {
-	if pct < MinThreshold || pct > 100 {
-		return fmt.Errorf("Pick a number from %d to 100.", MinThreshold)
-	}
-	return a.updateSettings(func(s *state.Settings) { s.ThresholdPct = pct })
-}
-
-// MinThreshold keeps the switch point above the hysteresis margin, where it still means something.
-const MinThreshold = 20
-
-// ParseThreshold reads a threshold typed by a person: "85" or "85%".
-func ParseThreshold(s string) (float64, error) {
-	v, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(s), "%")), 64)
-	if err != nil || math.IsNaN(v) || v < MinThreshold || v > 100 {
-		return 0, fmt.Errorf("Pick a number from %d to 100.", MinThreshold)
-	}
-	return v, nil
-}
-
-// SetStrategy picks how auto-switch chooses the next account: "best" (most room) or "order" (by slot).
-func (a *App) SetStrategy(s string) error {
-	if s != engine.StrategyBest && s != engine.StrategyOrder {
-		return errors.New(`Use "best" (the account with the most room) or "order" (your accounts in order).`)
-	}
-	return a.updateSettings(func(set *state.Settings) { set.Strategy = s })
-}
-
-func (a *App) SetChatHandoff(on bool) error {
-	return a.updateSettings(func(s *state.Settings) { s.ChatHandoff = on })
-}
-
-// SetAutoContinue turns on or off waking a Claude Code session stopped by a limit once baton has switched.
-func (a *App) SetAutoContinue(on bool) error {
-	return a.updateSettings(func(s *state.Settings) { s.AutoContinue = on })
-}
-
-// SetAutoUpdate turns on or off installing a new baton release without asking.
-func (a *App) SetAutoUpdate(on bool) error {
-	return a.updateSettings(func(s *state.Settings) { s.AutoUpdate = on })
-}
-
-// updateSettings is updateState for settings.json.
-func (a *App) updateSettings(f func(s *state.Settings)) error {
-	unlock, err := a.Store.Lock()
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	set, err := a.Store.Settings()
-	if err != nil {
-		return err
-	}
-	f(&set)
-	return a.Store.SaveSettings(set)
 }
 
 // peopleErr names an account for the user, while baton.log gets logText, which names it by uuid only.

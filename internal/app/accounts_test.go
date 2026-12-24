@@ -545,9 +545,6 @@ func TestSetOrderRenumbers(t *testing.T) {
 	if err := e.a.SetOrder([]string{"home", "1"}); err == nil {
 		t.Fatal("naming the same account twice was accepted")
 	}
-	if err := e.a.SetStrategy("random"); err == nil {
-		t.Fatal("unknown strategy accepted")
-	}
 }
 
 func TestAddRefusesLoginThatIsNotTheNamedAccount(t *testing.T) {
@@ -572,7 +569,7 @@ func TestFirstAddTurnsAutoSwitchOn(t *testing.T) {
 	if st, _ := e.a.Store.State(); !st.AutoSwitch {
 		t.Fatal("auto-switch is off after the first account was added")
 	}
-	if err := e.a.SetAutoSwitch(false); err != nil {
+	if err := e.a.Configure("autoswitch", "off"); err != nil {
 		t.Fatal(err)
 	}
 	e.login(t, acctB, orgB, hour())

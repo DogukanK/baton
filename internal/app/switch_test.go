@@ -43,7 +43,7 @@ func newSwitchEnv(t *testing.T) *switchEnv {
 	e.a.now = func() time.Time { return time.Now().Add(e.skew) }
 	e.a.idle = func() (time.Duration, error) { return time.Hour, nil }
 	e.a.front = func() (bool, error) { return true, nil } // Desktop in front: the idle rule applies
-	e.a.SetChatHandoff(true)
+	e.a.Configure("handoff", "on")
 	oa := func(k state.AccountKey) map[string]any {
 		return map[string]any{"accountUuid": k.AccountUUID, "organizationUuid": k.OrgUUID, "emailAddress": k.AccountUUID + "@x.com"}
 	}
@@ -1423,7 +1423,7 @@ func TestDesktopSwitchesBeforeTheLimitAtAQuietMoment(t *testing.T) {
 		"baton can't tell if a command runs":  {func(e *switchEnv) { e.dt.cmdErr = errors.New("ps failed") }, "waiting for a quiet moment"},
 		"a chat is busy":                      {func(e *switchEnv) { e.chat(t, "2", "busy", time.Hour) }, "session busy"},
 		"the other account is filling up too": {func(e *switchEnv) { e.setPct(keyB, 88) }, "account still has room"},
-		"auto-switch was turned off since":    {func(e *switchEnv) { e.a.SetAutoSwitch(false) }, "account still has room"},
+		"auto-switch was turned off since":    {func(e *switchEnv) { e.a.Configure("autoswitch", "off") }, "account still has room"},
 	} {
 		e := newSwitchEnv(t)
 		e.nearLimit(t)
