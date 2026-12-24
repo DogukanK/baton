@@ -255,6 +255,9 @@ func TestGoOn(t *testing.T) {
 		{"the page's list is the newer one", main("a/o", entry("x", hours, armed)), page("a", entry("x", in2h, plain)), nil, false, nil,
 			`{"local_x":{"resetsAt":1798135200,"attempt":0,"optedIn":true,"armed":true}}`},
 
+		{"it stopped again, and only the page's list says so", main("a/o", entry("x", ago2h, armed)), page("a", entry("x", in2h, plain)), nil, true, nil,
+			`{"local_x":{"resetsAt":1798142400,"attempt":0,"optedIn":true,"armed":true}}`},
+
 		{"unticked for an earlier reset on another account", `{"windows":{"a/o":{` + entry("x", in2h, armed) + `},"c/q":{` + entry("x", ago2h, `"optedIn":false,"armed":false`) + `}}}`, `{}`, nil, true, nil,
 			`{"local_x":{"resetsAt":1798142400,"attempt":0,"optedIn":true,"armed":true}}`},
 		{"unticked at an earlier stop", main("a/o", entry("x", hours, `"optedIn":false,"armed":false`)), `{}`, x, false, nil,
@@ -266,6 +269,9 @@ func TestGoOn(t *testing.T) {
 		{"unticked so long ago that Desktop drops the entry", main("a/o", entry("x", hours, `"optedIn":false,"armed":false`)), `{}`, []StoppedChat{stopped("x", 12*time.Hour)}, false, nil, ""},
 		{"its limit reset too long ago for Desktop", main("a/o", ""), `{}`, []StoppedChat{over}, false, nil, ""},
 		{"unticked on the page", "", page("a", entry("x", in2h, `"optedIn":false`)), x, false, nil, ""},
+		{"unticked on the page after it stopped again", main("a/o", entry("x", ago2h, armed)), page("a", entry("x", in2h, `"optedIn":false`)), nil, true, nil, ""},
+		{"unticked on the page for the reset both lists have", main("a/o", entry("x", in2h, armed)), page("a", entry("x", in2h, `"optedIn":false`)), nil, true, nil, ""},
+		{"only in the page's list, which Desktop left behind", `{"choices":{},"migrated":["a"],"windows":{"a/o":{}}}`, page("a", entry("x", in2h, plain)), nil, true, nil, ""},
 		{"unticked on the new account", `{"windows":{"a/o":{` + entry("x", in2h, armed) + `},"b/p":{` + entry("x", in2h, `"optedIn":false,"armed":false`) + `}}}`, `{}`, nil, false, nil, ""},
 		{"it already went on three times without the user", main("a/o", entry("x", in2h, `"optedIn":true,"armed":true,"personCapped":true`)), `{}`, x, false, nil, ""},
 		{"switched off on the account it leaves", `{"choices":{"a":false}}`, `{}`, x, false, nil, ""},
