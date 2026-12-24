@@ -372,7 +372,7 @@ func TestTickSaysWhenTheActiveAccountHasRoomAgain(t *testing.T) {
 	if st := e.state(t); st.NotifiedAllExhausted || *st.ActiveCode != keyA {
 		t.Fatalf("after reset: %+v", st)
 	}
-	if !slices.Contains(e.notes, "work has room again. A session stopped by the limit goes on when you send it a message.") {
+	if !slices.Contains(e.notes, "work has room again. A session that waits at the limit goes on by itself.") {
 		t.Fatalf("notes = %q", e.notes)
 	}
 }

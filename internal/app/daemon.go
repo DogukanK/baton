@@ -994,7 +994,7 @@ func (a *App) autoSwitch(ctx context.Context) error {
 	case st.NotifiedAllExhausted && st.ActiveCode != nil && !engine.Exhausted(us[*st.ActiveCode], set, now):
 		// a target showing up is handled by the switch above; this is the active account's own reset
 		a.logf("account %s has room again", st.ActiveCode.AccountUUID)
-		a.notify(a.displayName(*st.ActiveCode) + " has room again. A session stopped by the limit goes on when you send it a message.")
+		a.notify(a.displayName(*st.ActiveCode) + " has room again. A session that waits at the limit goes on by itself.")
 		errs = append(errs, a.updateState(func(s *state.State) { s.NotifiedAllExhausted = false }))
 	}
 	if !d.Switch && st.AutoSwitch && st.ActiveCode != nil {
