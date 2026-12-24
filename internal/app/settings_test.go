@@ -61,6 +61,23 @@ func TestConfigure(t *testing.T) {
 	}
 }
 
+// Auto-switch isn't in settings.json, and a value that is there already needs no saving.
+func TestConfigureTouchesOnlyItsOwnFile(t *testing.T) {
+	e := newSwitchEnv(t)
+	p := filepath.Join(paths.Home(), "settings.json")
+	const theirs = `{"threshold": "80"}`
+	os.WriteFile(p, []byte(theirs), 0o600)
+	e.set(t, "autoswitch", "on")
+	if e.set(t, "threshold", "80"); readFile(t, p) != theirs || !e.state(t).AutoSwitch {
+		t.Fatalf("settings.json: %s, state %+v", readFile(t, p), e.state(t))
+	}
+	os.Remove(p)
+	os.Mkdir(p, 0o700) // an error means that nothing has changed
+	if err := e.a.Configure("autoswitch", "off"); err == nil || !e.state(t).AutoSwitch {
+		t.Errorf("err %v, state %+v", err, e.state(t))
+	}
+}
+
 // Keeping open sessions going is a setting of Claude Code's too.
 func TestConfigureSessions(t *testing.T) {
 	e := newEnv(t)

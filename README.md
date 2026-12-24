@@ -116,7 +116,7 @@ From the switch point on it doesn't wait until the account is full, if nobody wo
 
 Desktop goes by the account it is on, also when Claude Code is on another one. An automatic switch doesn't take it to an account baton has no working Desktop login for: Desktop would open at its login page. baton tells you instead. Pick **Switch Desktop now** and sign in there once.
 
-The notice has two buttons, **Switch Now** and **Wait 30 Minutes**. Until the switch the menu shows **Desktop switch waiting** and why, with the same two choices. Desktop reopens in the background, so it never takes focus.
+The notice has two buttons, **Switch Now** and **Wait 30 Minutes**. Until the switch the menu shows **Desktop switch waiting** and why, with the same two choices. Desktop reopens in the background, so it never takes focus. If you quit Desktop yourself, nothing has to restart and baton changes its account then.
 
 A restart ends the commands running in Desktop (the notice counts them) and an open incognito chat, which can't be brought back.
 
@@ -164,7 +164,7 @@ Rest the pointer on a setting in the menu to read what it does. Where the menu o
 
 | In the menu | `baton config` | Default |
 |---|---|---|
-| **Room the next account needs**: how many points below the switch point it has to be, so baton doesn't bounce between two nearly full accounts | `margin` | 10 |
+| **Room the next account needs**: how many points below the switch point it has to be, up to half of it, so baton doesn't bounce between two nearly full accounts | `margin` | 10 |
 | **Pause between switches**. An account that is used up is left after 5 minutes at the latest | `cooldown` | 5m |
 | **Stay if there is room again within**: Claude waits at a limit and goes on after the reset, and a switch would end that wait. With auto-continue on, Claude Code switches anyway | `stay` | 15m |
 | **Look whether to switch every**. Longer than 3 minutes would be too late for [auto-continue](#auto-continue-optional) in a terminal | `poll` | 1m |
@@ -179,7 +179,7 @@ Rest the pointer on a setting in the menu to read what it does. Where the menu o
 | **Switch it when it's safe** (`auto`), **Ask me before restarting it** (`ask`) or **Leave it alone** (`off`) | `desktop` | auto |
 | **Tell me before it restarts**: how long before | `notice` | 2m |
 | **If a chat waits for your answer**: the same, while a restart would lose its question | `chatnotice` | 10m |
-| **Postpone for**: how long Postpone holds a switch back | `postpone` | 30m |
+| **Postpone for**: how long Postpone holds a restart back | `postpone` | 30m |
 | **Switch early when quiet for**: after this long with nothing going on, Desktop leaves an account that is only nearly full | `quiet` | 5m |
 | **You're away after**: while Desktop is in front, it restarts only this long after your last key or click | `away` | 1m |
 </details>
@@ -190,7 +190,7 @@ Rest the pointer on a setting in the menu to read what it does. Where the menu o
 | In the menu | `baton config` | Default |
 |---|---|---|
 | **Tell me about every step** (`all`), or **Only what needs me or went wrong** (`important`) | `notifications` | all |
-| **Warn before the switch point**: how many points before | `warn` | 10 |
+| **Warn before the switch point**: how many points before, up to half of it | `warn` | 10 |
 </details>
 
 <details>
@@ -216,7 +216,7 @@ Rest the pointer on a setting in the menu to read what it does. Where the menu o
 
 Times are written like `90s`, `5m` or `1h30m`, and most waits can be `off`.
 
-The settings are saved in `~/.baton/settings.json`, except for auto-switch and **Keep open sessions going**, which is a setting of Claude Code's own. You can edit the file by hand. If baton can't read a value, it does nothing by itself until that is fixed, and says so in the menu. A name it doesn't know has no effect, and baton tells you.
+The settings are saved in `~/.baton/settings.json`, except for auto-switch and **Keep open sessions going**, which is a setting of Claude Code's own. You can edit the file by hand. If baton can't read a value, it does nothing by itself until that is fixed, and says so in the menu. A name it doesn't know has no effect and stays in the file, and baton tells you.
 
 ### Accounts
 

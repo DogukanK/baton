@@ -114,6 +114,40 @@ func TestUnknownSettings(t *testing.T) {
 	}
 }
 
+// Saving changes baton's own settings. The other names in the file stay: another version may read them, and a slip of the
+// user's must not be gone, and the word about it, before they have put it right.
+func TestSavingKeepsWhatNothingReads(t *testing.T) {
+	s := open(t)
+	p := filepath.Join(s.dir, "settings.json")
+	const theirs = `"dekstop": "off", "later": {"y": [1.50, null, 12345678901234567890]}`
+	for json, want := range map[string]string{
+		`{` + theirs + `, "threshold": 80, "keepSessions": true}`: theirs, // the last one was baton 0.3.0's own
+		`{` + theirs + `, "desktop": "of"}`:                       theirs,
+		`{` + theirs:                                              ``, // nobody can say what is in there
+		`null`:                                                    ``,
+	} {
+		os.WriteFile(p, []byte(json), 0o600)
+		set := DefaultConfig().Settings
+		set.WarnPct = 7
+		if err := s.SaveSettings(set); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.Settings(); err != nil || got != set {
+			t.Errorf("%s: %+v, err %v", json, got, err)
+		}
+		b, _ := os.ReadFile(p)
+		text := strings.Join(strings.Fields(string(b)), "")
+		if strings.Contains(text, "keepSessions") || strings.Contains(text, `"threshold"`) {
+			t.Errorf("%s: an old name stays: %s", json, b)
+		}
+		for _, part := range []string{`"dekstop":"off"`, `"later":{"y":[1.50,null,12345678901234567890]}`} {
+			if strings.Contains(text, part) != (want != "") {
+				t.Errorf("%s: saved as %s", json, b)
+			}
+		}
+	}
+}
+
 // A number or a time out of range counts as the nearest one in it.
 func TestSettingsOutOfRange(t *testing.T) {
 	got, err := settingsFrom(t, `{"thresholdPct": 0, "hysteresisPct": -5, "pollEvery": "1s", "readEvery": "1m0s", "cooldown": "0s", "inputIdle": "90 days"}`)
@@ -122,6 +156,10 @@ func TestSettingsOutOfRange(t *testing.T) {
 		t.Fatalf("got %+v, err %v", got, err)
 	}
 	if got, err := settingsFrom(t, `{"thresholdPct": 500}`); err != nil || got.ThresholdPct != 100 {
+		t.Fatalf("got %+v, err %v", got, err)
+	}
+	if got, err := settingsFrom(t, `{"cooldown": "99999999999999 days", "keepCopies": "9999999999h 9999999999h", "notice": "0.2s"}`); err != nil ||
+		got.Cooldown != 24*time.Hour || got.KeepCopies != 365*24*time.Hour || got.DesktopNotice != 30*time.Second {
 		t.Fatalf("got %+v, err %v", got, err)
 	}
 }
@@ -231,6 +269,7 @@ func TestSettingValues(t *testing.T) {
 		{"cooldown", "5 mins", "5m"}, {"cooldown", "1 hr 2 min 3 secs", "1h2m3s"}, {"cooldown", "2hrs", "2h"}, {"cooldown", "5 ms", ""}, {"cooldown", "5 hs", ""},
 		{"cooldown", "5m0s", "5m"}, {"cooldown", "1 Day", "1d"}, {"cooldown", "off", "off"}, {"cooldown", "0", "off"}, {"cooldown", "0s", "off"},
 		{"cooldown", "5", ""}, {"cooldown", "25h", ""}, {"cooldown", "-5m", ""}, {"cooldown", "5 apples", ""}, {"cooldown", "", ""}, {"cooldown", "5m x", ""},
+		{"cooldown", "10.5s", "11s"}, {"cooldown", "2.3h", "2h18m"}, {"cooldown", "0.4s", ""}, {"cooldown", "99999999999999d", ""}, // whole seconds
 		{"poll", "10s", ""}, {"poll", "off", ""}, {"poll", "0", ""}, {"poll", "3m", "3m"}, {"poll", "4m", ""},
 		{"refresh", "2m", ""}, {"refresh", "15m", "15m"},
 		{"strategy", "order", "order"}, {"strategy", "ORDER", "order"}, {"strategy", "random", ""},
@@ -248,6 +287,9 @@ func TestSettingValues(t *testing.T) {
 			t.Errorf("%s %q was taken: %q", c.name, c.in, x.Text(cfg))
 		case c.want != "" && (err != nil || x.Text(cfg) != c.want):
 			t.Errorf("%s %q gives %q, err %v, want %q", c.name, c.in, x.Text(cfg), err, c.want)
+		}
+		if d, ok := x.get(cfg).(time.Duration); ok && d%time.Second != 0 {
+			t.Errorf("%s %q is %v, but shown as %s", c.name, c.in, d, x.Text(cfg))
 		}
 	}
 	if x, ok := FindSetting("Threshold"); !ok || x.Name != "threshold" {

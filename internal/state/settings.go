@@ -108,7 +108,7 @@ var AllSettings = []Setting{
 		key:  "menuBar", at: func(c *Config) any { return &c.MenuBar }},
 
 	{Name: "margin", Group: "Switching", Label: "Room the next account needs", Default: "10", values: points(0, 50, "", ""), Offer: []string{"5", "10", "20", "30"},
-		Help: "how many points below the switch point the next account has to be",
+		Help: "how many points below the switch point the next account has to be, up to half of it",
 		key:  "hysteresisPct", at: func(c *Config) any { return &c.HysteresisPct }},
 	{Name: "cooldown", Group: "Switching", Label: "Pause between switches", Default: "5m", values: span(10*time.Second, 24*time.Hour, "off", "None"), Offer: []string{"off", "1m", "5m", "15m", "1h"},
 		Help: "how long auto-switch rests after a switch",
@@ -133,7 +133,7 @@ var AllSettings = []Setting{
 		Help: "how long before a restart baton tells you when a chat waits for your answer, which would be lost",
 		key:  "chatNotice", at: func(c *Config) any { return &c.ChatNotice }},
 	{Name: "postpone", Group: "Claude Desktop", Label: "Postpone for", Default: "30m", values: span(time.Minute, MaxPostpone, "", ""), Offer: []string{"15m", "30m", "1h", "2h"},
-		Help: "how long Postpone holds a switch back",
+		Help: "how long Postpone holds a restart back",
 		key:  "postpone", at: func(c *Config) any { return &c.Postpone }},
 	{Name: "quiet", Group: "Claude Desktop", Label: "Switch early when quiet for", Default: "5m", values: span(time.Minute, 24*time.Hour, "off", "Never early"), Offer: []string{"off", "5m", "15m", "30m"},
 		Help: "after this long with nothing going on, Desktop leaves an account that is only nearly full",
@@ -146,7 +146,7 @@ var AllSettings = []Setting{
 		Help: "what baton tells you",
 		key:  "notifications", at: func(c *Config) any { return &c.Notifications }},
 	{Name: "warn", Group: "Notifications", Label: "Warn before the switch point", Default: "10", values: points(1, 50, "off", "Don't warn"), Offer: []string{"off", "5", "10", "20"},
-		Help: "how many points before the switch point baton tells you",
+		Help: "how many points before the switch point baton tells you, up to half of it",
 		key:  "warnPct", at: func(c *Config) any { return &c.WarnPct }},
 
 	{Name: "sessions", Group: "Chats and sessions", Label: "Keep open sessions going", Default: "off", values: onOff{},
@@ -278,16 +278,13 @@ func (s *Store) settings() (set Settings, unknown []string, err error) {
 		return c.Settings, nil, err
 	}
 	for _, name := range slices.Sorted(maps.Keys(file)) {
-		i := slices.IndexFunc(AllSettings, func(x Setting) bool {
-			return x.key != "" && (strings.EqualFold(name, x.key) || strings.EqualFold(name, x.Name))
-		})
-		if i < 0 {
-			if name != "keepSessions" { // baton 0.3.0 had it here; now it is in Claude Code's settings alone
+		x, ok := named(name)
+		if !ok {
+			if name != formerKey {
 				unknown = append(unknown, name)
 			}
 			continue
 		}
-		x := AllSettings[i]
 		err := x.load(&c, file[name])
 		if err != nil {
 			err = fmt.Errorf("%s: %w", name, err)
@@ -301,6 +298,20 @@ func (s *Store) settings() (set Settings, unknown []string, err error) {
 		as[x.Name] = name
 	}
 	return c.Settings, unknown, nil
+}
+
+// formerKey is a setting that baton 0.3.0 had in settings.json. Now it is in Claude Code's settings alone.
+const formerKey = "keepSessions"
+
+// named is the setting that name in settings.json stands for.
+func named(name string) (Setting, bool) {
+	i := slices.IndexFunc(AllSettings, func(x Setting) bool {
+		return x.key != "" && (strings.EqualFold(name, x.key) || strings.EqualFold(name, x.Name))
+	})
+	if i < 0 {
+		return Setting{}, false
+	}
+	return AllSettings[i], true
 }
 
 // load sets x to what settings.json has for it: what Set takes, or what SaveSettings writes. A number or a time out of
@@ -321,8 +332,16 @@ func (x Setting) load(c *Config, b []byte) error {
 	return nil
 }
 
+// SaveSettings writes settings.json. What is in it under names that nothing reads stays.
 func (s *Store) SaveSettings(v Settings) error {
+	var was map[string]json.RawMessage
+	_ = s.load("settings.json", &was) // unreadable: it is replaced
 	file := map[string]any{}
+	for name, value := range was {
+		if _, ok := named(name); !ok && name != formerKey {
+			file[name] = value
+		}
+	}
 	for _, x := range AllSettings {
 		if x.key == "" {
 			continue
@@ -484,11 +503,13 @@ var units = []unit{{"day", "day", 24 * time.Hour}, {"hour", "hr", time.Hour}, {"
 
 var spanPart = regexp.MustCompile(`^(\d+(?:\.\d+)?) *([a-z]+) *`)
 
-// readSpan reads a time as people write it: "90s", "1h30m", "5 minutes", "2 hrs", "1 day".
+// readSpan reads a time as people write it: "90s", "1h30m", "5 minutes", "2 hrs", "1 day". It is in whole seconds, as
+// writeSpan shows it.
 func readSpan(s string) (d time.Duration, ok bool) {
 	if s == "0" {
 		return 0, true
 	}
+	secs := 0.0
 	for s != "" {
 		m := spanPart.FindStringSubmatch(s)
 		if m == nil {
@@ -501,10 +522,13 @@ func readSpan(s string) (d time.Duration, ok bool) {
 		if i < 0 || err != nil {
 			return 0, false
 		}
-		d += time.Duration(n * float64(units[i].d))
+		secs += n * units[i].d.Seconds()
 		s, ok = s[len(m[0]):], true
 	}
-	return d, ok
+	if secs > 0 { // so little isn't none, and 30 years are more than any setting takes
+		secs = min(max(math.Round(secs), 1), 1e9)
+	}
+	return time.Duration(secs) * time.Second, ok
 }
 
 func writeSpan(d time.Duration, sep string, part func(n string, u unit) string) string {

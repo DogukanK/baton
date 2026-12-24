@@ -38,7 +38,7 @@ An account is the pair of account id and org id, because limits are per subscrip
 
 `state.AllSettings` is one table with a row for each setting: its name in `baton config`, its label and submenu, what it does, its default, what it takes and its key in `settings.json`. The file, the command and the Settings menu are made from it. A new setting is a field in `state.Settings`, a row, and the code that goes by it; tests fail when a field has no row or the README doesn't list it.
 
-The numbers in this document are the defaults, with the setting's name behind them. A number or a time out of range in `settings.json` counts as the nearest one in it. With any other value baton can't read, it does nothing by itself, since it can't know what the user wants, and says so in the menu, in a notification and in the doctor. A name in the file can be the setting's key or its name in `baton config`, in any case. One that nothing reads doesn't stop baton, because another version may have written it, but a notification, the doctor and `baton config` name it.
+The numbers in this document are the defaults, with the setting's name behind them. A number or a time out of range in `settings.json` counts as the nearest one in it. With any other value baton can't read, it does nothing by itself, since it can't know what the user wants, and says so in the menu, in a notification and in the doctor. A name in the file can be the setting's key or its name in `baton config`, in any case. One that nothing reads doesn't stop baton, because another version may have written it, and stays when baton saves the file, but a notification, the doctor and `baton config` name it.
 
 Some things are fixed on purpose:
 

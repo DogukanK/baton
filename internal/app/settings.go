@@ -3,7 +3,6 @@ package app
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -66,14 +65,21 @@ func (a *App) Configure(name, value string) error {
 	if err != nil {
 		return err
 	}
+	was := c.Settings
 	if err := x.Set(&c, value); err != nil {
 		return err
 	}
-	return a.saveConfig(c)
+	if c.Settings != was {
+		if err := a.Store.SaveSettings(c.Settings); err != nil {
+			return err
+		}
+	}
+	return a.saveAutoSwitch(c)
 }
 
-// saveConfig saves c, but for what is in Claude Code's settings. The caller holds the store lock.
-func (a *App) saveConfig(c state.Config) error {
+// saveAutoSwitch saves what is in state.json of c, and drops a waiting Desktop switch that c rules out. The caller holds the
+// store lock.
+func (a *App) saveAutoSwitch(c state.Config) error {
 	st, err := a.Store.State()
 	if err != nil {
 		return err
@@ -82,7 +88,7 @@ func (a *App) saveConfig(c state.Config) error {
 	if c.Desktop == state.DesktopOff && staysOff(st) { // now, not with the next tick: the menu would still offer it
 		st.ClearPending()
 	}
-	return errors.Join(a.Store.SaveSettings(c.Settings), a.Store.SaveState(st))
+	return a.Store.SaveState(st)
 }
 
 // ResetConfig puts every setting back to its default, also when settings.json can't be read any more. What the user wrote
@@ -92,7 +98,10 @@ func (a *App) ResetConfig() error {
 	if err != nil {
 		return err
 	}
-	err = a.saveConfig(state.DefaultConfig())
+	c := state.DefaultConfig()
+	if err = a.Store.SaveSettings(c.Settings); err == nil {
+		err = a.saveAutoSwitch(c)
+	}
 	unlock()
 	if err != nil {
 		return err
