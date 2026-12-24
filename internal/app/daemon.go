@@ -42,6 +42,7 @@ const (
 // fetchSched is one account's usage schedule, in memory only.
 type fetchSched struct {
 	at, until time.Time     // last usage attempt; no attempt before until (HTTP 429)
+	refusal   string        // that 429
 	backoff   time.Duration // last 429 wait without Retry-After; 0 after a success
 }
 
@@ -598,13 +599,23 @@ func (a *App) schedule(rs []pollResult, now time.Time) {
 				f.backoff = min(max(2*f.backoff, backoffFirst), backoffMax)
 				wait = f.backoff
 			}
-			f.until = now.Add(wait)
+			f.until, f.refusal = now.Add(wait), r.err.Error()
 			a.logf("account %s: usage rate limited, next try in %s", r.key.AccountUUID, wait.Round(time.Second))
 		} else if r.err == nil {
 			f.backoff = 0
 		}
 		a.fetch[r.key] = f
 	}
+}
+
+// refused is the answer because of which k's usage isn't asked for at now; "" when there is none.
+func (a *App) refused(k state.AccountKey, now time.Time) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if f := a.fetch[k]; now.Before(f.until) {
+		return f.refusal
+	}
+	return ""
 }
 
 // poll reads one account's usage. The active account's live token belongs to Claude Code and is never
@@ -869,8 +880,8 @@ func hasUnsaved(k state.AccountKey) bool { _, err := os.Stat(unsavedMarker(k)); 
 
 // saveReadings merges poll results into usage and accounts under the store lock, re-reading both first so a
 // concurrent CLI change survives. A failed reading keeps the last numbers and FetchedAt (the last good
-// reading); a 429 does not even record the error while that reading is younger than staleAfter, unless it replaces
-// a login error: the login works again by then.
+// reading); a 429 does not even record the error until that reading is staleAfter old, unless it replaces a login
+// error: the login works again by then.
 // It returns the accounts that just became unhealthy.
 func (a *App) saveReadings(rs []pollResult, now time.Time) (sick []state.AccountKey, err error) {
 	unlock, err := a.Store.Lock()
@@ -929,6 +940,12 @@ func (a *App) saveReadings(rs []pollResult, now time.Time) (sick []state.Account
 			}
 		case r.healthy:
 			x.RefreshFailures, x.Unhealthy = 0, false
+		}
+	}
+	for k, u := range us { // a refusal can last longer than that, and nobody asks meanwhile
+		if why := a.refused(k, now); why != "" && u.Err == "" && now.Sub(u.FetchedAt) >= staleAfter {
+			u.Err, u.ReadFailed = why, true
+			us[k] = u
 		}
 	}
 	if err := a.Store.SaveUsage(us); err != nil {

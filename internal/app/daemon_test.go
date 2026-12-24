@@ -859,6 +859,32 @@ func TestTick429OnStaleReadingSetsErr(t *testing.T) {
 	}
 }
 
+// The endpoint can refuse for over an hour. The numbers from before that count as a good reading for half an hour, not
+// until it is asked again.
+func TestReadingAgesWhileTheEndpointRefuses(t *testing.T) {
+	e := newSwitchEnv(t)
+	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 50, "at-B": 20}}
+	api.serve(t, e)
+	e.kc.Set("baton", acctB+":"+orgB+":code", []byte(credsJSON("B", time.Now().Add(24*time.Hour))))
+	e.tickAt(t, 0)
+	api.set(func() { api.limit = map[string]string{"at-B": "3600"} })
+	const refused = "GET /api/oauth/usage: HTTP 429"
+	for _, c := range []struct {
+		at  time.Duration
+		err string
+	}{{3 * time.Minute, ""}, {29 * time.Minute, ""}, {31 * time.Minute, refused}, {62 * time.Minute, refused}} {
+		e.tickAt(t, c.at)
+		if u := e.usage(t)[keyB]; u.Err != c.err || u.ReadFailed != (c.err != "") || u.FiveHour == nil || u.FiveHour.Pct != 20 || api.count("at-B") != 2 {
+			t.Fatalf("at %v: asked %d times, usage = %+v", c.at, api.count("at-B"), u)
+		}
+	}
+	api.set(func() { api.limit = nil })
+	e.tickAt(t, 64*time.Minute)
+	if u := e.usage(t)[keyB]; u.Err != "" || u.ReadFailed || api.count("at-B") != 3 {
+		t.Fatalf("asked again: %d times, usage = %+v", api.count("at-B"), u)
+	}
+}
+
 func TestTickFetchesEachAccountEvery3Minutes(t *testing.T) {
 	e := newSwitchEnv(t)
 	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 50, "at-B": 10}}
