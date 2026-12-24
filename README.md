@@ -112,8 +112,6 @@ Only when all of these hold:
 - the account Desktop is on has run out and the one it would move to hasn't (only for an automatic switch: when you pick an account, Desktop doesn't wait for this),
 - 2 minutes have passed since baton told you the switch is coming. If a chat is waiting for your answer it is 10 minutes, and baton says so, because its question may not survive the restart.
 
-Would you rather decide yourself? With **Settings > Claude Desktop > Ask me before restarting it** nothing restarts until you click **Switch Now**. With **Leave it alone** baton only switches Claude Code, and Desktop moves only when you ask for it by name: `baton switch <account> --now`.
-
 From the switch point on it doesn't wait until the account is full, if nobody would notice the restart: no keyboard or mouse for 5 minutes, no chat that worked or asked you something in that time, and no command running in the background or in one of Desktop's terminals.
 
 Desktop goes by the account it is on, also when Claude Code is on another one. An automatic switch doesn't take it to an account baton has no working Desktop login for: Desktop would open at its login page. baton tells you instead. Pick **Switch Desktop now** and sign in there once.
@@ -121,6 +119,8 @@ Desktop goes by the account it is on, also when Claude Code is on another one. A
 The notice has two buttons, **Switch Now** and **Wait 30 Minutes**. Until the switch the menu shows **Desktop switch waiting** and why, with the same two choices. Desktop reopens in the background, so it never takes focus.
 
 A restart ends the commands running in Desktop (the notice counts them) and an open incognito chat, which can't be brought back.
+
+Would you rather decide yourself? With **Settings > Claude Desktop > Ask me before restarting it** nothing restarts until you click **Switch Now**. With **Leave it alone** baton only switches Claude Code, and Desktop moves only when you ask for it by name: `baton switch <account> --now`.
 </details>
 
 <details>
@@ -135,7 +135,7 @@ A restart ends the commands running in Desktop (the notice counts them) and an o
 <details>
 <summary><b>Chat handoff (optional, off by default)</b></summary>
 
-Desktop's Chat tab history lives on Anthropic's servers, per account. Turn on **Settings > Chats and sessions > Chat handoff (unofficial)** and the menu gets **Continue a chat from**, with the 15 latest chats of the account Desktop was on before. Pick one and baton copies it to the clipboard as a transcript and brings Desktop to the front. Start a new chat and paste. baton never sends anything and never creates a chat. Long chats are cut to about 150,000 characters: the first message and the newest turns. Each transcript is also saved in `~/.baton/handoff/`; baton deletes them after 30 days.
+Desktop's Chat tab history lives on Anthropic's servers, per account. Turn on **Settings > Chats and sessions > Chat handoff (unofficial)** and the menu gets **Continue a chat from**, with the 15 latest chats of the account Desktop was on before. Pick one and baton copies it to the clipboard as a transcript and brings Desktop to the front. Start a new chat and paste. baton never sends anything and never creates a chat. Long chats are cut to about 150,000 characters: the first message and the newest turns. Each transcript is also saved in `~/.baton/handoff/`; baton deletes them after 30 days, or [when you say](#settings).
 </details>
 
 ## Settings
