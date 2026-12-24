@@ -79,7 +79,8 @@ const (
 	prefsFile  = "claude_desktop_config.json"
 	prefsChats = "autoResumeRateLimit."      // + account: its chats
 	prefsOn    = "autoResumeRateLimitOptIn." // + account: false once the user switched it off
-	listSpan   = 6 * time.Hour               // see kept
+	// ListSpan is how long after its reset Desktop still goes on with a chat on its list. Then it drops the chat.
+	ListSpan = 6 * time.Hour
 )
 
 // waiting is a chat's entry in either list.
@@ -99,7 +100,7 @@ func parseWaiting(raw json.RawMessage) (w waiting, ok bool) {
 
 // kept reports whether Desktop keeps an entry with this reset at now. It drops those far from now either way.
 func kept(reset float64, now time.Time) bool {
-	return math.Abs(reset-float64(now.Unix())) < listSpan.Seconds()
+	return math.Abs(reset-float64(now.Unix())) < ListSpan.Seconds()
 }
 
 // GoOn makes the chats that a usage limit stopped go on by themselves under account to, which Desktop changes to: those
@@ -163,7 +164,7 @@ func GoOn(desktopDir string, from, to state.AccountKey, also []StoppedChat, live
 	if !at.IsZero() && !off(from.AccountUUID) {
 		for _, c := range also {
 			_, ok := going[c.ID]
-			if ok || refused[c.ID] >= float64(c.Limit.At.Unix()) || !c.Limit.Resets.IsZero() && now.Sub(c.Limit.Resets) >= listSpan {
+			if ok || refused[c.ID] >= float64(c.Limit.At.Unix()) || !c.Limit.Resets.IsZero() && now.Sub(c.Limit.Resets) >= ListSpan {
 				continue // with room again for that long, Desktop would have let it go too
 			}
 			going[c.ID] = waiting{Attempt: new(int)}

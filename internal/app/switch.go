@@ -590,7 +590,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		}
 	}
 
-	a.checkLogin(true) // Desktop's last word on the login it had, which is saved now
+	atLoginPage := a.checkLogin(true) // Desktop's last word on the login it had, which is saved now
 	// Save the outgoing login under the account Desktop is really signed in to (adopting it if baton knows it).
 	prev := st.ActiveDesktop
 	cur, err := desktop.CurrentAccountUUID()
@@ -637,8 +637,16 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	// a switch back stays pending instead of taking this one away.
 	works := false
 	still, err := a.ifPending(target, func(s *state.State) {
+		switch {
+		case s.LoginCheck != nil && atLoginPage: // kept until the switch is done: a retry has to know this too
+			s.LoginCheck.SignedOut = true
+		case running || st.RelaunchDesktop: // Desktop has been open, even if its log doesn't say on which account
+			hadTurn(s)
+		default:
+			s.LoginCheck = nil
+		}
 		works = saved && !s.DesktopSignedOut(cur)
-		s.DesktopHalfRestored, s.ActiveDesktop, s.LoginCheck = true, prev, nil
+		s.DesktopHalfRestored, s.ActiveDesktop = true, prev
 	})
 	if err != nil {
 		return abort("couldn't save baton's state", err)
@@ -687,19 +695,21 @@ func newLoginCheck(to state.AccountKey, chats map[string]time.Time) *state.Login
 	return &state.LoginCheck{To: to, At: now, LogFrom: desktop.LogEnd(), Chats: chats, ChatsAt: now}
 }
 
-// checkLogin finds out whether the login a switch gave Desktop works. When Desktop came up at its login page instead, it
-// tells the user, unless Desktop is leaving that page right now. No automatic switch goes to that account then until a
-// new login has been saved.
-func (a *App) checkLogin(leaving bool) {
-	if err := a.readLoginCheck(leaving); err != nil {
+// checkLogin finds out whether the login a switch gave Desktop works. When Desktop came up at its login page instead, no
+// automatic switch goes to that account until a new login has been saved, and the user is told. Not by a switch that is
+// leaving that page, though: if it doesn't go through, the next tick tells them.
+func (a *App) checkLogin(leaving bool) (atLoginPage bool) {
+	atLoginPage, err := a.readLoginCheck(leaving)
+	if err != nil {
 		a.logf("check Claude Desktop's login: %v", err)
 	}
+	return atLoginPage
 }
 
-func (a *App) readLoginCheck(leaving bool) error {
+func (a *App) readLoginCheck(leaving bool) (atLoginPage bool, err error) {
 	st, err := a.Store.State()
 	if err != nil || st.LoginCheck == nil {
-		return err
+		return false, err
 	}
 	c := *st.LoginCheck
 	in, err := desktop.SignInSince(c.LogFrom)
@@ -708,15 +718,15 @@ func (a *App) readLoginCheck(leaving bool) error {
 	}
 	late := time.Since(c.At) > loginCheckFor
 	if in.Account == "" && (c.SignedOut || !in.Page && !late) {
-		return nil // nothing new
+		return c.SignedOut, nil // nothing new
 	}
 	unlock, err := a.Store.Lock()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer unlock()
 	if st, err = a.Store.State(); err != nil || st.LoginCheck == nil || !st.LoginCheck.At.Equal(c.At) { // Desktop has been switched since
-		return err
+		return false, err
 	}
 	if !in.Page {
 		if in.Account == "" {
@@ -725,30 +735,24 @@ func (a *App) readLoginCheck(leaving bool) error {
 		if in.Account != "" && in.Account != c.To.AccountUUID {
 			// The user signed in to another account, at the login page or after signing out: this login is over.
 			if err := a.markDesktop(c.To.AccountUUID, false); err != nil {
-				return err
+				return false, err
 			}
-		} else { // the chats of that switch have had their turn
-			if st.WentOn == nil {
-				st.WentOn = map[string]time.Time{}
-			}
-			maps.DeleteFunc(st.WentOn, func(_ string, at time.Time) bool { return time.Since(at) >= goOnSpan })
-			maps.Copy(st.WentOn, st.LoginCheck.Chats)
+			st.LoginCheck = nil
+		} else {
+			hadTurn(&st)
 		}
-		st.LoginCheck = nil
-		return a.Store.SaveState(st)
+		return false, a.Store.SaveState(st)
 	}
 	a.logf("Claude Desktop came up at its login page for account %s", c.To.AccountUUID)
-	if err := a.markDesktop(c.To.AccountUUID, false); err != nil {
-		return err
+	if err := a.markDesktop(c.To.AccountUUID, false); err != nil || leaving {
+		return true, err
 	}
 	st.LoginCheck.SignedOut = true
 	if err := a.Store.SaveState(st); err != nil {
-		return err
+		return true, err
 	}
-	if !leaving {
-		a.notify("Claude Desktop came up at its login page. Sign in to " + a.displayName(c.To) + " there once: from then on baton switches it by itself.")
-	}
-	return nil
+	a.notify("Claude Desktop came up at its login page. Sign in to " + a.displayName(c.To) + " there once: from then on baton switches it by itself.")
+	return true, nil
 }
 
 // markDesktop records whether baton has a login for Desktop that works for the accounts with this uuid. The caller holds
@@ -880,6 +884,24 @@ func (a *App) goOn(from *state.AccountKey, to state.AccountKey, only map[string]
 		}
 	}
 	return chats, errors.Join(err, gerr)
+}
+
+// hadTurn ends the wait for a word from Desktop after the last switch. It has been open since, so the chats of that switch
+// had their turn, unless it got them too late to go on with.
+func hadTurn(s *state.State) {
+	c := s.LoginCheck
+	if c == nil {
+		return
+	}
+	s.LoginCheck = nil
+	if time.Since(c.ChatsAt) >= sessions.ListSpan {
+		return
+	}
+	if s.WentOn == nil {
+		s.WentOn = map[string]time.Time{}
+	}
+	maps.DeleteFunc(s.WentOn, func(_ string, at time.Time) bool { return time.Since(at) >= goOnSpan })
+	maps.Copy(s.WentOn, c.Chats)
 }
 
 // keepGoingOn enters the chats of the last switch anew every few hours while Desktop stays closed: it drops those that

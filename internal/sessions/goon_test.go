@@ -272,7 +272,9 @@ func TestGoOn(t *testing.T) {
 		{"switched off there on the page", "", `{"preferences":{"epitaxyPrefs":{"autoResumeRateLimitOptIn.a":false,"autoResumeRateLimit.a":{` + entry("x", in2h, plain) + `}}}}`, x, false, nil, ""},
 		{"switched off on a third account it waits on", `{"choices":{"c":false},"windows":{"c/q":{` + entry("x", in2h, armed) + `}}}`, `{}`, nil, false, nil, ""},
 		{"switched off on the new account", `{"choices":{"b":false},"windows":{"a/o":{` + entry("x", in2h, armed) + `}}}`, `{}`, z, false, nil, ""},
-		{"too old for Desktop", main("a/o", entry("x", hours, armed)), `{}`, nil, false, nil, ""},
+		{"10 minutes too old for Desktop", main("a/o", entry("x", "1798113000", armed)), `{}`, nil, false, nil, ""},
+		{"10 minutes before that", main("a/o", entry("x", "1798114200", armed)), `{}`, nil, false, nil,
+			`{"local_x":{"resetsAt":1798135200,"attempt":0,"optedIn":true,"armed":true}}`},
 		{"not on the new account", main("a/o", entry("other", in2h, armed)), `{}`, []StoppedChat{stopped("another", time.Hour)}, false, nil, ""},
 		{"odd entries", main("a/o", `"local_x":7,"local_y":{"resetsAt":"soon","attempt":0,"optedIn":true,"armed":true},"local_z":{"resetsAt":`+in2h+`,"attempt":0.5,"optedIn":true,"armed":true}`), `{}`, nil, false, nil, ""},
 		{"the user typed the next message already", main("a/o", entry("x", in2h, armed)), `{}`, x, false, func(desk string) {

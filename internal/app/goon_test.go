@@ -190,28 +190,44 @@ func TestAStoppedChatGoesOnOnlyOnce(t *testing.T) {
 	}
 }
 
-// Desktop never came up signed in after the last switch, so nothing went on there, and by now it has let the chats go.
-// The next switch takes them up.
+// By the next switch Desktop has let a chat of the last one go. Unless it had its turn there, that switch takes it up.
 func TestStoppedChatsStillGoOnAfterTheNextSwitch(t *testing.T) {
-	for _, atLogin := range []bool{false, true} { // else closed all the while
+	for name, c := range map[string]struct {
+		closed bool
+		late   bool          // it quit only after baton had given up on that
+		passed time.Duration // since baton entered it in Desktop's list
+		says   []string
+		want   int
+	}{
+		"Desktop was closed all the while":   {closed: true, want: 1},
+		"it stood at its login page":         {says: []string{desktopStarts, atLoginPage}, want: 1},
+		"they signed in there after 7 hours": {passed: 7 * time.Hour, says: []string{desktopStarts, atLoginPage, leftSignIn, signedIn(keyB)}, want: 1},
+		"they signed in there after 5 hours": {passed: 5 * time.Hour, says: []string{desktopStarts, atLoginPage, leftSignIn, signedIn(keyB)}},
+		"it was open, but its log is silent": {},
+		"that, and it took long to quit":     {late: true},
+	} {
 		e := newSwitchEnv(t)
 		e.setPct(keyA, 10)
 		e.a.Store.SaveSettings(state.Settings{AutoContinue: true})
 		desktopChat(t, "week", "seven_day", "weekly", time.Now().Add(50*time.Hour))
-		e.dt.running = atLogin
+		e.dt.running = !c.closed
 		e.pendingB(t)
 		if switched, _, err := e.a.TryDesktop(context.Background(), true); !switched || err != nil || len(goingOn(t, keyB)) != 1 {
-			t.Fatal(switched, err)
+			t.Fatal(name, switched, err)
 		}
-		if atLogin {
-			desktopLogs(t, desktopStarts, atLoginPage)
-		}
+		e.a.updateState(func(s *state.State) { s.LoginCheck.ChatsAt = time.Now().Add(-c.passed) })
+		desktopLogs(t, c.says...)
 		writeAll(t, map[string]string{filepath.Join(paths.DesktopDir(), continueList): `{"choices":{},"windows":{}}`})
 		if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
-			t.Fatal(err)
+			t.Fatal(name, err)
 		}
-		if switched, _, err := e.a.TryDesktop(context.Background(), true); !switched || err != nil || len(goingOn(t, keyA)) != 1 {
-			t.Errorf("at its login page %v: %v %v, going on %v", atLogin, switched, err, goingOn(t, keyA))
+		if c.late {
+			e.dt.quitErr = desktop.ErrQuitRefused
+			e.a.TryDesktop(context.Background(), true)
+			e.dt.running, e.dt.quitErr = false, nil
+		}
+		if switched, _, err := e.a.TryDesktop(context.Background(), true); !switched || err != nil || len(goingOn(t, keyA)) != c.want {
+			t.Errorf("%s: %v %v, going on %v, want %d", name, switched, err, goingOn(t, keyA), c.want)
 		}
 	}
 }

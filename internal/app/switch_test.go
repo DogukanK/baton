@@ -1751,6 +1751,7 @@ func TestSwitchChecksThatTheLoginHeld(t *testing.T) {
 	if n := e.says(t, atLoginPage); !slices.Equal(n, []string{told}) || e.hasDesktop(t, keyB) {
 		t.Fatalf("notes %q", n)
 	}
+	e.a.notified = nil // long ago
 	if n := e.says(t); len(n) != 0 {
 		t.Fatalf("told again: %q", n)
 	}
@@ -1789,6 +1790,43 @@ func TestSwitchChecksThatTheLoginHeld(t *testing.T) {
 	backToA(e)
 	if e.hasDesktop(t, keyB) || slices.Contains(e.notes, told) { // that page is gone
 		t.Fatalf("left the login page at once: B's login counts as saved: %v, notes %q", e.hasDesktop(t, keyB), e.notes)
+	}
+
+	e = start() // they switch away from that page, but take it back while Desktop quits
+	desktopLogs(t, desktopStarts, atLoginPage)
+	if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+		t.Fatal(err)
+	}
+	e.a.Desktop = &hookDesktop{fakeDesktop: e.dt, atQuit: func() { e.a.SwitchCode(context.Background(), keyB) }}
+	if switched, why, err := e.a.TryDesktop(context.Background(), true); switched || err != nil || why != changedMeanwhile {
+		t.Fatalf("%v %q %v", switched, why, err)
+	}
+	if n := e.says(t, desktopStarts, atLoginPage); !slices.Contains(n, told) || e.hasDesktop(t, keyB) {
+		t.Fatalf("back at the login page: notes %q", n)
+	}
+
+	for _, seen := range []bool{false, true} { // putting A's login back fails before it has begun
+		e = start()
+		desktopLogs(t, desktopStarts, atLoginPage)
+		if seen {
+			e.says(t)
+		}
+		if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+			t.Fatal(err)
+		}
+		tag := filepath.Join(paths.Home(), "desktop", acctA, "account-uuid")
+		was, _ := os.ReadFile(tag)
+		os.Remove(tag)
+		if switched, _, err := e.a.TryDesktop(context.Background(), true); switched || err == nil || e.state(t).DesktopHalfRestored {
+			t.Fatalf("the restore should refuse: %v %v", switched, err)
+		}
+		os.WriteFile(tag, was, 0o600)
+		if switched, why, err := e.a.TryDesktop(context.Background(), true); !switched || err != nil {
+			t.Fatalf("%v %q %v", switched, why, err)
+		}
+		if e.hasDesktop(t, keyB) {
+			t.Fatalf("B's login, which doesn't work, counts as saved (seen before: %v)", seen)
+		}
 	}
 
 	e = start() // they signed in to another account there
