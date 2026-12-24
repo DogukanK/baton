@@ -14,11 +14,9 @@ import (
 
 	"github.com/DogukanK/baton/internal/codeauth"
 	"github.com/DogukanK/baton/internal/desktop"
+	"github.com/DogukanK/baton/internal/doctor"
 	"github.com/DogukanK/baton/internal/state"
 )
-
-// otherAgents are the LaunchAgents of the tools baton replaces.
-var otherAgents = []string{"com.claude-swap.menubar"}
 
 type cswapList struct {
 	ActiveAccountNumber int            `json:"activeAccountNumber"`
@@ -268,7 +266,7 @@ func (a *App) markDesktopSnapshots() error {
 // login; their files are never deleted), else prints the commands. stopped reports that an agent was turned off.
 func (a *App) stopOthers(w io.Writer, run, hasCswap bool) (stopped bool, err error) {
 	var found []string
-	for _, l := range otherAgents {
+	for _, l := range doctor.OtherAgents {
 		if _, err := os.Stat(filepath.Join(a.agentsDir(), l+".plist")); err == nil {
 			found = append(found, l)
 		}

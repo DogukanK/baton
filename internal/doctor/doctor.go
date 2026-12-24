@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -219,8 +220,11 @@ func loginItem(env Env) Check {
 	return Check{Name: "Login item", Warn: true, Detail: "baton won't start at login. Run baton install."}
 }
 
+// OtherAgents are the LaunchAgents of the tools baton replaces: claude-swap's own, and the id of its app.
+var OtherAgents = []string{"com.cswap.menubar", "com.claude-swap.menubar"}
+
 func others(env Env) Check {
-	if env.Loaded("com.claude-swap.menubar") {
+	if slices.ContainsFunc(OtherAgents, env.Loaded) {
 		return Check{Name: "Other switchers", Warn: true, Detail: othersWarning}
 	}
 	return Check{Name: "Other switchers", OK: true}

@@ -182,6 +182,17 @@ func TestDoctorWarnsAboutOtherSwitchersAndHidesSecrets(t *testing.T) {
 	}
 }
 
+// claude-swap's own agent is com.cswap.menubar; com.claude-swap.menubar is the id of its app, used for hand-made ones.
+func TestDoctorKnowsClaudeSwapsAgents(t *testing.T) {
+	env := healthyDesktop(t, "24")
+	for l, warn := range map[string]bool{"com.cswap.menubar": true, "com.claude-swap.menubar": true, "com.example.other": false} {
+		env.Loaded = func(x string) bool { return x == l }
+		if c := find(t, Run(env), "Other switchers"); c.Warn != warn {
+			t.Errorf("%s: %+v", l, c)
+		}
+	}
+}
+
 func TestDoctorUsageRateLimitedIsWarning(t *testing.T) {
 	env := healthyDesktop(t, "24")
 	cj := filepath.Join(t.TempDir(), ".claude.json")
