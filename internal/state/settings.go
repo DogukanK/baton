@@ -25,6 +25,7 @@ type Settings struct {
 	DesktopNotice, ChatNotice      time.Duration // 0: none
 	Postpone                       time.Duration
 	Quiet                          time.Duration // 0: Desktop never leaves an account that isn't full
+	Notifications                  string        // NotifyAll or NotifyImportant
 	KeepSessions                   bool
 	AutoContinue                   bool
 	ChatHandoff                    bool
@@ -42,6 +43,12 @@ const (
 	DesktopAuto = "auto" // switch it once a restart is safe
 	DesktopAsk  = "ask"  // the same, but the user has to say yes to a restart
 	DesktopOff  = "off"  // nothing
+)
+
+// Which notifications the user gets.
+const (
+	NotifyAll       = "all"
+	NotifyImportant = "important" // what needs them, or went wrong
 )
 
 // MaxPostpone is the longest a Desktop switch can be postponed at once.
@@ -117,6 +124,9 @@ var AllSettings = []Setting{
 		Help: "while Desktop is in front, it restarts only this long after your last key or click",
 		key:  "inputIdle", at: func(c *Config) any { return &c.InputIdle }},
 
+	{Name: "notifications", Group: "Notifications", Label: "Notifications", Default: NotifyAll, values: oneOf{{NotifyAll, "Tell me about every step"}, {NotifyImportant, "Only what needs me or went wrong"}},
+		Help: "all: every step baton takes; important: only what needs you or went wrong",
+		key:  "notifications", at: func(c *Config) any { return &c.Notifications }},
 	{Name: "warn", Group: "Notifications", Label: "Warn before the switch point", Default: "10", values: points(1, 50, "off", "Don't warn"), Offer: []string{"off", "5", "10", "20"},
 		Help: "how many points before the switch point baton tells you",
 		key:  "warnPct", at: func(c *Config) any { return &c.WarnPct }},

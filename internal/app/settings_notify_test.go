@@ -1,0 +1,77 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/DogukanK/baton/internal/keychain"
+	"github.com/DogukanK/baton/internal/state"
+)
+
+// With notifications on important baton is silent as long as it gets by without the user.
+func TestImportantNotificationsOnly(t *testing.T) {
+	soon, later := time.Now().Add(10*time.Minute), hour()
+	usage := func(e *switchEnv, a, b float64, reset time.Time) {
+		e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: a, ResetsAt: reset}}, keyB: {FiveHour: &state.Window{Pct: b, ResetsAt: reset}}})
+	}
+	for name, c := range map[string]struct {
+		do              func(e *switchEnv)
+		news, important []string // how the texts begin
+	}{
+		"a switch": {func(e *switchEnv) { usage(e, 100, 10, later) },
+			[]string{"Switched Claude Code from work to home.", "Switching Claude Desktop to home", "Continue a chat from work?"}, nil},
+		"a switch that fails": {func(e *switchEnv) {
+			usage(e, 97, 10, later)
+			e.a.swap = func(keychain.Keychain, state.AccountKey, state.AccountKey, map[string]any) error {
+				return errors.New("locked")
+			}
+		}, nil, []string{"Couldn't switch Claude Code."}},
+		"a reset soon":               {func(e *switchEnv) { usage(e, 97, 10, soon) }, []string{"work has room again at "}, nil},
+		"nearly full":                {func(e *switchEnv) { usage(e, 90, 10, later) }, []string{"work is at 90% of its 5-hour limit. baton moves"}, nil},
+		"nearly full, nowhere to go": {func(e *switchEnv) { usage(e, 90, 90, later) }, nil, []string{"work is at 90% of its 5-hour limit. Every other"}},
+		"everything full":            {func(e *switchEnv) { usage(e, 97, 97, later) }, nil, []string{"All accounts are near their limit."}},
+		"room again after everything": {func(e *switchEnv) {
+			usage(e, 10, 97, later)
+			e.a.updateState(func(s *state.State) { s.NotifiedAllExhausted = true })
+		}, []string{"work has room again."}, nil},
+	} {
+		for _, mode := range []string{"all", "important"} {
+			e := newSwitchEnv(t)
+			e.autoSwitch(t)
+			e.set(t, "notifications", mode)
+			c.do(e)
+			e.notes = nil
+			e.a.autoSwitch(context.Background()) // one of them fails on purpose
+			want := c.important
+			if mode == "all" {
+				want = slices.Concat(c.news, c.important)
+			}
+			if !slices.EqualFunc(e.notes, want, strings.HasPrefix) {
+				t.Errorf("%s, %s: %q, want %q", name, mode, e.notes, want)
+			}
+		}
+	}
+}
+
+func TestImportantNotificationsAboutUpdates(t *testing.T) {
+	for mode, want := range map[string]int{"all": 1, "important": 0} {
+		e := newUpdateEnv(t)
+		e.set(t, "notifications", mode)
+		e.a.noteUpdated()
+		if e.a.autoCheckUpdate(e.ctx); len(e.notes) != want {
+			t.Errorf("%s, found one: %q", mode, e.notes)
+		}
+		e.a.notified = nil
+		if err := e.a.CheckUpdate(e.ctx, true); err != nil || len(e.notes) != want+1 { // the user asked
+			t.Errorf("%s, asked: %q, err %v", mode, e.notes, err)
+		}
+		e.notes, e.a.version = nil, "v1.3.0"
+		if e.a.noteUpdated(); len(e.notes) != want {
+			t.Errorf("%s, updated: %q", mode, e.notes)
+		}
+	}
+}

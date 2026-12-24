@@ -598,7 +598,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		if !still {
 			return false, changedMeanwhile, nil
 		}
-		a.notify("Switching Claude Desktop to " + a.displayName(target))
+		a.news("Switching Claude Desktop to " + a.displayName(target))
 		if err := a.Desktop.Quit(ctx, !early); err != nil {
 			// back off on any failure, so a daemon poll doesn't re-announce the switch every minute
 			until := time.Now().Add(desktopBackoff)

@@ -48,6 +48,13 @@ func (a *App) notify(text string) {
 	a.Notify(text)
 }
 
+// news is notify for what the user doesn't have to do anything about. They can have baton keep that to itself.
+func (a *App) news(text string) {
+	if set, _ := a.Store.Settings(); set.Notifications != state.NotifyImportant {
+		a.notify(text)
+	}
+}
+
 // tell shows text every time: for the result of something the user just did, which must not be swallowed by
 // notify's dedup when they do it twice.
 func (a *App) tell(text string) {
@@ -218,7 +225,7 @@ func (a *App) OfferHandoff(from state.AccountKey) {
 	a.mu.Lock()
 	a.offer, a.wantChats = &from, true
 	a.mu.Unlock()
-	a.notify(fmt.Sprintf("Continue a chat from %s? Pick it from the baton menu.", a.displayName(from)))
+	a.news(fmt.Sprintf("Continue a chat from %s? Pick it from the baton menu.", a.displayName(from)))
 }
 
 // displayName is what baton calls the account (names), or its uuid when it isn't saved.

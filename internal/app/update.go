@@ -200,8 +200,11 @@ func (a *App) CheckUpdate(ctx context.Context, manual bool) error {
 	})
 	// the daily check announces a version once; the menu bar's arrow keeps showing it.
 	// With auto-update on, the next notice is "baton updated to v".
-	if manual || (found && !a.autoUpdateOn()) {
-		a.notify("baton " + v + " is available.")
+	switch text := "baton " + v + " is available."; {
+	case manual:
+		a.notify(text)
+	case found && !a.autoUpdateOn():
+		a.news(text)
 	}
 	return err
 }
@@ -258,7 +261,7 @@ func (a *App) noteUpdated() {
 		if st.UpdateVersion == v && st.UpdateNotes != "" {
 			text += " " + st.UpdateNotes
 		}
-		a.notify(text)
+		a.news(text)
 	}
 	if err := a.updateState(func(s *state.State) { s.RanVersion = a.version }); err != nil {
 		a.logf("remember version: %v", err)

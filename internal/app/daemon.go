@@ -988,7 +988,7 @@ func (a *App) autoSwitch(ctx context.Context) error {
 		if set.AutoContinue && doctor.ClaudeHooks(a.DoctorEnv()).OK {
 			goesOn = "goes on by itself"
 		}
-		a.notify(fmt.Sprintf("Switched Claude Code from %s to %s. A session stopped by the limit %s.",
+		a.news(fmt.Sprintf("Switched Claude Code from %s to %s. A session stopped by the limit %s.",
 			a.displayName(from), a.displayName(d.Target), goesOn))
 	case d.NotifyAllExhausted:
 		a.logf("all accounts are near their limit")
@@ -1002,13 +1002,13 @@ func (a *App) autoSwitch(ctx context.Context) error {
 		if d.StayUntil.Sub(a.stayTold).Abs() > time.Minute { // each reading gives the same reset a little differently
 			a.stayTold = d.StayUntil
 			a.logf("account %s is out, but has room again at %s: staying", st.ActiveCode.AccountUUID, clockLabel(d.StayUntil, now))
-			a.notify(a.displayName(*st.ActiveCode) + " has room again at " + clockLabel(d.StayUntil, now) +
+			a.news(a.displayName(*st.ActiveCode) + " has room again at " + clockLabel(d.StayUntil, now) +
 				", so baton stays on it. A session stopped by the limit goes on by itself then.")
 		}
 	case st.NotifiedAllExhausted && st.ActiveCode != nil && !engine.Exhausted(us[*st.ActiveCode], set, now):
 		// a target showing up is handled by the switch above; this is the active account's own reset
 		a.logf("account %s has room again", st.ActiveCode.AccountUUID)
-		a.notify(a.displayName(*st.ActiveCode) + " has room again. A session that waits at the limit goes on by itself.")
+		a.news(a.displayName(*st.ActiveCode) + " has room again. A session that waits at the limit goes on by itself.")
 		errs = append(errs, a.updateState(func(s *state.State) { s.NotifiedAllExhausted = false }))
 	}
 	if !d.Switch && st.AutoSwitch && st.ActiveCode != nil {
@@ -1058,11 +1058,10 @@ func (a *App) warnNearing(accts []state.Account, st state.State, us map[state.Ac
 	}
 	msg := fmt.Sprintf("%s is at %.0f%% of its %s limit. ", a.displayName(cur), w.Pct, w.Name)
 	if next, ok := engine.Next(accts, us, cur, engine.SwitchPoint(set).Under(set.HysteresisPct), now, set); ok {
-		msg += fmt.Sprintf("baton moves Claude Code to %s at %g%%.", a.displayName(next), w.Full)
+		a.news(msg + fmt.Sprintf("baton moves Claude Code to %s at %g%%.", a.displayName(next), w.Full))
 	} else {
-		msg += "Every other account is nearly full too."
+		a.notify(msg + "Every other account is nearly full too.")
 	}
-	a.notify(msg)
 	return a.updateState(func(s *state.State) { s.WarnedAccount, s.WarnedUntil = &cur, until })
 }
 
