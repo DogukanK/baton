@@ -834,6 +834,7 @@ func (a *App) restartInputs(st state.State) engine.RestartInputs {
 		us, err := a.Store.Usage()
 		u := us[*st.ActiveDesktop]
 		in.CurrentLimited = err == nil && (engine.Limited(u, in.Now) || engine.StoppedModel(u, in.Now) != "")
+		in.BackAt = engine.BackSoon(u, 100, in.Now)
 	}
 	if !ahead(in.PostponedUntil, in.Now, DesktopPostpone) {
 		in.PostponedUntil = time.Time{}

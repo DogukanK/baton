@@ -384,6 +384,40 @@ func TestAFullModelLimitComesLast(t *testing.T) {
 	}
 }
 
+// Claude waits at a limit and goes on by itself after the reset; a change of login would end that wait.
+func TestDecideStaysWhenTheResetIsNear(t *testing.T) {
+	win := func(pct float64, in time.Duration) *state.Window {
+		return &state.Window{Pct: pct, ResetsAt: now.Add(in)}
+	}
+	for _, c := range []struct {
+		name string
+		cur  state.Usage
+		stay time.Duration // 0: switches
+	}{
+		{"full, back in 4 minutes", state.Usage{FiveHour: win(100, 4*time.Minute), SevenDay: win(50, 48*time.Hour)}, 4 * time.Minute},
+		{"at the switch point, back in 15", state.Usage{FiveHour: win(95, 15*time.Minute)}, 15 * time.Minute},
+		{"back in 16", state.Usage{FiveHour: win(100, 16*time.Minute)}, 0},
+		{"the week is full too", state.Usage{FiveHour: win(100, 4*time.Minute), SevenDay: win(100, 48*time.Hour)}, 0},
+		{"the week ends a little later", state.Usage{FiveHour: win(100, 4*time.Minute), SevenDay: win(97, 12*time.Minute)}, 12 * time.Minute},
+		{"the week's reset isn't known", state.Usage{FiveHour: win(100, 4*time.Minute), SevenDay: &state.Window{Pct: 97}}, 0},
+		{"no reset known", state.Usage{HitUntil: now.Add(10 * time.Minute)}, 0},
+		{"Claude Code hit a limit the reading doesn't show", state.Usage{FiveHour: win(80, 4*time.Minute), HitUntil: now.Add(10 * time.Minute)}, 0},
+	} {
+		d := Decide(now, active(), set, accs, map[state.AccountKey]state.Usage{kA: c.cur, kB: use(10, 10, later)})
+		if c.stay == 0 && (!d.Switch || d.Target != kB || !d.StayUntil.IsZero()) {
+			t.Errorf("%s: %+v, want a switch to B", c.name, d)
+		}
+		if c.stay > 0 && (d.Switch || d.NotifyAllExhausted || !d.StayUntil.Equal(now.Add(c.stay))) {
+			t.Errorf("%s: %+v, want to stay for %v", c.name, d, c.stay)
+		}
+	}
+	// nothing to stay for when there is nowhere to go either: that is what NotifyAllExhausted says
+	d := Decide(now, active(), set, accs, map[state.AccountKey]state.Usage{kA: {FiveHour: win(100, 4*time.Minute)}, kB: use(99, 10, later)})
+	if d.Switch || !d.NotifyAllExhausted || !d.StayUntil.IsZero() {
+		t.Errorf("all full: %+v", d)
+	}
+}
+
 // "You've hit your Fable limit": every other model still works on the account, so only one with room for Fable helps.
 func TestDecideAtOneModelsLimit(t *testing.T) {
 	fable := func(u state.Usage, pct float64) state.Usage {

@@ -1410,3 +1410,34 @@ func TestLimitHitDuringATickIsKept(t *testing.T) {
 		t.Fatalf("the reading erased the limit mark: %+v", u)
 	}
 }
+
+// Claude waits at a limit and goes on after the reset. A switch would only end that wait, so shortly before the reset
+// baton stays, and says so once.
+func TestTickStaysWhenTheResetIsNear(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.autoSwitch(t)
+	reset := time.Now().Add(10 * time.Minute)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{
+		keyA: {FetchedAt: time.Now(), FiveHour: &state.Window{Pct: 100, ResetsAt: reset}},
+		keyB: {FetchedAt: time.Now(), FiveHour: &state.Window{Pct: 10, ResetsAt: reset}}})
+	for range 3 {
+		if err := e.a.autoSwitch(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		e.a.notified = nil // the same text is held back for 10 minutes only
+	}
+	want := "work has room again at " + reset.Format("15:04") + ", so baton stays on it. A session stopped by the limit goes on by itself then."
+	if st := e.state(t); *st.ActiveCode != keyA || !slices.Equal(e.notes, []string{want}) {
+		t.Fatalf("Claude Code on %v, notes %q", *st.ActiveCode, e.notes)
+	}
+	// the next window is told again
+	later := reset.Add(5 * time.Hour)
+	e.skew = 4*time.Hour + 55*time.Minute
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{
+		keyA: {FetchedAt: time.Now(), FiveHour: &state.Window{Pct: 100, ResetsAt: later}},
+		keyB: {FetchedAt: time.Now(), FiveHour: &state.Window{Pct: 10, ResetsAt: later}}})
+	e.a.autoSwitch(context.Background())
+	if len(e.notes) != 2 {
+		t.Fatalf("notes %q", e.notes)
+	}
+}

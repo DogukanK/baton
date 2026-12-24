@@ -14,6 +14,7 @@ type Decision struct {
 	Target             state.AccountKey
 	Reason             string
 	NotifyAllExhausted bool
+	StayUntil          time.Time // the account in use is out, but has room again so soon that leaving it gains nothing
 }
 
 // maxPct is the higher of the 5h and 7d percentages at now; ok is false when usage has no numbers. A window whose
@@ -48,6 +49,25 @@ func StoppedModel(u state.Usage, now time.Time) string {
 		return u.HitModel
 	}
 	return ""
+}
+
+// stayMargin is how near a reset must be for baton not to leave an account that is out.
+const stayMargin = 15 * time.Minute
+
+// BackSoon is when usage is below pct again, if that is within stayMargin. Claude waits at a limit and goes on by
+// itself after the reset; a change of login would end that wait. It is zero when nothing is at pct, or when it takes
+// longer or nobody knows how long.
+func BackSoon(u state.Usage, pct float64, now time.Time) (at time.Time) {
+	for _, w := range []*state.Window{u.FiveHour, u.SevenDay} {
+		switch {
+		case w == nil, w.Pct < pct, !w.ResetsAt.IsZero() && w.ResetsAt.Before(now):
+		case w.ResetsAt.IsZero(), w.ResetsAt.Sub(now) > stayMargin:
+			return time.Time{}
+		case w.ResetsAt.After(at):
+			at = w.ResetsAt
+		}
+	}
+	return at
 }
 
 // WarnMargin is how far below the switch point baton warns that the active account is nearly full.
@@ -217,7 +237,8 @@ func TargetLimit(cur state.Usage, set state.Settings, now time.Time) float64 {
 }
 
 // Decide picks a switch target for Claude Code with the strategy in set. An account that is out leaves for any with
-// room. One that is only out of a single model (StoppedModel) leaves just for an account with room for that model.
+// room, unless it has room again soon (BackSoon). One that is only out of a single model (StoppedModel) leaves just for
+// an account with room for that model.
 func Decide(now time.Time, st state.State, set state.Settings, accts []state.Account, usage map[state.AccountKey]state.Usage) Decision {
 	if !st.AutoSwitch || st.ActiveCode == nil {
 		return Decision{}
@@ -241,6 +262,9 @@ func Decide(now time.Time, st state.State, set state.Settings, accts []state.Acc
 	if !out {
 		return Decision{Switch: true, Target: target, Reason: "active account stopped at its " + model + " limit"}
 	}
+	if at := BackSoon(cur, set.ThresholdPct, now); !at.IsZero() {
+		return Decision{StayUntil: at}
+	}
 	curPct, _ := maxPct(cur, now)
 	return Decision{Switch: true, Target: target, Reason: fmt.Sprintf("active account at %.0f%%", curPct)}
 }
@@ -259,8 +283,9 @@ const DesktopNotice = 2 * time.Minute
 type RestartInputs struct {
 	SessionBusy    bool
 	InputIdle      time.Duration
-	DesktopFront   bool // Desktop is the app in front: only then can a restart cut off what you are doing
-	CurrentLimited bool // Desktop's account is actually rate-limited, no baton account is on Desktop, or the user asked
+	DesktopFront   bool      // Desktop is the app in front: only then can a restart cut off what you are doing
+	CurrentLimited bool      // Desktop's account is actually rate-limited, no baton account is on Desktop, or the user asked
+	BackAt         time.Time // that account has room again then, which is soon (BackSoon); zero when it isn't
 	Now            time.Time
 	PendingSince   time.Time // the notice period runs from here
 	Notice         time.Duration
@@ -280,6 +305,8 @@ func CanRestartDesktop(in RestartInputs, set state.Settings) (bool, string) {
 		return false, "you're active"
 	case !in.CurrentLimited:
 		return false, "account still has room"
+	case !in.BackAt.IsZero():
+		return false, "room again at " + in.BackAt.Local().Format("15:04")
 	case in.Now.Before(noticeEnds):
 		return false, "switching at " + noticeEnds.Local().Format("15:04")
 	}

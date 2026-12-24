@@ -47,6 +47,7 @@ type App struct {
 	keepErr        string                           // the askKeepSessions error the loop last logged, so it logs a lasting one once
 	keepAsked      bool                             // askKeepSessions has asked since the start; only the poll goroutine touches it
 	autoFailAt     time.Time                        // last failed auto-switch; only the poll goroutine touches it
+	stayTold       time.Time                        // the reset the user was last told baton stays for; same goroutine
 	fetch          map[state.AccountKey]fetchSched  // per-account usage schedule and 429 backoff
 	chatCache      map[state.AccountKey]chatCacheEntry
 	chatClient     func(cookies map[string]string) *chats.Client                                         // test seam; nil means chats.NewClient

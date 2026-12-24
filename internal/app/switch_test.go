@@ -1294,3 +1294,28 @@ func TestSwitchBackWhileDesktopSwitchStarts(t *testing.T) {
 		})
 	}
 }
+
+// Desktop goes on by itself after the reset too, so an automatic restart just before it gains nothing.
+func TestDesktopStaysWhenTheResetIsNear(t *testing.T) {
+	for _, c := range []struct {
+		in     time.Duration
+		manual bool
+		stays  bool
+	}{{10 * time.Minute, false, true}, {20 * time.Minute, false, false}, {10 * time.Minute, true, false}} {
+		e := newSwitchEnv(t)
+		e.a.notice = 2 * time.Minute
+		if c.manual {
+			e.pendingB(t)
+			e.a.notice = 0
+		} else {
+			e.autoPendingB(t)
+		}
+		reset := time.Now().Add(c.in)
+		e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 100, ResetsAt: reset}}})
+		e.notes = nil
+		switched, reason, err := e.a.TryDesktop(context.Background(), false)
+		if stays := reason == "room again at "+reset.Local().Format("15:04"); stays != c.stays || stays && (switched || len(e.notes) != 0) || err != nil {
+			t.Errorf("reset in %v, asked for by the user %v: %v %q %v, notes %q", c.in, c.manual, switched, reason, err, e.notes)
+		}
+	}
+}
