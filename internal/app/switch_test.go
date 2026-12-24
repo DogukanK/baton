@@ -724,6 +724,7 @@ func TestForcedDesktopSwitchDuringAnEarlyOne(t *testing.T) {
 		if st := e.state(t); st.PendingManual || st.PendingReason != "" {
 			t.Errorf("nobody asked for it: state %+v", st)
 		}
+		e.a.PostponeDesktop(DesktopPostpone) // and changed their mind
 		if switched, reason, err := e.a.TryDesktop(context.Background(), true); switched || err != nil || reason != "another Desktop switch is running" {
 			t.Errorf("clicked: %v %q %v", switched, reason, err)
 		}
@@ -1955,6 +1956,7 @@ func TestSwitchTypedInsideDesktopIsLeftToTheDaemon(t *testing.T) {
 		t.Fatalf("baton's own switch: %q, state %+v", reason, e.state(t))
 	}
 	e.setPct(keyA, 40) // room left: only an asked-for switch goes on
+	e.a.PostponeDesktop(DesktopPostpone)
 	switched, reason, err := e.a.TryDesktop(context.Background(), true)
 	if switched || err != nil || reason != "it runs this session, so it has to be done from outside: open baton, or run this in Terminal" {
 		t.Fatalf("no daemon: %v %q %v", switched, reason, err)

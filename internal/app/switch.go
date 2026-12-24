@@ -360,7 +360,9 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	if !ok {
 		reason := "another Desktop switch is running"
 		if force && st.PendingDesktop != nil { // that one may give up before the limit: it is the user's own switch now
-			_, err = a.ifPending(*st.PendingDesktop, func(s *state.State) { s.PendingManual, s.PendingReason = true, reason })
+			_, err = a.ifPending(*st.PendingDesktop, func(s *state.State) {
+				s.PendingManual, s.PostponedUntil, s.PendingReason = true, time.Time{}, reason
+			})
 		}
 		return false, reason, err
 	}
@@ -757,7 +759,9 @@ func (a *App) quitLate(st state.State) bool {
 // Code tab): that would end this process too, halfway through the switch. The daemon does it, once the session is done.
 func (a *App) leaveToDaemon(target state.AccountKey, force bool) (bool, string, error) {
 	still, err := a.ifPending(target, func(s *state.State) {
-		s.PendingManual = s.PendingManual || force // the user wants it now, so the daemon mustn't wait for a limit
+		if force { // the user wants it now, so the daemon mustn't wait for a limit
+			s.PendingManual, s.PostponedUntil = true, time.Time{}
+		}
 	})
 	if err == nil && !still {
 		return false, changedMeanwhile, nil
