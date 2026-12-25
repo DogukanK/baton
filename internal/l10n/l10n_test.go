@@ -55,7 +55,7 @@ func TestTurkish(t *testing.T) {
 // A text that is almost all sentences must not take forever.
 func TestLongText(t *testing.T) {
 	start := time.Now()
-	if out, ok := Turkish(strings.Repeat("Added x. ", 25) + "zz zz"); ok {
+	if out, ok := Turkish(strings.Repeat("Added x. ", 100) + "zz zz"); ok {
 		t.Error(out)
 	}
 	if took := time.Since(start); took > 5*time.Second {

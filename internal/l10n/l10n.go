@@ -71,9 +71,20 @@ var texts = sync.OnceValues(func() (map[string]string, []pattern) {
 	return plain, open
 })
 
+const maxSentences = 12
+
 // sentences translates s if it is several sentences and each has an entry. It goes before whole: there a name may be any
-// text, so also the sentences after it.
+// text, so also the sentences after it. More than maxSentences would take too long; baton's own texts have a few.
 func sentences(s string) (string, bool) {
+	n := 0
+	for i := range s {
+		if ends(s, i) {
+			n++
+		}
+	}
+	if n > maxSentences {
+		return "", false
+	}
 	failed := map[int]bool{} // from where on it isn't sentences
 	var from func(at int) (string, bool)
 	from = func(at int) (string, bool) {
