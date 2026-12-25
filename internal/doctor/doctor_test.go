@@ -338,26 +338,6 @@ func TestClaudeHooks(t *testing.T) {
 			t.Errorf("%s: %+v", prog, c)
 		}
 	}
-	// and what quotes do
-	for prog, runs := range map[string]bool{
-		`"$HOME"/baton`: true, `"${HOME}/baton"`: true, `$HOME/"my bin"/baton`: true, `$HOME/'my bin/baton'`: true, `$HOME/my\ bin/baton`: true, `"$HOME/my bin"/baton`: true, ` $HOME/baton `: true, `$HOME/'söz'/baton`: true, `$HOME/söz/baton`: true,
-		`'$HOME/baton'`: false, `"~/baton"`: false, `$HOME/my bin/baton`: false, `"$HOME/my\ bin/baton"`: false, `"$HOME/baton`: false,
-		`$HOMES/baton`: false, `$OTHER/baton`: false, `true; $HOME/baton`: false, `$(which baton)`: false, "`which baton`": false,
-	} {
-		for _, dir := range []string{"my bin", "söz"} {
-			os.MkdirAll(filepath.Join(filepath.Dir(other), dir), 0o700)
-			os.Symlink(env.Exe, filepath.Join(filepath.Dir(other), dir, "baton"))
-		}
-		hook, _ := json.Marshal(prog + " hook")
-		resume, _ := json.Marshal(prog + " hook --resume")
-		write(`{"type":"command","command":` + string(hook) + `},{"type":"command","command":` + string(resume) + `,"asyncRewake":true}`)
-		if c := ClaudeHooks(env); c.OK != runs {
-			t.Errorf("%s: %+v", prog, c)
-		}
-		if out, err := exec.Command("/bin/sh", "-c", "command -v "+prog).Output(); (err == nil && strings.HasPrefix(string(out), "/")) != runs && !strings.Contains(prog, "which") && !strings.Contains(prog, ";") {
-			t.Errorf("%s: the shell finds %q, %v", prog, out, err)
-		}
-	}
 	// Claude Code runs none of them then. What stands in settings.local.json counts for more
 	for local, ok := range map[string]bool{`{}`: false, `{"disableAllHooks":false}`: true} {
 		b, _ := os.ReadFile(filepath.Join(env.ClaudeHome, "settings.json"))
@@ -402,5 +382,39 @@ func TestDoctorNamesAnUnknownSessionStatus(t *testing.T) {
 	chat("claude-desktop", "compacting")
 	if got := sessionsDir(env); got.OK || !got.Warn || got.Detail != `a chat in Desktop has the status "compacting", which this baton doesn't know, so it counts as busy and Desktop isn't restarted` {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// The doctor calls a hook fine when the shell would run it, and only then.
+func TestClaudeHooksReadLikeTheShell(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	exe := filepath.Join(home, "baton")
+	os.WriteFile(exe, []byte("#!/bin/sh\n"), 0o755)
+	for _, dir := range []string{"my bin", "söz"} {
+		os.MkdirAll(filepath.Join(home, dir), 0o700)
+		os.Symlink(exe, filepath.Join(home, dir, "baton"))
+	}
+	env := Env{ClaudeHome: t.TempDir(), Exe: exe}
+	for prog, runs := range map[string]bool{
+		`"$HOME"/baton`: true, `"${HOME}/baton"`: true, `$HOME/"my bin"/baton`: true, `$HOME/'my bin/baton'`: true, `$HOME/my\ bin/baton`: true,
+		`"$HOME/my bin"/baton`: true, ` $HOME/baton `: true, `$HOME/'söz'/baton`: true, `$HOME/söz/baton`: true,
+		`'$HOME/baton'`: false, `"~/baton"`: false, `$HOME/my bin/baton`: false, `"$HOME/my\ bin/baton"`: false, `"$HOME/baton`: false,
+		`$HOMES/baton`: false, `$OTHER/baton`: false,
+	} {
+		b, _ := json.Marshal(prog + " hook")
+		os.WriteFile(filepath.Join(env.ClaudeHome, "settings.json"), []byte(`{"hooks":{"StopFailure":[{"hooks":[{"type":"command","command":`+string(b)+`}]}]}}`), 0o600)
+		if c := ClaudeHooks(env); c.OK != runs {
+			t.Errorf("%s: %+v", prog, c)
+		}
+		if out, _ := exec.Command("/bin/sh", "-c", "command -v "+prog).Output(); strings.HasPrefix(string(out), home+"/") != runs {
+			t.Errorf("%s: the shell finds %q", prog, out)
+		}
+	}
+	// more than one program: baton doesn't guess what comes of it
+	for _, cmd := range []string{`true; $HOME/baton hook`, `$(which baton) hook`, "`which baton` hook", `$HOME/baton hook &`, `$HOME/baton hook | cat`} {
+		if w := shellWords(cmd); w != nil {
+			t.Errorf("%s: %q", cmd, w)
+		}
 	}
 }
