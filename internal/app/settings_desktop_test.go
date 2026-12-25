@@ -589,8 +589,8 @@ func TestShortBreaksDontBringTheNoticeAgainAndAgain(t *testing.T) {
 	away(60, quiet, 1)
 }
 
-// One poll finds no usage for the other account, as right after waking up. That is no reason to forget how often the user
-// has been told.
+// One reading of the other account fails, or its login does. The first changes nothing. The second holds the switch back, but
+// is no reason to forget how often the user has been told.
 func TestAFailedReadingKeepsTheCountOfNotices(t *testing.T) {
 	e := newSwitchEnv(t)
 	e.nearLimit(t)
@@ -601,6 +601,20 @@ func TestAFailedReadingKeepsTheCountOfNotices(t *testing.T) {
 	}
 	break5(5)
 	e.wantTry(t, "switching at ")
+	since := e.state(t).NoticeSince
+	for range 2 {
+		us := e.usage(t)
+		b := us[keyB]
+		b.Err, b.ReadFailed, b.FetchedAt = "HTTP 500", true, time.Now().Add(-10*time.Minute)
+		us[keyB] = b
+		e.a.Store.SaveUsage(us)
+		e.wantTry(t, "switching at ")
+		e.a.Store.SaveUsage(good)
+		e.wantTry(t, "switching at ")
+	}
+	if st := e.state(t); len(e.notes) != 1 || st.EarlyTold != 0 || !st.NoticeSince.Equal(since) {
+		t.Fatalf("notes %q, state %+v", e.notes, st)
+	}
 	break5(2)
 	e.wantTry(t, "waiting for a quiet moment")
 	for _, idle := range []int{2, 5, 10} { // also in a break that would be long enough
@@ -617,7 +631,7 @@ func TestAFailedReadingKeepsTheCountOfNotices(t *testing.T) {
 	if e.wantTry(t, "waiting for a quiet moment"); len(e.notes) != 1 {
 		t.Fatalf("told again: %q", e.notes)
 	}
-	// and it was one of them that a failed reading interrupts
+	// and it was one of them that this interrupts
 	break5(10)
 	e.wantTry(t, "switching at ")
 	us := e.usage(t)

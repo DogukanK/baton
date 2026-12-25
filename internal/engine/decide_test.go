@@ -837,8 +837,11 @@ func TestCanRestartBeforeTheLimit(t *testing.T) {
 		}
 	}
 
-	failed := use(10, 0, later)
-	failed.Err, failed.ReadFailed = "HTTP 429", true
+	failed := func(readOnly bool, ago time.Duration) state.Usage { // nothing but the reading, or the login
+		u := use(10, 0, later)
+		u.Err, u.ReadFailed, u.FetchedAt = "HTTP 500", readOnly, now.Add(-ago)
+		return u
+	}
 	for _, c := range []struct {
 		name    string
 		cur, to state.Usage
@@ -847,7 +850,9 @@ func TestCanRestartBeforeTheLimit(t *testing.T) {
 		{"at the switch point", use(95, 0, later), use(40, 0, later), true},
 		{"below it", use(94, 0, later), use(0, 0, later), false},
 		{"the other is filling up too", use(99, 0, later), use(85, 0, later), false},
-		{"the other's last reading failed", use(99, 0, later), failed, false},
+		{"the other's last reading failed", use(99, 0, later), failed(true, 10*time.Minute), true},
+		{"all have for hours", use(99, 0, later), failed(true, 3*time.Hour), false},
+		{"the other's login fails", use(99, 0, later), failed(false, 10*time.Minute), false},
 		{"nothing known about the other", use(99, 0, later), state.Usage{}, false},
 	} {
 		if got := LeavesEarly(c.cur, c.to, set, now); got != c.want {

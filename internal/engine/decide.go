@@ -402,7 +402,8 @@ func DecideDesktop(now time.Time, st state.State, set state.Settings, accts []st
 // Desktop would move to clearly has more room.
 func LeavesEarly(cur, to state.Usage, set state.Settings, now time.Time) bool {
 	_, ok := maxPct(to, now)
-	return Exhausted(cur, set, now) && ok && to.Err == "" && !SwitchPoint(set).Under(set.HysteresisPct).over(to, now)
+	read := to.Err == "" || to.ReadFailed && now.Sub(to.FetchedAt) <= staleMaxAge // one reading that fails changes nothing
+	return Exhausted(cur, set, now) && ok && read && !SwitchPoint(set).Under(set.HysteresisPct).over(to, now)
 }
 
 // earlier reports whether a resets before b; a zero time sorts last.
