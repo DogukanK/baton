@@ -5,7 +5,6 @@ import (
 
 	"context"
 	"encoding/json"
-	"github.com/DogukanK/baton/internal/codeauth"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/DogukanK/baton/internal/codeauth"
 
 	"github.com/DogukanK/baton/internal/desktop"
 	"github.com/DogukanK/baton/internal/doctor"

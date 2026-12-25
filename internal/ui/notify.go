@@ -30,9 +30,11 @@ const (
 	nowButton    = "now"
 	laterButton  = "later"
 	signInButton = "sign-in"
+	backButton   = "back"
 
-	desktopNotice = "desktop-switch"
-	signInNotice  = "sign-in"
+	desktopNotice  = "desktop-switch"
+	signInNotice   = "sign-in"
+	switchedNotice = "switched"
 )
 
 // NotifyDesktop is Notify with buttons for what the menu offers while a Desktop switch waits: to do it now, and one
@@ -53,6 +55,18 @@ func NotifySignIn(text string, k state.AccountKey) bool {
 	}
 	key, _ := k.MarshalText() // never fails
 	nativeNotify("baton", text, signInNotice, string(key))
+	return true
+}
+
+// NotifySwitched is Notify with a button that undoes the switch from one account to the other. It returns false like
+// NotifyDesktop.
+func NotifySwitched(text string, from, to state.AccountKey) bool {
+	if !hasBundle() {
+		return false
+	}
+	f, _ := from.MarshalText() // never fails
+	t, _ := to.MarshalText()
+	nativeNotify("baton", text, switchedNotice, string(f)+" "+string(t))
 	return true
 }
 

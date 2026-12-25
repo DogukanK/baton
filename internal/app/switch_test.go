@@ -884,7 +884,7 @@ func TestSignedOutDesktopIsNotFollowed(t *testing.T) {
 func (e *switchEnv) autoPendingB(t *testing.T) {
 	t.Helper()
 	e.autoSwitch(t)
-	if err := e.a.switchCode(context.Background(), keyB, &autoFrom{keyA, e.state(t).LastSwitch}, false); err != nil {
+	if err := e.a.switchCode(context.Background(), keyB, &autoFrom{code: keyA, lastSwitch: e.state(t).LastSwitch}, false); err != nil {
 		t.Fatal(err)
 	}
 }

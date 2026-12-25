@@ -321,7 +321,7 @@ func TestSwitchRefusesALoginTheServerSaysIsSomeoneElses(t *testing.T) {
 				var from *autoFrom
 				if auto {
 					e.autoSwitch(t)
-					from = &autoFrom{keyA, e.state(t).LastSwitch}
+					from = &autoFrom{code: keyA, lastSwitch: e.state(t).LastSwitch}
 				}
 				err := e.a.switchCode(context.Background(), keyB, from, false)
 				if !errors.Is(err, codeauth.ErrForeignLogin) || !strings.Contains(err.Error(), "/login") {

@@ -252,6 +252,9 @@ func (a *App) SettingsTabs(rows []Row, c state.Config, st state.State, mistake e
 	}
 	accounts := append(accountRows(rows, st, a.clock()), SettingsRow{Name: ActAdd, Label: "Add an account", Kind: RowButton, Button: "Add",
 		Help: "Saves the account Claude Code is logged in to now."})
+	if row, ok := a.historyRow(a.clock()); ok {
+		accounts = append(accounts, row)
+	}
 	reset := SettingsRow{Name: ActReset, Label: "Reset all settings", Help: "Your accounts stay as they are.", Kind: RowButton, Button: "Reset…",
 		Confirm: "Put every setting back to its default?"}
 	log := SettingsRow{Name: ActOpenLog, Label: "Log", Help: "What baton did and why. It never contains tokens, emails or chat text.", Kind: RowButton, Button: "Open Log"}

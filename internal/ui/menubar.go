@@ -270,6 +270,12 @@ func (m *Menu) noticeButton(button, info string) {
 		if k.UnmarshalText([]byte(info)) == nil {
 			m.do("sign in", func() error { return m.signIn(k) })
 		}
+	case backButton:
+		var from, to state.AccountKey
+		f, t, _ := strings.Cut(info, " ")
+		if from.UnmarshalText([]byte(f)) == nil && to.UnmarshalText([]byte(t)) == nil {
+			m.do("switch back", func() error { return m.switchBack(from, to) })
+		}
 	}
 }
 
@@ -362,6 +368,21 @@ func (m *Menu) switchToBestAndTell() error {
 		Notify("Claude Code is on " + m.a.AccountName(k) + " now.")
 	}
 	return err
+}
+
+// switchBack undoes the automatic switch from one account to the other.
+func (m *Menu) switchBack(from, to state.AccountKey) error {
+	return m.a.Work(func() error {
+		if err := m.a.SwitchBack(context.Background(), from, to); err != nil {
+			return err
+		}
+		Notify("Claude Code is back on " + m.a.AccountName(from) + ". baton leaves it again once it's used up.")
+		if m.ctx.Err() != nil { // like switchTo
+			return nil
+		}
+		_, _, err := m.a.TryDesktop(m.ctx, false)
+		return err
+	})
 }
 
 // switchTo moves Code now and Desktop when the restart rule allows, like `baton switch`.
