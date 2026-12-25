@@ -589,6 +589,50 @@ func TestShortBreaksDontBringTheNoticeAgainAndAgain(t *testing.T) {
 	away(60, quiet, 1)
 }
 
+// One poll finds no usage for the other account, as right after waking up. That is no reason to forget how often the user
+// has been told.
+func TestAFailedReadingKeepsTheCountOfNotices(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.nearLimit(t)
+	e.chat(t, "1", "idle", 24*time.Hour)
+	good := e.usage(t)
+	break5 := func(minutes int) {
+		e.a.idle = func() (time.Duration, error) { return time.Duration(minutes) * time.Minute, nil }
+	}
+	break5(5)
+	e.wantTry(t, "switching at ")
+	break5(2)
+	e.wantTry(t, "waiting for a quiet moment")
+	for _, idle := range []int{2, 5, 10} { // also in a break that would be long enough
+		us := e.usage(t)
+		b := us[keyB]
+		b.Err = "offline"
+		us[keyB] = b
+		e.a.Store.SaveUsage(us)
+		break5(idle)
+		e.wantTry(t, "account still has room")
+	}
+	e.a.Store.SaveUsage(good)
+	break5(5)
+	if e.wantTry(t, "waiting for a quiet moment"); len(e.notes) != 1 {
+		t.Fatalf("told again: %q", e.notes)
+	}
+	// and it was one of them that a failed reading interrupts
+	break5(10)
+	e.wantTry(t, "switching at ")
+	us := e.usage(t)
+	b := us[keyB]
+	b.Err = "offline"
+	us[keyB] = b
+	e.a.Store.SaveUsage(us)
+	e.wantTry(t, "account still has room")
+	e.a.Store.SaveUsage(good)
+	break5(19)
+	if e.wantTry(t, "waiting for a quiet moment"); len(e.notes) != 2 {
+		t.Fatalf("told again: %q", e.notes)
+	}
+}
+
 // Desktop can take longer to quit than baton waits. When the user calls the switch off meanwhile it is opened again all the
 // same: it was baton that had it quit. Later than the next try would have been, it is the user who does.
 func TestLateQuitOfASwitchCalledOff(t *testing.T) {

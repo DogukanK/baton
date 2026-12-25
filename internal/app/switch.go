@@ -535,7 +535,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		}
 		// Only a yes restarts Desktop then. A question cuts nothing off, so it needn't wait until the user is away.
 		ask := set.Desktop == state.DesktopAsk && !st.PendingAsked && !st.DesktopHalfRestored && !signIn
-		in := a.restartInputs(st, set, target, !signIn && !ask)
+		in, room := a.restartInputs(st, set, target, !signIn && !ask)
 		in.DesktopFront = in.DesktopFront && !ask
 		if st.PendingAsked { // they want it now, and heard when it is tried again. Only a chat that asked since gets time
 			in.Notice = min(in.Notice, desktopBackoff)
@@ -543,9 +543,9 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		early = !in.CurrentLimited
 		// Desktop's account got room back, or the quiet moment passed: the next time the user is told again, not held to
 		// an old notice. The count keeps that from happening in every short break.
-		if early && !(in.NearLimit && in.Quiet) && (!st.NoticeSince.IsZero() || st.EarlyTold > 0 && !in.NearLimit) {
+		if early && !(in.NearLimit && in.Quiet) && (!st.NoticeSince.IsZero() || room && st.EarlyTold > 0) {
 			if err := a.updateState(func(s *state.State) {
-				if s.EarlyTold++; !in.NearLimit {
+				if s.EarlyTold++; room {
 					s.EarlyTold = 0
 				}
 				s.NoticeSince = time.Time{}
@@ -1234,8 +1234,8 @@ func holdUntested(v string, checks []doctor.Check) string {
 }
 
 // restartInputs gathers the restart rule's inputs for a switch to target; anything unreadable counts against restarting.
-// early allows one before Desktop's account is full.
-func (a *App) restartInputs(st state.State, set state.Settings, target state.AccountKey, early bool) engine.RestartInputs {
+// early allows one before Desktop's account is full. room: that account is under the switch point.
+func (a *App) restartInputs(st state.State, set state.Settings, target state.AccountKey, early bool) (in engine.RestartInputs, room bool) {
 	idle := a.idle
 	if idle == nil {
 		idle = engine.InputIdle
@@ -1251,7 +1251,7 @@ func (a *App) restartInputs(st state.State, set state.Settings, target state.Acc
 	inFront, ferr := front()
 	live, err := sessions.Live(paths.ClaudeHome(), sessions.PidAlive)
 	tab := sessions.CodeTabOf(live)
-	in := engine.RestartInputs{
+	in = engine.RestartInputs{
 		DesktopFront:   inFront || ferr != nil,
 		SessionBusy:    err != nil || tab.Busy,
 		InputIdle:      d,
@@ -1272,6 +1272,7 @@ func (a *App) restartInputs(st state.State, set state.Settings, target state.Acc
 		us, err := a.Store.Usage()
 		u := us[*st.ActiveDesktop]
 		in.CurrentLimited = err == nil && (engine.Limited(u, in.Now) || engine.StillStopped(u, st.PendingSince, in.Now) != "")
+		room = err == nil && !engine.Exhausted(u, set, in.Now)
 		full := engine.RealLimit
 		// Before that it may go too, if nobody notices. Once it wouldn't quit for that, it isn't asked again.
 		if early && set.Quiet > 0 && !in.CurrentLimited && st.AutoSwitch && !st.QuitUnfinished && engine.LeavesEarly(u, us[target], set, in.Now) {
@@ -1284,7 +1285,7 @@ func (a *App) restartInputs(st state.State, set state.Settings, target state.Acc
 	if !ahead(in.PostponedUntil, in.Now, state.MaxPostpone) {
 		in.PostponedUntil = time.Time{}
 	}
-	return in
+	return in, room
 }
 
 // quiet reports whether a restart of Desktop would disturb nothing and nobody: long says that the user has been away from
