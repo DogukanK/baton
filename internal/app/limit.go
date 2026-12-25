@@ -224,11 +224,7 @@ func (a *App) look(w *waiter) (msg string, wait bool, err error) {
 	case open:
 		w.seen = true
 	case known && w.seen: // closed, or it has begun another chat, with /clear
-		return "", false, a.updateState(func(st *state.State) {
-			if w.stopped != nil && st.StoppedSessions[w.session].Hook == w.stopped.Hook {
-				delete(st.StoppedSessions, w.session)
-			}
-		})
+		return "", false, a.updateState(func(st *state.State) { delete(st.StoppedSessions, w.session) })
 	}
 	if w.stopped != nil && !w.noted {
 		err := a.updateState(func(st *state.State) {

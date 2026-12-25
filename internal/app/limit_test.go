@@ -405,26 +405,29 @@ func TestResumeLeavesItToTheLaterHook(t *testing.T) {
 }
 
 // Nothing is left to wake once the session is closed, or has begun a new chat with /clear: that ends its entry, and the hook.
+// One that baton has never seen among the open ones is woken all the same: Claude Code may note it late, or elsewhere.
 func TestResumeEndsWithItsSession(t *testing.T) {
-	e := newSwitchEnv(t)
-	shortResume(t)
-	resumeWait = 5 * time.Second
-	e.set(t, "autocontinue", "on")
-	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{})
-	e.terminals(t, "s1")
-	woken := make(chan string, 1)
-	go func() {
-		msg, _ := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit))
-		woken <- msg
-	}()
-	time.Sleep(100 * time.Millisecond)
-	e.terminals(t, "s2")
-	if err := e.a.autoSwitch(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	e.a.updateState(func(s *state.State) { s.LastSwitch = time.Now() })
-	if msg := <-woken; msg != "" || len(e.state(t).StoppedSessions) != 0 {
-		t.Fatalf("%q, %+v", msg, e.state(t).StoppedSessions)
+	for _, seen := range []bool{true, false} {
+		e := newSwitchEnv(t)
+		shortResume(t)
+		resumeWait = 5 * time.Second
+		e.set(t, "autocontinue", "on")
+		e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{})
+		e.terminals(t, map[bool]string{true: "s1", false: "s2"}[seen])
+		woken := make(chan string, 1)
+		go func() {
+			msg, _ := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit))
+			woken <- msg
+		}()
+		time.Sleep(100 * time.Millisecond)
+		e.terminals(t, "s2")
+		if err := e.a.autoSwitch(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		e.a.updateState(func(s *state.State) { s.LastSwitch = time.Now() })
+		if msg := <-woken; (msg == "") != seen || len(e.state(t).StoppedSessions) != 0 {
+			t.Fatalf("seen %v: %q, %+v", seen, msg, e.state(t).StoppedSessions)
+		}
 	}
 }
 
