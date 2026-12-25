@@ -111,7 +111,7 @@ var AllSettings = []Setting{
 		Help: "how many points below the switch point the next account has to be, up to half of it",
 		key:  "hysteresisPct", at: func(c *Config) any { return &c.HysteresisPct }},
 	{Name: "cooldown", Group: "Switching", Label: "Pause between switches", Default: "5m", values: span(10*time.Second, 24*time.Hour, "off", "None"), Offer: []string{"off", "1m", "5m", "15m", "1h"},
-		Help: "how long auto-switch rests after a switch",
+		Help: "how long auto-switch rests after a switch, 5m at most once the account is used up",
 		key:  "cooldown", at: func(c *Config) any { return &c.Cooldown }},
 	{Name: "stay", Group: "Switching", Label: "Stay if there is room again within", Default: "15m", values: span(time.Minute, 5*time.Hour, "off", "Don't wait"), Offer: []string{"off", "5m", "15m", "30m", "1h"},
 		Help: "don't leave a full account that has room again within this time, unless work goes on by itself after a switch",
