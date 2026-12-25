@@ -258,6 +258,8 @@ func run(args []string, jsonOut bool) error {
 		defer stop()
 		a.Notify, a.NotifyDesktop, a.NotifySignIn, a.NotifySwitched = ui.Notify, ui.NotifyDesktop, ui.NotifySignIn, ui.NotifySwitched
 		a.AskKeepSessions = ui.AskKeepSessions
+		c, _ := a.Config() // unreadable: the defaults
+		ui.SetLanguage(c.Language)
 		err := a.RunDaemon(ctx, ui.NewMenu(a))
 		if errors.Is(err, app.ErrDaemonRunning) {
 			fmt.Println(err)
@@ -584,7 +586,11 @@ func orNone(s string) string {
 func openedFromFinder() {
 	a, err := app.New(version)
 	text := ""
+	ui.SetLanguage(state.LanguageAuto)
 	if err == nil {
+		if c, err := a.Config(); err == nil {
+			ui.SetLanguage(c.Language)
+		}
 		text, err = installCmd(a, shellPath())
 	}
 	if err != nil {

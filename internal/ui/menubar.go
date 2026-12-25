@@ -47,7 +47,7 @@ func (m *Menu) Run(ctx context.Context) {
 	systray.Run(func() {
 		watchMenu()
 		go m.savePicks()
-		act, check := m.settingsAct, m.a.CheckTyped
+		act, check := m.settingsAct, func(name, value string) string { return tr(m.a.CheckTyped(name, value)) }
 		settingsAct.Store(&act)
 		settingsCheck.Store(&check)
 		best := func() { m.do("switch to best", m.switchToBestAndTell) }
@@ -89,9 +89,13 @@ func (m *Menu) Refresh() {
 		}
 		systray.ResetMenu()
 		systray.SetTitle("baton")
-		systray.AddMenuItem("Can't read baton's data. See baton.log.", "").Disable()
+		systray.AddMenuItem(tr("Can't read baton's data. See baton.log."), "").Disable()
 		m.addQuit()
 		return
+	}
+	// with a mistake in the settings, cfg has the defaults: the language stays what it was
+	if mistake == nil && SetLanguage(cfg.Language) && hasBundle() {
+		watchButtons(m.a.LaterButton()) // their titles
 	}
 	m.tabs = m.a.SettingsTabs(rows, cfg, st, mistake)
 	updateSettings(m.tabs) // first: rebuilding the menu can take half a second
@@ -113,7 +117,7 @@ func (m *Menu) Refresh() {
 	now := time.Now()
 	update := m.a.UpdateAvailable(st)
 	if update != "" {
-		m.on(systray.AddMenuItem("Update baton to "+update, ""), "install update", func() error { return m.a.InstallUpdate(m.ctx) })
+		m.on(systray.AddMenuItem(tr("Update baton to "+update), ""), "install update", func() error { return m.a.InstallUpdate(m.ctx) })
 		systray.AddSeparator()
 	}
 	title, tooltip, icon := app.MenuBar(rows, cfg.MenuBar, update, now)
@@ -122,15 +126,15 @@ func (m *Menu) Refresh() {
 	} else {
 		systray.SetTemplateIcon(noIcon, noIcon)
 	}
-	systray.SetTitle(title)
-	systray.SetTooltip(tooltip)
+	systray.SetTitle(app.LocalTitle(title))
+	systray.SetTooltip(tr(tooltip))
 	addItem := func() {
-		m.on(systray.AddMenuItem("Add the account Claude Code is logged in to", ""), "add", m.addAccount)
+		m.on(systray.AddMenuItem(tr("Add the account Claude Code is logged in to"), ""), "add", m.addAccount)
 	}
 	if len(rows) == 0 {
 		addItem()
 		if m.a.CanImport() {
-			m.on(systray.AddMenuItem("Import from claude-swap", ""), "import", func() error { return m.a.ImportFromMenu(m.ctx) })
+			m.on(systray.AddMenuItem(tr("Import from claude-swap"), ""), "import", func() error { return m.a.ImportFromMenu(m.ctx) })
 		}
 	}
 
@@ -139,7 +143,7 @@ func (m *Menu) Refresh() {
 		if r.Key == src {
 			srcName = app.RowName(r)
 		}
-		row := systray.AddMenuItem(app.RowLabel(r, now), app.RowTip(r, now))
+		row := systray.AddMenuItem(tr(app.RowLabel(r, now)), tr(app.RowTip(r, now)))
 		switch {
 		case r.Unhealthy:
 			m.on(row, "sign in", func() error { return m.signIn(r.Key) })
@@ -148,7 +152,7 @@ func (m *Menu) Refresh() {
 		}
 	}
 	if s := app.AllFullLabel(rows, cfg.Settings, now); s != "" {
-		systray.AddMenuItem(s, "").Disable()
+		systray.AddMenuItem(tr(s), "").Disable()
 	}
 
 	if len(rows) == 1 { // from two on it is in the Settings window
@@ -156,7 +160,7 @@ func (m *Menu) Refresh() {
 	}
 	if len(rows) > 1 {
 		systray.AddSeparator()
-		m.on(systray.AddMenuItem("Switch to best", ""), "switch to best", func() error {
+		m.on(systray.AddMenuItem(tr("Switch to best"), ""), "switch to best", func() error {
 			_, err := m.switchToBest()
 			return err
 		})
@@ -166,33 +170,33 @@ func (m *Menu) Refresh() {
 		if st.PendingReason != "" {
 			waiting += ": " + st.PendingReason
 		}
-		w := systray.AddMenuItem(waiting, "")
-		m.on(w.AddSubMenuItem("Switch Desktop now", ""), "switch Desktop now", m.desktopNow)
-		m.on(w.AddSubMenuItem("Postpone "+state.Words(cfg.Postpone), ""), "postpone", m.desktopLater)
+		w := systray.AddMenuItem(tr(waiting), "")
+		m.on(w.AddSubMenuItem(tr("Switch Desktop now"), ""), "switch Desktop now", m.desktopNow)
+		m.on(w.AddSubMenuItem(tr("Postpone "+state.Words(cfg.Postpone)), ""), "postpone", m.desktopLater)
 	}
 	if s := m.a.DesktopPaused(st); s != "" {
-		systray.AddMenuItem(s, "").Disable()
+		systray.AddMenuItem(tr(s), "").Disable()
 	}
 	if hasSrc {
-		ho := systray.AddMenuItem("Continue a chat from "+srcName, "")
+		ho := systray.AddMenuItem(tr("Continue a chat from "+srcName), "")
 		switch {
 		case chatsState == app.ChatsLoading:
-			ho.AddSubMenuItem("Loading chats…", "").Disable()
+			ho.AddSubMenuItem(tr("Loading chats…"), "").Disable()
 		case chatsState == app.ChatsNone:
-			m.on(ho.AddSubMenuItem("Load recent chats", ""), "load chats", func() error {
+			m.on(ho.AddSubMenuItem(tr("Load recent chats"), ""), "load chats", func() error {
 				m.a.WantChats()
 				return nil
 			})
 		case chatErr != nil:
-			m.on(ho.AddSubMenuItem("Couldn't load chats. Click to retry.", ""), "load chats", func() error {
+			m.on(ho.AddSubMenuItem(tr("Couldn't load chats. Click to retry."), ""), "load chats", func() error {
 				m.a.WantChats()
 				return nil
 			})
 		case len(convs) == 0:
-			ho.AddSubMenuItem("No chats yet", "").Disable()
+			ho.AddSubMenuItem(tr("No chats yet"), "").Disable()
 		}
 		for _, c := range convs {
-			m.on(ho.AddSubMenuItem(app.ChatLabel(c), ""), "handoff", func() error {
+			m.on(ho.AddSubMenuItem(app.LocalChat(app.ChatLabel(c)), ""), "handoff", func() error {
 				return m.a.Handoff(ctx, src, c.UUID)
 			})
 		}
@@ -200,13 +204,13 @@ func (m *Menu) Refresh() {
 
 	systray.AddSeparator()
 	label, tip, on, click := app.AutoSwitchItem(cfg, mistake)
-	auto := systray.AddMenuItemCheckbox(label, tip, on)
+	auto := systray.AddMenuItemCheckbox(tr(label), tr(tip), on)
 	if click {
 		m.on(auto, "autoswitch", func() error { return m.a.Configure("autoswitch", map[bool]string{true: "off", false: "on"}[on]) })
 	} else {
 		auto.Disable()
 	}
-	m.on(systray.AddMenuItem("Settings…", ""), "settings", func() error { showSettings(); return nil })
+	m.on(systray.AddMenuItem(tr("Settings…"), ""), "settings", func() error { showSettings(); return nil })
 	systray.AddSeparator()
 	m.addQuit()
 	m.built = true
@@ -314,7 +318,7 @@ func (m *Menu) refreshOnceClosed() {
 }
 
 func (m *Menu) addQuit() {
-	quit := systray.AddMenuItem("Quit baton", "")
+	quit := systray.AddMenuItem(tr("Quit baton"), "")
 	go func() {
 		if _, ok := <-quit.ClickedCh; ok {
 			systray.Quit()

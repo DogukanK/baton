@@ -51,21 +51,21 @@ static void baton_watch_buttons(void) {
 	});
 }
 
-// baton_buttons gives the notices their buttons, the one that postpones a Desktop switch titled later.
-static void baton_buttons(const char *later) {
+// baton_buttons gives the notices their buttons, with these titles.
+static void baton_buttons(const char *now, const char *later, const char *signIn, const char *back) {
 	@autoreleasepool {
 		baton_watch_buttons();
-		UNNotificationAction *(^button)(NSString *, NSString *) = ^(NSString *name, NSString *title) {
-			return [UNNotificationAction actionWithIdentifier:name title:title options:UNNotificationActionOptionNone];
+		UNNotificationAction *(^button)(NSString *, const char *) = ^(NSString *name, const char *title) {
+			return [UNNotificationAction actionWithIdentifier:name title:[NSString stringWithUTF8String:title] ?: name options:UNNotificationActionOptionNone];
 		};
 		UNNotificationCategory *(^notice)(NSString *, NSArray *) = ^(NSString *name, NSArray *buttons) {
 			return [UNNotificationCategory categoryWithIdentifier:name actions:buttons intentIdentifiers:@[]
 			                                              options:UNNotificationCategoryOptionNone];
 		};
 		[[UNUserNotificationCenter currentNotificationCenter] setNotificationCategories:[NSSet setWithObjects:
-			notice(desktopNotice, @[ button(nowButton, @"Switch Now"), button(laterButton, [NSString stringWithUTF8String:later] ?: @"Wait") ]),
-			notice(signInNotice, @[ button(signInButton, @"Sign In Again") ]),
-			notice(switchedNotice, @[ button(backButton, @"Switch Back") ]), nil]];
+			notice(desktopNotice, @[ button(nowButton, now), button(laterButton, later) ]),
+			notice(signInNotice, @[ button(signInButton, signIn) ]),
+			notice(switchedNotice, @[ button(backButton, back) ]), nil]];
 	}
 }
 
@@ -149,9 +149,12 @@ func nativeNotify(title, body, category, info string) {
 }
 
 // watchButtons makes the buttons of notifications call noticeButton, also those of a notice that an earlier baton
-// showed. It needs the bundle.
+// showed. later is the title of the one that postpones a Desktop switch. It needs the bundle.
 func watchButtons(later string) {
-	cl := C.CString(later)
-	defer C.free(unsafe.Pointer(cl))
-	C.baton_buttons(cl)
+	var c [4]*C.char
+	for i, s := range []string{tr("Switch Now"), tr(later), tr("Sign In Again"), tr("Switch Back")} {
+		c[i] = C.CString(s)
+		defer C.free(unsafe.Pointer(c[i]))
+	}
+	C.baton_buttons(c[0], c[1], c[2], c[3])
 }

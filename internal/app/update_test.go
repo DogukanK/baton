@@ -75,7 +75,12 @@ func newUpdateEnv(t *testing.T) *updateEnv {
 	e.ctx, e.quit = context.WithCancel(context.Background())
 	t.Cleanup(e.quit)
 	e.a.version = "v1.2.0"
-	e.a.Notify = func(s string) { e.notes = append(e.notes, s) }
+	e.a.Notify = func(s string) {
+		if !strings.HasPrefix(s, "baton updated to") { // the rest of that one is from GitHub
+			wantTurkish(t, s)
+		}
+		e.notes = append(e.notes, s)
+	}
 
 	e.app = filepath.Join(e.dir, "Applications", "baton.app")
 	writeAll(t, map[string]string{filepath.Join(e.app, "Contents", "marker"): "old"})

@@ -175,6 +175,7 @@ func AutoSwitchItem(c state.Config, mistake error) (label, tip string, on, click
 
 // SettingsTab is a tab of the Settings window. internal/ui hands the tabs to the window as JSON.
 type SettingsTab struct {
+	Key   string // its title in English, set by Localized
 	Title string
 	Icon  string // an SF Symbol
 	Rows  []SettingsRow

@@ -162,6 +162,7 @@ To open the window without the menu, open baton again from Applications.
 | **Weekly limit**: the 7-day limit's own switch point. `same` follows **Switch at** | `weekly` | same |
 | **Next account**: `best` is the one with the most room, `order` the next one in [your order](#accounts) | `strategy` | best |
 | **Menu bar**: the active account and its 5-hour usage, the weekly usage too (`both`), no name (`usage`), or only the `icon` | `menubar` | account |
+| **Language** of the menu, the window and notifications: like macOS (`auto`), English (`en`) or Turkish (`tr`). Commands in Terminal are in English | `language` | auto |
 | **Shortcut for Switch to best**: keys that do it in any app, like `ctrl+opt+b`: a letter or a digit with at least two of ctrl, opt, shift and cmd | `shortcut` | off |
 
 <details>
