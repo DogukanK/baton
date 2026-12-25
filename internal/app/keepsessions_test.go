@@ -193,6 +193,26 @@ func TestUninstallTakesTheSettingOut(t *testing.T) {
 	}
 }
 
+// Without its own state.json baton can't tell whether the line is its own. It leaves it, and says so: after a purge nothing
+// else would.
+func TestUninstallWithoutItsState(t *testing.T) {
+	for _, there := range []bool{true, false} {
+		for _, purge := range []bool{false, true} {
+			e := newEnv(t)
+			recordRuns(e.a, true)
+			e.set(t, "sessions", map[bool]string{true: "on", false: "off"}[there])
+			os.WriteFile(filepath.Join(paths.Home(), "state.json"), []byte(`{"autoSwitch": tru`), 0o600)
+			err := e.a.Uninstall(purge)
+			if errors.Is(err, ErrSettingStays) != there || err != nil && !there || strings.Contains(claudeSettings(t), doctor.AccountDialogEnv) != there {
+				t.Errorf("there %v, purge %v: err %v, Claude Code's settings %s", there, purge, err, claudeSettings(t))
+			}
+			if _, err := os.Stat(paths.Home()); (err == nil) == purge {
+				t.Errorf("there %v, purge %v: ~/.baton: %v", there, purge, err)
+			}
+		}
+	}
+}
+
 // A comma too many, and nobody can say what is in Claude Code's settings. baton's line may well be, and counts again once
 // the file is right, so baton doesn't say that it's gone.
 func TestSessionsOffNeedsAReadableFile(t *testing.T) {

@@ -26,8 +26,8 @@ import (
 
 var errClaudeSettings = errors.New("baton can't read ~/.claude/settings.json, so it left the file alone")
 
-// ErrSettingStays is Uninstall's error when it is done but for the line it added to Claude Code's settings.
-var ErrSettingStays = errors.New("The line baton added to ~/.claude/settings.json, " + doctor.AccountDialogEnv + ", is still there")
+// ErrSettingStays is Uninstall's error when it is done but for the line SetKeepSessions adds to Claude Code's settings.
+var ErrSettingStays = errors.New(doctor.AccountDialogEnv + " is still in ~/.claude/settings.json")
 
 // KeepSessionsQuestion is what the daemon asks.
 const KeepSessionsQuestion = "Should open Claude Code sessions go on by themselves after a switch?\n\nWithout this, Claude Code stops each one and asks first. With it, the account you switch to sees the conversation so far. baton sets this in ~/.claude/settings.json, for sessions you start from now on.\n\nYou can change it later in Settings > Chats and sessions."
