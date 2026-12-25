@@ -464,7 +464,7 @@ func TestAliasRules(t *testing.T) {
 func TestAddSkipsDesktopWhileDesktopSwitches(t *testing.T) {
 	e := newEnv(t)
 	var notes []string
-	e.a.Notify = func(s string) { notes = append(notes, s) }
+	e.a.Notify = func(s string) { wantTurkish(t, s); notes = append(notes, s) }
 	e.login(t, acctA, orgA, hour())
 	e.desktopLogin(t, acctA)
 	unlock, ok, err := e.a.Store.TryLock("desktop.lock")
@@ -489,7 +489,7 @@ func TestAddSkipsDesktopWhileDesktopSwitches(t *testing.T) {
 func TestAddSurvivesAnUnreadableDesktopLogin(t *testing.T) {
 	e := newEnv(t)
 	var notes []string
-	e.a.Notify = func(s string) { notes = append(notes, s) }
+	e.a.Notify = func(s string) { wantTurkish(t, s); notes = append(notes, s) }
 	e.login(t, acctA, orgA, hour())
 	if _, err := e.a.Add(context.Background()); err != nil { // past the first add, whose backup must succeed
 		t.Fatal(err)

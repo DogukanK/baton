@@ -39,7 +39,7 @@ func newSwitchEnv(t *testing.T) *switchEnv {
 	t.Helper()
 	e := &switchEnv{env: newEnv(t), dt: &fakeDesktop{running: true}}
 	e.a.Desktop = e.dt
-	e.a.Notify = func(s string) { e.notes = append(e.notes, s) }
+	e.a.Notify = func(s string) { wantTurkish(t, s); e.notes = append(e.notes, s) }
 	e.a.now = func() time.Time { return time.Now().Add(e.skew) }
 	e.a.idle = func() (time.Duration, error) { return time.Hour, nil }
 	e.a.front = func() (bool, error) { return true, nil } // Desktop in front: the idle rule applies
@@ -1934,7 +1934,11 @@ func TestDesktopNoticeWithButtons(t *testing.T) {
 	e.pendingB(t)
 	e.notes = nil
 	var asked []string
-	e.a.NotifyDesktop = func(text, later string) bool { asked = append(asked, text+" ["+later+"]"); return true }
+	e.a.NotifyDesktop = func(text, later string) bool {
+		wantTurkish(t, text, later)
+		asked = append(asked, text+" ["+later+"]")
+		return true
+	}
 	if _, reason, err := e.a.TryDesktop(context.Background(), false); !strings.HasPrefix(reason, "switching at ") || err != nil {
 		t.Fatalf("%q %v", reason, err)
 	}

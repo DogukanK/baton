@@ -462,7 +462,7 @@ func TestDesktopAsksOnlyWhenItMatters(t *testing.T) {
 	e.dt.commands, e.notes = 2, nil
 	e.chat(t, "1", "waiting", time.Minute)
 	var asked []string
-	e.a.NotifyDesktop = func(text, later string) bool { asked = append(asked, text); return true }
+	e.a.NotifyDesktop = func(text, later string) bool { wantTurkish(t, text, later); asked = append(asked, text); return true }
 	e.wantTry(t, "waiting for your OK")
 	if want := "Switch Claude Desktop to home too? A chat in it is waiting for your answer: answer it first. 2 commands running in it will stop."; !slices.Equal(asked, []string{want}) || len(e.notes) != 0 {
 		t.Fatalf("asked %q, notes %q", asked, e.notes)

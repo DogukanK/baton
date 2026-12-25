@@ -36,7 +36,11 @@ func batonSettingsCheck(name, value *C.char) *C.char {
 
 // updateSettings gives the Settings window what to show, whether it is open or not.
 func updateSettings(tabs []app.SettingsTab) {
-	b, err := json.Marshal(tabs)
+	words := map[string]string{} // what the window says by itself
+	for _, s := range []string{"baton Settings", "Cancel", "Save", "Custom…", "Advanced"} {
+		words[s] = tr(s)
+	}
+	b, err := json.Marshal(map[string]any{"Tabs": app.Localized(tabs), "Words": words})
 	if err != nil { // strings and bools: can't happen
 		return
 	}

@@ -10,11 +10,12 @@ static const CGFloat paneWidth = 760, margin = 20, padding = 12;
 
 @interface BatonSettings : NSObject <NSToolbarDelegate>
 @property(nonatomic) NSArray<NSDictionary *> *tabs;
+@property(nonatomic) NSDictionary<NSString *, NSString *> *words; // the window's own, in the user's language
 @property(nonatomic) NSWindow *window;
-@property(nonatomic) NSMutableSet<NSString *> *unfolded; // the titles of the tabs that show what is folded away
-@property(nonatomic) NSString *shown; // the title of the tab in front
+@property(nonatomic) NSMutableSet<NSString *> *unfolded; // the keys of the tabs that show what is folded away
+@property(nonatomic) NSString *shown; // the key of the tab in front
 @property(nonatomic) NSArray *shape;  // of the tabs the views were made for
-@property(nonatomic) NSMutableDictionary<NSString *, NSView *> *panes;                  // by the tab's title
+@property(nonatomic) NSMutableDictionary<NSString *, NSView *> *panes;                  // by the tab's key
 @property(nonatomic) NSMutableDictionary<NSString *, NSControl *> *controls;            // by the row's name
 @property(nonatomic) NSMutableDictionary<NSString *, NSTextField *> *labels, *helps;    // too
 @end
@@ -83,7 +84,7 @@ static const CGFloat paneWidth = 760, margin = 20, padding = 12;
 	NSButton *yes = [alert addButtonWithTitle:button];
 	yes.keyEquivalent = @""; // Return must not do it
 	yes.hasDestructiveAction = YES;
-	[alert addButtonWithTitle:@"Cancel"];
+	[alert addButtonWithTitle:self.words[@"Cancel"]].keyEquivalent = @"\033"; // macOS does this only for the English word
 	[alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse r) {
 		if (r == NSAlertFirstButtonReturn) {
 			[self act:name value:@""];
@@ -100,8 +101,8 @@ static const CGFloat paneWidth = 760, margin = 20, padding = 12;
 	field.stringValue = value;
 	field.accessibilityLabel = question;
 	alert.accessoryView = field;
-	[alert addButtonWithTitle:@"Save"];
-	[alert addButtonWithTitle:@"Cancel"];
+	[alert addButtonWithTitle:self.words[@"Save"]];
+	[alert addButtonWithTitle:self.words[@"Cancel"]].keyEquivalent = @"\033"; // macOS does this only for the English word
 	alert.window.initialFirstResponder = field;
 	[alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse r) {
 		if (r != NSAlertFirstButtonReturn) {
@@ -247,8 +248,8 @@ static NSTextField *text(NSString *s, CGFloat size, NSColor *color) {
 		[cards addArrangedSubview:first];
 	}
 	if (rest != nil) {
-		NSButton *fold = [NSButton buttonWithTitle:@"Advanced" target:self action:@selector(fold:)];
-		fold.identifier = tab[@"Title"];
+		NSButton *fold = [NSButton buttonWithTitle:self.words[@"Advanced"] target:self action:@selector(fold:)];
+		fold.identifier = tab[@"Key"];
 		fold.bordered = NO;
 		fold.imagePosition = NSImageLeading;
 		[cards addArrangedSubview:fold];
@@ -267,14 +268,14 @@ static NSTextField *text(NSString *s, CGFloat size, NSColor *color) {
 
 // fold shows or hides what is folded away below the button.
 - (void)fold:(NSButton *)button {
-	NSString *title = button.identifier;
-	if ([self.unfolded containsObject:title]) {
-		[self.unfolded removeObject:title];
+	NSString *key = button.identifier;
+	if ([self.unfolded containsObject:key]) {
+		[self.unfolded removeObject:key];
 	} else {
-		[self.unfolded addObject:title];
+		[self.unfolded addObject:key];
 	}
 	[self showFold:button card:((NSStackView *)button.superview).arrangedSubviews.lastObject];
-	[self show:title];
+	[self show:key];
 	[self.window makeFirstResponder:button];
 }
 
@@ -327,7 +328,7 @@ static NSTextField *text(NSString *s, CGFloat size, NSColor *color) {
 				}
 				if ([row[@"Type"] length] > 0) {
 					[popup.menu addItem:NSMenuItem.separatorItem];
-					[popup.menu addItem:[[NSMenuItem alloc] initWithTitle:@"Custom…" action:nil keyEquivalent:@""]];
+					[popup.menu addItem:[[NSMenuItem alloc] initWithTitle:self.words[@"Custom…"] action:nil keyEquivalent:@""]];
 				}
 			}
 		}
@@ -341,15 +342,15 @@ static CGFloat heightOf(NSView *pane) {
 	return pane.fittingSize.height;
 }
 
-// show brings the tab called title to the front. The window's top edge stays where it is.
-- (void)show:(NSString *)title {
-	NSView *pane = self.panes[title];
+// show brings the tab with this key to the front. The window's top edge stays where it is.
+- (void)show:(NSString *)key {
+	NSView *pane = self.panes[key];
 	if (pane == nil) {
-		title = self.tabs.firstObject[@"Title"];
-		pane = self.panes[title];
+		key = self.tabs.firstObject[@"Key"];
+		pane = self.panes[key];
 	}
-	self.shown = title;
-	self.window.toolbar.selectedItemIdentifier = title;
+	self.shown = key;
+	self.window.toolbar.selectedItemIdentifier = key;
 	NSView *content = self.window.contentView;
 	[content.subviews.firstObject removeFromSuperview];
 	NSSize size = NSMakeSize(paneWidth, heightOf(pane));
@@ -366,9 +367,10 @@ static CGFloat heightOf(NSView *pane) {
 	if (self.window == nil) {
 		return;
 	}
+	self.window.title = self.words[@"baton Settings"];
 	NSMutableArray *shape = [NSMutableArray new];
 	for (NSDictionary *tab in self.tabs) {
-		[shape addObject:tab[@"Title"]];
+		[shape addObject:@[ tab[@"Key"], tab[@"Title"] ]];
 		for (NSDictionary *row in tab[@"Rows"]) {
 			[shape addObject:@[ row[@"Name"], row[@"Kind"], row[@"Advanced"] ]];
 		}
@@ -386,10 +388,10 @@ static CGFloat heightOf(NSView *pane) {
 	self.labels = [NSMutableDictionary new];
 	self.helps = [NSMutableDictionary new];
 	for (NSDictionary *tab in self.tabs) {
-		self.panes[tab[@"Title"]] = [self paneFor:tab];
+		self.panes[tab[@"Key"]] = [self paneFor:tab];
 	}
 	[self fill];
-	NSToolbar *bar = [[NSToolbar alloc] initWithIdentifier:[@"settings" stringByAppendingFormat:@"%lu", self.tabs.count]];
+	NSToolbar *bar = [[NSToolbar alloc] initWithIdentifier:[@"settings" stringByAppendingFormat:@"%lu%@", self.tabs.count, self.tabs.firstObject[@"Title"]]];
 	bar.delegate = self;
 	bar.allowsUserCustomization = NO;
 	bar.displayMode = NSToolbarDisplayModeIconAndLabel;
@@ -403,7 +405,6 @@ static CGFloat heightOf(NSView *pane) {
 	                                            backing:NSBackingStoreBuffered
 	                                              defer:YES];
 	self.window.releasedWhenClosed = NO;
-	self.window.title = @"baton Settings";
 	self.window.toolbarStyle = NSWindowToolbarStylePreference;
 	self.window.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace;
 	[self update];
@@ -417,23 +418,23 @@ static CGFloat heightOf(NSView *pane) {
 #pragma mark NSToolbarDelegate
 
 - (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)bar {
-	return [self.tabs valueForKey:@"Title"];
+	return [self.tabs valueForKey:@"Key"];
 }
 
 - (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)bar {
-	return [self.tabs valueForKey:@"Title"];
+	return [self.tabs valueForKey:@"Key"];
 }
 
 - (NSArray<NSToolbarItemIdentifier> *)toolbarSelectableItemIdentifiers:(NSToolbar *)bar {
-	return [self.tabs valueForKey:@"Title"];
+	return [self.tabs valueForKey:@"Key"];
 }
 
-- (NSToolbarItem *)toolbar:(NSToolbar *)bar itemForItemIdentifier:(NSToolbarItemIdentifier)title willBeInsertedIntoToolbar:(BOOL)will {
-	NSToolbarItem *item = [[NSToolbarItem alloc] initWithItemIdentifier:title];
-	item.label = title;
+- (NSToolbarItem *)toolbar:(NSToolbar *)bar itemForItemIdentifier:(NSToolbarItemIdentifier)key willBeInsertedIntoToolbar:(BOOL)will {
+	NSToolbarItem *item = [[NSToolbarItem alloc] initWithItemIdentifier:key];
 	for (NSDictionary *tab in self.tabs) {
-		if ([tab[@"Title"] isEqualToString:title]) {
-			item.image = [NSImage imageWithSystemSymbolName:tab[@"Icon"] accessibilityDescription:title];
+		if ([tab[@"Key"] isEqualToString:key]) {
+			item.label = tab[@"Title"];
+			item.image = [NSImage imageWithSystemSymbolName:tab[@"Icon"] accessibilityDescription:tab[@"Title"]];
 		}
 	}
 	item.target = self;
@@ -482,9 +483,10 @@ static void addKeys(void) {
 }
 
 void baton_settings_update(const void *json, int len) {
-	NSArray *tabs = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:len] options:0 error:nil];
+	NSDictionary *all = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:len] options:0 error:nil];
 	dispatch_async(dispatch_get_main_queue(), ^{
-		settings().tabs = tabs;
+		settings().tabs = all[@"Tabs"];
+		settings().words = all[@"Words"];
 		[settings() update];
 	});
 }

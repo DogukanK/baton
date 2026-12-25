@@ -32,7 +32,7 @@ To try your build without disturbing an installed baton, run the CLI from `bin/b
 - **Keep the shape.** Decisions are pure functions in `internal/engine`, persistence is in `internal/state`, and `internal/app` wires them. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - **A setting is one row.** Add it to `state.AllSettings` with a default that suits people who never open Settings; the Settings window, `baton config` and `settings.json` are made from it. A time or a number that a user could reasonably want otherwise belongs there, not in a constant.
 - **New logic comes with a test.** `go vet ./...` and `go test ./...` must pass. CI runs both.
-- **Plain copy.** Menu items and notifications are short and say what happens.
+- **Plain copy.** Menu items and notifications are short and say what happens. Each also needs its Turkish in `internal/l10n/tr.go`; tests name the ones that are missing. If you don't know Turkish, say so in the pull request and leave it to the maintainer.
 
 ## Pull requests
 

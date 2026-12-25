@@ -12,6 +12,7 @@ import (
 	"github.com/DogukanK/baton/internal/chats"
 	"github.com/DogukanK/baton/internal/desktop"
 	"github.com/DogukanK/baton/internal/engine"
+	"github.com/DogukanK/baton/internal/l10n"
 	"github.com/DogukanK/baton/internal/paths"
 	"github.com/DogukanK/baton/internal/state"
 )
@@ -313,7 +314,7 @@ func DesktopPausedLabel(st state.State, untested string) string {
 func ChatLabel(c chats.Conversation) string {
 	name := strings.TrimSpace(c.Name)
 	if name == "" {
-		name = "Untitled chat"
+		name = l10n.Text("Untitled chat")
 	}
 	if r := []rune(name); len(r) > chatLabelMax {
 		name = strings.TrimSpace(string(r[:chatLabelMax-1])) + "…"

@@ -238,7 +238,7 @@ func TestImportFromMenuRunsWhileDaemonHoldsLock(t *testing.T) {
 		t.Fatal("CanImport with cswap in ~/.local/bin")
 	}
 	var notes []string
-	e.a.Notify = func(s string) { notes = append(notes, s) }
+	e.a.Notify = func(s string) { wantTurkish(t, s); notes = append(notes, s) }
 	unlock, _, _ := e.a.Store.TryLock("daemon.lock") // the daemon
 	defer unlock()
 	if err := e.a.ImportFromMenu(context.Background()); err != nil {

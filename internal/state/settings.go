@@ -30,6 +30,7 @@ type Settings struct {
 	Quiet                          time.Duration // 0: Desktop never leaves an account that isn't full
 	Notifications                  string        // NotifyAll or NotifyImportant
 	MenuBar                        string        // BarAccount, BarBoth, BarUsage or BarIcon
+	Language                       string        // LanguageAuto, LanguageEnglish or LanguageTurkish
 	Shortcut                       string        // the keys for Switch to best, like "ctrl+opt+b", or "off"
 	AutoContinue                   bool
 	CatchUp                        time.Duration // how long ago a limit may have stopped a chat for AutoContinue to take it up
@@ -64,6 +65,13 @@ const (
 	BarBoth    = "both"    // its weekly usage too
 	BarUsage   = "usage"   // the icon and the 5-hour usage
 	BarIcon    = "icon"
+)
+
+// The language of the menu, the Settings window and notifications.
+const (
+	LanguageAuto    = "auto" // the one macOS is in, if baton has it
+	LanguageEnglish = "en"
+	LanguageTurkish = "tr"
 )
 
 const (
@@ -110,7 +118,9 @@ var AllSettings = []Setting{
 	{Name: "menubar", Label: "Menu bar", Default: BarAccount, values: oneOf{{BarAccount, "Account and 5-hour usage"}, {BarBoth, "Account, 5-hour and weekly usage"}, {BarUsage, "5-hour usage"}, {BarIcon, "Only the icon"}},
 		Help: "what the menu bar shows",
 		key:  "menuBar", at: func(c *Config) any { return &c.MenuBar }},
-
+	{Name: "language", Label: "Language", Default: LanguageAuto, values: oneOf{{LanguageAuto, "Same as macOS"}, {LanguageEnglish, "English"}, {LanguageTurkish, "Türkçe"}},
+		Help: "the language of the menu, this window and notifications",
+		key:  "language", at: func(c *Config) any { return &c.Language }},
 	{Name: "shortcut", Label: "Shortcut for Switch to best", Default: "off", values: keys{}, Offer: []string{"off", "ctrl+opt+b", "ctrl+opt+s", "ctrl+opt+cmd+b"},
 		Help: "keys that switch to the account with the most room, in any app",
 		key:  "shortcut", at: func(c *Config) any { return &c.Shortcut }},
