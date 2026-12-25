@@ -79,7 +79,7 @@ func TestConfigCommand(t *testing.T) {
 	t.Setenv("BATON_CLAUDE_HOME", filepath.Join(t.TempDir(), ".claude"))
 	for _, c := range []struct{ args, want string }{
 		{"config cooldown 10 minutes", "cooldown is now 10m.\n"},
-		{"config cooldown", "cooldown is 10m (default 5m).\nHow long auto-switch rests after a switch.\nIt takes a time from 10s to 1d, like 5m, or off.\n"},
+		{"config cooldown", "cooldown is 10m (default 5m).\nHow long auto-switch rests after a switch, 5m at most once the account is used up.\nIt takes a time from 10s to 1d, like 5m, or off.\n"},
 		{"config", "cooldown      10m "},
 		{"config cooldown default", "cooldown is now 5m.\n"},
 		{"config autoupdate on", "autoupdate is now on.\n"},
