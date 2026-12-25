@@ -100,11 +100,15 @@ func (a *App) ResetConfig() error {
 	if err != nil {
 		return err
 	}
-	err = a.Store.SaveSettings(state.DefaultConfig().Settings)
-	unlock()
+	st, err := a.Store.State()
 	if err == nil {
-		err = a.updateState(func(s *state.State) { s.AutoSwitch = true })
+		err = a.Store.SaveSettings(state.DefaultConfig().Settings)
 	}
+	if err == nil {
+		st.AutoSwitch = true
+		err = a.Store.SaveState(st)
+	}
+	unlock()
 	if err != nil {
 		return err
 	}

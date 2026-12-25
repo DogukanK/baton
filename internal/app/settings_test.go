@@ -131,6 +131,22 @@ func TestResetConfig(t *testing.T) {
 	}
 }
 
+// An error means that nothing has changed, except where it says so.
+func TestAFailedResetChangesNothing(t *testing.T) {
+	e := newEnv(t)
+	e.set(t, "threshold", "80")
+	e.set(t, "desktop", "off")
+	e.set(t, "sessions", "on")
+	file := filepath.Join(paths.Home(), "state.json")
+	good := readFile(t, file)
+	os.WriteFile(file, []byte(`{"autoSwitch": tru`), 0o600)
+	err := e.a.ResetConfig()
+	os.WriteFile(file, []byte(good), 0o600)
+	if c := e.config(t); err == nil || c.ThresholdPct != 80 || c.Desktop != state.DesktopOff || !c.KeepSessions {
+		t.Errorf("err %v, config %+v", err, c)
+	}
+}
+
 // Whether open sessions go on is up to Claude Code's settings, whoever wrote it there: that is what baton shows, and a
 // reset takes out only what baton put in.
 func TestSessionsSettingSaysWhatClaudeCodeDoes(t *testing.T) {
