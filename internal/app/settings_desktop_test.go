@@ -149,6 +149,27 @@ func TestPostponeTakesTheYesBack(t *testing.T) {
 	}
 }
 
+// The last word counts up to the moment Desktop quits, also one that comes while a try is still looking at the Mac.
+func TestCalledOffDuringATry(t *testing.T) {
+	for _, mode := range []string{"auto", "ask"} {
+		for what, callOff := range map[string]func(*switchEnv) error{
+			"Wait 30 Minutes": func(e *switchEnv) error { return e.a.PostponeDesktop() },
+			"Leave it alone":  func(e *switchEnv) error { return e.a.Configure("desktop", "off") },
+		} {
+			e := newSwitchEnv(t)
+			e.set(t, "desktop", mode)
+			e.pendingB(t)
+			e.a.updateState(func(s *state.State) { s.PendingAsked = true }) // a yes that Desktop refused to quit for
+			e.a.front = func() (bool, error) { return true, callOff(e) }
+			before := desktopFiles(t)
+			e.wantTry(t, changedMeanwhile)
+			if st := e.state(t); e.dt.quits != 0 || st.RelaunchDesktop || desktopFiles(t) != before {
+				t.Fatalf("%s, %s: quits %d, state %+v", mode, what, e.dt.quits, st)
+			}
+		}
+	}
+}
+
 // A pause of something baton doesn't do is no news.
 func TestNoPauseIsShownForADesktopLeftAlone(t *testing.T) {
 	const paused = "Desktop switching paused: the Desktop config check failed. Run doctor."

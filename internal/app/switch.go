@@ -630,11 +630,16 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		}
 		// Remembered before quitting: a Desktop that quits after the timeout, or that a failed restore or a crash leaves
 		// quit, is reopened once the switch commits or goes away.
-		still, err := a.ifPending(target, func(s *state.State) { s.RelaunchDesktop = true })
+		postponed := false // while this try looked at the Mac
+		still, err := a.ifPending(target, func(s *state.State) {
+			if postponed = !force && !s.PostponedUntil.Equal(st.PostponedUntil); !postponed {
+				s.RelaunchDesktop = true
+			}
+		})
 		if err != nil {
 			return wait("couldn't save baton's state", err)
 		}
-		if !still {
+		if !still || postponed {
 			return false, changedMeanwhile, nil
 		}
 		a.news("Switching Claude Desktop to " + a.displayName(target))
