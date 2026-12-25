@@ -1674,6 +1674,16 @@ func (e *env) stopped(t *testing.T) map[string]state.StoppedSession {
 	return m
 }
 
+// noted waits until hook has noted session s1 as stopped. It has looked then whether the session is open.
+func (e *env) noted(t *testing.T, hook int) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); e.state(t).StoppedSessions["s1"].Hook != hook; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("hook %d hasn't noted s1: %+v", hook, e.state(t).StoppedSessions)
+		}
+	}
+}
+
 // endedHook is the id of a process that has ended.
 func endedHook(t *testing.T) int {
 	t.Helper()

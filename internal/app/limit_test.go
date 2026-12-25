@@ -361,7 +361,7 @@ func TestResumeNotesItsSession(t *testing.T) {
 			msg, err := e.a.ResumeAfterSwitch(strings.NewReader(c.hook))
 			back <- fmt.Sprint(msg, err)
 		}()
-		time.Sleep(resumeWait / 2)
+		e.noted(t, os.Getpid())
 		if got := e.stopped(t); !maps.Equal(got, want) {
 			t.Errorf("%s: %+v, want %+v", name, got, want)
 		}
@@ -388,7 +388,7 @@ func TestResumeLeavesItToTheLaterHook(t *testing.T) {
 		return woken
 	}
 	earlier := hook(os.Getppid())
-	time.Sleep(100 * time.Millisecond)
+	e.noted(t, os.Getppid())
 	later := hook(os.Getpid())
 	select {
 	case msg := <-earlier:
@@ -419,7 +419,7 @@ func TestResumeEndsWithItsSession(t *testing.T) {
 			msg, _ := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit))
 			woken <- msg
 		}()
-		time.Sleep(100 * time.Millisecond)
+		e.noted(t, os.Getpid())
 		e.terminals(t, "s2")
 		if err := e.a.autoSwitch(context.Background()); err != nil {
 			t.Fatal(err)
@@ -503,10 +503,7 @@ func TestResumeWaitsThroughAMistake(t *testing.T) {
 	}()
 	time.Sleep(100 * time.Millisecond)
 	os.WriteFile(file, []byte(good), 0o600)
-	time.Sleep(100 * time.Millisecond)
-	if s := e.state(t).StoppedSessions["s1"]; s.Hook != os.Getpid() {
-		t.Fatalf("not noted: %+v", s)
-	}
+	e.noted(t, os.Getpid())
 	e.a.updateState(func(s *state.State) { s.LastSwitch = time.Now() })
 	if msg := <-woken; msg == "" {
 		t.Fatal("not woken")
