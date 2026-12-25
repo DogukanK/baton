@@ -28,7 +28,8 @@ const (
 	updateTeam = "HTT6RU8WU4" // baton's Developer ID team: an update signed by anyone else is refused
 	// updateRequirement: baton's bundle id, signed with a Developer ID Application certificate of updateTeam
 	updateRequirement = `identifier "dev.baton.app" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "` + updateTeam + `"`
-	updateEvery       = 24 * time.Hour
+	updateRetry       = 24 * time.Hour // a version that couldn't be installed
+	checkRetry        = time.Hour      // a check that got no answer
 	latestRelease     = "https://api.github.com/repos/DogukanK/baton/releases/latest"
 	maxUpdateSize     = 200 << 20
 	updateCheckLimit  = 2 * time.Minute  // for each of codesign, spctl and plutil
@@ -168,7 +169,7 @@ func (a *App) latest(ctx context.Context) (ghRelease, error) {
 }
 
 // CheckUpdate asks GitHub for the latest release and remembers a newer one, which the menu offers to install.
-// manual is the menu's Check for updates: it also says when there is nothing new.
+// manual is the menu's Check now: it also says when there is nothing new.
 func (a *App) CheckUpdate(ctx context.Context, manual bool) error {
 	if _, ok := semver(a.version); !ok {
 		if manual {
@@ -178,7 +179,7 @@ func (a *App) CheckUpdate(ctx context.Context, manual bool) error {
 	}
 	rel, err := a.latest(ctx)
 	serr := a.updateState(func(s *state.State) {
-		s.UpdateCheckedAt = a.clock() // a failed check counts too
+		s.UpdateCheckedAt, s.UpdateCheckFailed = a.clock(), err != nil
 		if err == nil && !newer(rel.Tag, a.version) && newer(s.UpdateVersion, a.version) {
 			s.UpdateVersion, s.UpdateNotes = "", "" // the release an earlier check found was withdrawn
 		}
@@ -198,10 +199,13 @@ func (a *App) CheckUpdate(ctx context.Context, manual bool) error {
 		found = s.UpdateVersion != v
 		s.UpdateVersion, s.UpdateNotes = v, releaseLine(rel)
 	})
-	// the daily check announces a version once; the menu bar's arrow keeps showing it.
+	// the daemon's check announces a version once; the menu bar's arrow keeps showing it.
 	// With auto-update on, the next notice is "baton updated to v".
-	if manual || (found && !a.autoUpdateOn()) {
-		a.notify("baton " + v + " is available.")
+	switch text := "baton " + v + " is available."; {
+	case manual:
+		a.notify(text)
+	case found && !a.autoUpdateOn():
+		a.news(text)
 	}
 	return err
 }
@@ -219,7 +223,7 @@ func (a *App) autoInstallUpdate(ctx context.Context) {
 	st, err := a.Store.State()
 	v := a.UpdateAvailable(st)
 	if err != nil || v == "" || a.updated.Load() || st.RelaunchDesktop || !a.autoUpdateOn() ||
-		(v == st.UpdateFailedVersion && a.clock().Sub(st.UpdateFailedAt).Abs() < updateEvery) {
+		(v == st.UpdateFailedVersion && a.clock().Sub(st.UpdateFailedAt).Abs() < updateRetry) {
 		return
 	}
 	if a.saveAllUnsaved() != nil { // a restart would lose that login: wait for a later tick
@@ -258,22 +262,43 @@ func (a *App) noteUpdated() {
 		if st.UpdateVersion == v && st.UpdateNotes != "" {
 			text += " " + st.UpdateNotes
 		}
-		a.notify(text)
+		a.news(text)
 	}
 	if err := a.updateState(func(s *state.State) { s.RanVersion = a.version }); err != nil {
 		a.logf("remember version: %v", err)
 	}
 }
 
-// autoCheckUpdate is the daemon's CheckUpdate, at most once per 24 h; failures only reach the log.
+// autoCheckUpdate is the daemon's CheckUpdate, as often as the updatecheck setting says; failures only reach the log. It
+// doesn't wait that long after one: a Mac that just woke often has no network yet.
 func (a *App) autoCheckUpdate(ctx context.Context) {
+	set, err := a.Store.Settings()
+	if err != nil || set.UpdateCheck == 0 { // unreadable: it may say never
+		return
+	}
 	st, err := a.Store.State()
-	if err != nil || a.clock().Sub(st.UpdateCheckedAt).Abs() < updateEvery { // Abs: a check dated far ahead (the clock was wrong) is no reason to wait
+	every := set.UpdateCheck
+	if st.UpdateCheckFailed {
+		every = min(every, checkRetry)
+	}
+	if err != nil || a.clock().Sub(st.UpdateCheckedAt).Abs() < every { // Abs: a check dated far ahead (the clock was wrong) is no reason to wait
 		return
 	}
 	if err := a.CheckUpdate(ctx, false); err != nil {
 		a.logf("update check: %v", err)
 	}
+}
+
+// lastCheck tells in the menu when baton last looked for a new version.
+func lastCheck(st state.State, now time.Time) string {
+	if st.UpdateCheckedAt.IsZero() {
+		return "Not checked yet"
+	}
+	s := "Last check: " + clockLabel(st.UpdateCheckedAt, now)
+	if st.UpdateCheckFailed {
+		s += ", failed"
+	}
+	return s
 }
 
 // UpdateAvailable is the newer version the last check found, or "".

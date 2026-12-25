@@ -86,8 +86,8 @@ func (a *App) bootout(label, plist string) error {
 // DoctorEnv points the doctor at the real machine.
 func (a *App) DoctorEnv() doctor.Env {
 	exe, _ := os.Executable()
-	set, _ := a.Store.Settings() // unreadable settings: auto-continue counts as off
-	return doctor.Env{AutoContinue: set.AutoContinue, DesktopDir: paths.DesktopDir(), DesktopPlist: paths.DesktopInfoPlist(), ClaudeHome: paths.ClaudeHome(), KC: a.KC, Live: a.readLive, Client: a.Client, Loaded: a.agentLoaded, Exe: exe, BinDirs: a.cliDirs()}
+	set, err := a.Store.Settings()
+	return doctor.Env{SettingsErr: err, UnknownSettings: a.Store.UnknownSettings(), AutoContinue: set.AutoContinue, DesktopDir: paths.DesktopDir(), DesktopPlist: paths.DesktopInfoPlist(), ClaudeHome: paths.ClaudeHome(), KC: a.KC, Live: a.readLive, Client: a.Client, Loaded: a.agentLoaded, Exe: exe, BinDirs: a.cliDirs()}
 }
 
 // unstableBinary: exe sits in a temp or `go run` build dir that will vanish, so a LaunchAgent can't point at it.
@@ -217,7 +217,8 @@ func (a *App) lockForPurge() (unlock func(), err error) {
 }
 
 // Uninstall stops and removes the LaunchAgent. purge also deletes ~/.baton and baton's own Keychain items;
-// Claude Code's and Desktop's data stay, except for the setting SetKeepSessions added.
+// Claude Code's and Desktop's data stay, except for the setting SetKeepSessions added. ErrSettingStays: that one is still
+// there, and all the rest is done.
 func (a *App) Uninstall(purge bool) error {
 	p := filepath.Join(a.agentsDir(), agentLabel+".plist")
 	if err := a.bootout(agentLabel, p); err != nil {
@@ -226,11 +227,25 @@ func (a *App) Uninstall(purge bool) error {
 	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if err := a.undoKeepSessions(); err != nil { // no reason to stop here: the setting works without baton too
+	err := a.undoKeepSessions(true)
+	if err != nil { // no reason to stop here: the setting works without baton too
 		a.logf("uninstall: keep open sessions going: %v", err)
 	}
+	var stays error
+	b, rerr := os.ReadFile(filepath.Join(paths.ClaudeHome(), "settings.json"))
+	there := bytes.Contains(b, []byte(doctor.AccountDialogEnv))
+	st, serr := a.Store.State()
+	if serr == nil { // State makes up for a file that is gone
+		_, serr = os.Stat(filepath.Join(paths.Home(), "state.json"))
+	}
+	switch {
+	case there && serr != nil:
+		stays = fmt.Errorf("%w: baton can't tell whether it put that there (%w).", ErrSettingStays, serr)
+	case err != nil && st.SessionsKept && (there || rerr != nil):
+		stays = fmt.Errorf("%w: %w.", ErrSettingStays, err)
+	}
 	if !purge {
-		return nil
+		return stays
 	}
 	home := paths.Home()
 	if _, err := os.Stat(filepath.Join(home, "state.json")); filepath.Base(home) != ".baton" && err != nil {
@@ -260,5 +275,8 @@ func (a *App) Uninstall(purge bool) error {
 			return err
 		}
 	}
-	return fsx.RemoveAny(home)
+	if err := fsx.RemoveAny(home); err != nil {
+		return err
+	}
+	return stays
 }

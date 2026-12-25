@@ -135,24 +135,50 @@ func (a *App) AddedText(x state.Account) string {
 	return "Added " + name + ". To add another, log in to Claude Code with it, then pick Add again."
 }
 
-// MenuTitle is the menu bar text: the active account and its 5h usage (see mainWindow), "baton" when none is active,
-// and "" when there are no accounts (the icon shows instead).
-func MenuTitle(rows []Row) string {
-	if len(rows) == 0 {
+// MenuBar is the menu bar item: its text by the menubar setting, whether the icon stands before it, and what pointing at
+// it tells. update is the version that waits to be installed, or "".
+func MenuBar(rows []Row, show, update string) (title, tooltip string, icon bool) {
+	title, tooltip = MenuTitle(rows, show), "baton"
+	icon = title == "" || show == state.BarUsage // a bare number says too little
+	if i := slices.IndexFunc(rows, func(r Row) bool { return r.Active }); i >= 0 {
+		tooltip += ": " + strings.TrimSpace(strings.TrimPrefix(RowLabel(Row{Active: true, Name: RowName(rows[i]), Usage: rows[i].Usage}), "✓"))
+	}
+	if update != "" {
+		if tooltip == "baton" {
+			tooltip = ""
+		} else {
+			tooltip += "\n"
+		}
+		tooltip += "baton " + update + " is available"
+	}
+	return UpdateTitle(title, update), tooltip, icon
+}
+
+// MenuTitle is the menu bar's text by the menubar setting: the active account and its 5h usage (see mainWindow), or only
+// one of them, "baton" when none is active, and "" when the icon says it all or there are no accounts.
+func MenuTitle(rows []Row, show string) string {
+	if len(rows) == 0 || show == state.BarIcon {
 		return ""
 	}
 	for _, r := range rows {
 		if !r.Active {
 			continue
 		}
-		switch name, w := mainWindow(r.Usage); {
-		case w == nil:
-		case name == "5h":
-			return RowName(r) + " " + pctLabel(w.Pct)
-		default:
-			return RowName(r) + " " + name + " " + pctLabel(w.Pct)
+		used := ""
+		if name, w := mainWindow(r.Usage); w != nil {
+			if used = pctLabel(w.Pct); name != "5h" {
+				used = name + " " + used
+			} else if show == state.BarBoth && r.Usage.SevenDay != nil {
+				used += " · 7d " + pctLabel(r.Usage.SevenDay.Pct)
+			}
 		}
-		return RowName(r)
+		if show == state.BarUsage {
+			return used
+		}
+		return strings.TrimSpace(RowName(r) + " " + used)
+	}
+	if show == state.BarUsage {
+		return ""
 	}
 	return "baton"
 }
@@ -222,6 +248,14 @@ func ResetsLabel(u *state.Usage, now time.Time) string {
 		return ""
 	}
 	return "Resets: " + ws
+}
+
+// DesktopPaused is DesktopPausedLabel, or "" when baton is to leave Desktop alone anyway.
+func (a *App) DesktopPaused(st state.State) string {
+	if a.leavesDesktop() {
+		return ""
+	}
+	return DesktopPausedLabel(st, a.DesktopUntested())
 }
 
 // DesktopPausedLabel is the menu note shown while a failed doctor check pauses Desktop switching, or while an

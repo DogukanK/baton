@@ -3,10 +3,8 @@ package ui
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,7 +15,6 @@ import (
 	"github.com/DogukanK/baton/assets"
 	"github.com/DogukanK/baton/internal/app"
 	"github.com/DogukanK/baton/internal/chats"
-	"github.com/DogukanK/baton/internal/engine"
 	"github.com/DogukanK/baton/internal/state"
 )
 
@@ -50,7 +47,7 @@ func (m *Menu) Run(ctx context.Context) {
 				}
 			}
 			desktopButton.Store(&buttons)
-			watchButtons()
+			watchButtons(m.a.LaterButton())
 		}
 		systray.SetTooltip("baton")
 		m.ready.Store(true)
@@ -75,8 +72,8 @@ func (m *Menu) Refresh() {
 	ctx := context.Background()
 	rows, err := m.a.List()
 	st, serr := m.a.Store.State()
-	set, terr := m.a.Store.Settings()
-	if err != nil || serr != nil || terr != nil {
+	cfg, mistake := m.a.Config()
+	if err != nil || serr != nil {
 		if m.built {
 			return // keep the last good menu rather than show made-up defaults
 		}
@@ -97,19 +94,17 @@ func (m *Menu) Refresh() {
 	systray.ResetMenu()
 	update := m.a.UpdateAvailable(st)
 	if update != "" {
-		systray.SetTooltip("baton " + update + " is available")
 		m.on(systray.AddMenuItem("Update baton to "+update, ""), "install update", func() error { return m.a.InstallUpdate(m.ctx) })
 		systray.AddSeparator()
-	} else {
-		systray.SetTooltip("baton")
 	}
-	title := app.MenuTitle(rows)
-	if title == "" {
+	title, tooltip, icon := app.MenuBar(rows, cfg.MenuBar, update)
+	if icon {
 		systray.SetTemplateIcon(assets.IconTemplate, assets.IconTemplate)
 	} else {
 		systray.SetTemplateIcon(noIcon, noIcon)
 	}
-	systray.SetTitle(app.UpdateTitle(title, update))
+	systray.SetTitle(title)
+	systray.SetTooltip(tooltip)
 	addItems := func() {
 		m.on(systray.AddMenuItem("Add the account Claude Code is logged in to", ""), "add", func() error {
 			var acct state.Account
@@ -178,9 +173,9 @@ func (m *Menu) Refresh() {
 		}
 		systray.AddMenuItem(waiting, "").Disable()
 		m.on(systray.AddMenuItem("Switch Desktop now", ""), "switch Desktop now", m.desktopNow)
-		m.on(systray.AddMenuItem("Postpone Desktop switch 30 minutes", ""), "postpone", m.desktopLater)
+		m.on(systray.AddMenuItem("Postpone Desktop switch "+state.Words(cfg.Postpone), ""), "postpone", m.desktopLater)
 	}
-	if s := app.DesktopPausedLabel(st, m.a.DesktopUntested()); s != "" {
+	if s := m.a.DesktopPaused(st); s != "" {
 		systray.AddMenuItem(s, "").Disable()
 	}
 	if hasSrc {
@@ -209,58 +204,56 @@ func (m *Menu) Refresh() {
 	}
 
 	systray.AddSeparator()
-	m.on(systray.AddMenuItemCheckbox("Auto-switch", "", st.AutoSwitch), "auto-switch", func() error {
-		return m.a.SetAutoSwitch(!st.AutoSwitch)
-	})
+	auto := m.a.AutoSwitchItem(cfg, mistake)
+	m.click(systray.AddMenuItemCheckbox(auto.Label, auto.Tip, auto.Checked), auto)
 	settings := systray.AddMenuItem("Settings", "")
-	at := settings.AddSubMenuItem(fmt.Sprintf("Switch at %.0f%%", set.ThresholdPct), "")
-	presets := []float64{80, 90, 95, 98}
-	for _, pct := range presets {
-		item := at.AddSubMenuItemCheckbox(fmt.Sprintf("%.0f%%", pct), "", set.ThresholdPct == pct)
-		m.on(item, "threshold", func() error { return m.a.SetThreshold(pct) })
-	}
-	custom := "Custom…"
-	if !slices.Contains(presets, set.ThresholdPct) {
-		custom = fmt.Sprintf("Custom (%.0f%%)…", set.ThresholdPct)
-	}
-	m.on(at.AddSubMenuItemCheckbox(custom, "", !slices.Contains(presets, set.ThresholdPct)), "threshold", func() error {
-		text, ok := askText("Switch to another account when usage reaches what percent? (20 to 100)", fmt.Sprintf("%.0f", set.ThresholdPct))
-		if !ok {
-			return nil
-		}
-		pct, err := app.ParseThreshold(text)
-		if err != nil {
-			return err
-		}
-		return m.a.SetThreshold(pct)
-	})
-	next := settings.AddSubMenuItem("Next account", "")
-	for _, o := range []struct{ label, strategy string }{{"The one with the most room", engine.StrategyBest}, {"The next one in order", engine.StrategyOrder}} {
-		on := set.Strategy == o.strategy || (o.strategy == engine.StrategyBest && set.Strategy != engine.StrategyOrder)
-		m.on(next.AddSubMenuItemCheckbox(o.label, "", on), "strategy", func() error { return m.a.SetStrategy(o.strategy) })
-	}
-	settings.AddSeparator()
-	m.on(settings.AddSubMenuItemCheckbox("Chat handoff (unofficial)", "", set.ChatHandoff), "chat handoff", func() error {
-		return m.a.SetChatHandoff(!set.ChatHandoff)
-	})
-	m.on(settings.AddSubMenuItemCheckbox("Keep open sessions going", "", set.KeepSessions), "keep open sessions going", func() error {
-		return m.a.SetKeepSessions(!set.KeepSessions)
-	})
-	m.on(settings.AddSubMenuItemCheckbox("Continue after a switch", "", set.AutoContinue), "auto-continue", func() error {
-		return m.a.SetAutoContinue(!set.AutoContinue)
-	})
-	m.on(settings.AddSubMenuItemCheckbox("Install updates automatically", "", set.AutoUpdate), "auto-update", func() error {
-		return m.a.SetAutoUpdate(!set.AutoUpdate)
-	})
+	m.add(settings, m.a.SettingsMenu(cfg, st, mistake))
 	settings.AddSeparator()
 	m.on(settings.AddSubMenuItem("Open log", ""), "open log", func() error {
 		return exec.Command("/usr/bin/open", app.LogPath()).Run()
 	})
 	m.on(settings.AddSubMenuItem("Run doctor", ""), "run doctor", runDoctor)
-	m.on(settings.AddSubMenuItem("Check for updates", ""), "check for updates", func() error { return m.a.CheckUpdate(ctx, true) })
+	m.on(settings.AddSubMenuItem("Reset all settings…", ""), "reset settings", func() error {
+		if !askYes("Put every setting back to its default? Your accounts stay as they are.", "Reset") {
+			return nil
+		}
+		return m.a.ResetConfig()
+	})
 	systray.AddSeparator()
 	m.addQuit()
 	m.built = true
+}
+
+// add puts items into the submenu of to.
+func (m *Menu) add(to *systray.MenuItem, items []app.MenuItem) {
+	for _, it := range items {
+		switch {
+		case it.Label == "":
+			to.AddSeparator()
+		case it.Sub != nil:
+			m.add(to.AddSubMenuItem(it.Label, it.Tip), it.Sub)
+		default:
+			m.click(to.AddSubMenuItemCheckbox(it.Label, it.Tip, it.Checked), it)
+		}
+	}
+}
+
+// click makes item do what it says, after its question if it has one.
+func (m *Menu) click(item *systray.MenuItem, it app.MenuItem) {
+	if it.Click == nil {
+		item.Disable()
+		return
+	}
+	m.on(item, it.Name, func() error {
+		answer := ""
+		if it.Ask != "" {
+			var ok bool
+			if answer, ok = askText(it.Ask, it.Answer); !ok {
+				return nil
+			}
+		}
+		return it.Click(answer)
+	})
 }
 
 // refreshOnceClosed rebuilds the menu when the user has closed it: a rebuild removes every item, so it would close the
@@ -315,7 +308,7 @@ func (m *Menu) desktopNow() error {
 	})
 }
 
-func (m *Menu) desktopLater() error { return m.a.PostponeDesktop(app.DesktopPostpone) }
+func (m *Menu) desktopLater() error { return m.a.PostponeDesktop() }
 
 // switchTo moves Code now and Desktop when the restart rule allows, like `baton switch`.
 func (m *Menu) switchTo(ctx context.Context, k state.AccountKey) error {
@@ -353,4 +346,12 @@ func askText(prompt, def string) (string, bool) {
 		return "", false
 	}
 	return strings.TrimSpace(string(out)), true
+}
+
+// askYes asks a question that button answers with yes; Cancel is the default.
+func askYes(question, button string) bool {
+	return exec.Command("/usr/bin/osascript",
+		"-e", "on run argv",
+		"-e", `display dialog (item 1 of argv) with title "baton" buttons {"Cancel", item 2 of argv} default button "Cancel"`,
+		"-e", "end run", question, button).Run() == nil // Cancel makes display dialog fail
 }

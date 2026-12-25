@@ -23,10 +23,10 @@ func TestMenuLabels(t *testing.T) {
 	home := Row{Slot: 2, Email: "jane.doe@y.com"}
 
 	cases := []struct{ got, want string }{
-		{MenuTitle([]Row{home, work}), "work 2%"},
-		{MenuTitle([]Row{home}), "baton"},
-		{MenuTitle(nil), ""},
-		{MenuTitle([]Row{{Email: "jane@y.com", Active: true}}), "jane"},
+		{MenuTitle([]Row{home, work}, "account"), "work 2%"},
+		{MenuTitle([]Row{home}, "account"), "baton"},
+		{MenuTitle(nil, "account"), ""},
+		{MenuTitle([]Row{{Email: "jane@y.com", Active: true}}, "account"), "jane"},
 		{StatusLine([]Row{home, work}), "baton: work 5h 2%"},
 		{StatusLine([]Row{home}), ""},
 		{StatusLine(nil), ""},
@@ -43,6 +43,44 @@ func TestMenuLabels(t *testing.T) {
 	for i, c := range cases {
 		if c.got != c.want {
 			t.Errorf("case %d: got %q, want %q", i, c.got, c.want)
+		}
+	}
+}
+
+// The menu bar has little room, next to the notch even less: what it shows there is the user's choice.
+func TestMenuBarShowsWhatTheUserPicked(t *testing.T) {
+	win := func(pct float64) *state.Window { return &state.Window{Pct: pct} }
+	home := Row{Alias: "home"}
+	work := Row{Alias: "work", Active: true, Usage: &state.Usage{FiveHour: win(42), SevenDay: win(71)}}
+	weekly := Row{Alias: "free", Active: true, Usage: &state.Usage{SevenDay: win(12)}}
+	unread := Row{Alias: "new", Active: true}
+	for _, c := range []struct {
+		row                          *Row
+		show, update, title, tooltip string
+		icon                         bool
+	}{
+		{&work, "account", "", "work 42%", "baton: work  5h 42% · 7d 71%", false},
+		{&work, "both", "", "work 42% · 7d 71%", "baton: work  5h 42% · 7d 71%", false},
+		{&work, "usage", "", "42%", "baton: work  5h 42% · 7d 71%", true},
+		{&work, "icon", "", "", "baton: work  5h 42% · 7d 71%", true},
+		{&work, "account", "1.3.0", "work 42% ↑", "baton: work  5h 42% · 7d 71%\nbaton 1.3.0 is available", false},
+		{&work, "icon", "1.3.0", "↑", "baton: work  5h 42% · 7d 71%\nbaton 1.3.0 is available", true},
+		{&weekly, "account", "", "free 7d 12%", "baton: free  7d 12%", false},
+		{&weekly, "both", "", "free 7d 12%", "baton: free  7d 12%", false},
+		{&weekly, "usage", "", "7d 12%", "baton: free  7d 12%", true},
+		{&unread, "both", "", "new", "baton: new", false},
+		{&unread, "usage", "", "", "baton: new", true},
+		{&home, "account", "", "baton", "baton", false}, // none is active
+		{&home, "usage", "", "", "baton", true},
+		{nil, "account", "", "", "baton", true},
+		{nil, "account", "1.3.0", "↑", "baton 1.3.0 is available", true},
+	} {
+		var rows []Row
+		if c.row != nil {
+			rows = []Row{home, *c.row}
+		}
+		if title, tooltip, icon := MenuBar(rows, c.show, c.update); title != c.title || tooltip != c.tooltip || icon != c.icon {
+			t.Errorf("%+v, %s, update %q: %q, %q, icon %v; want %q, %q, icon %v", rows, c.show, c.update, title, tooltip, icon, c.title, c.tooltip, c.icon)
 		}
 	}
 }

@@ -133,8 +133,8 @@ func (a *App) Add(ctx context.Context) (state.Account, error) {
 	// and refreshing this one would rotate the refresh token Claude Code holds.
 	k := live.Key
 	st.ActiveCode, st.Switching = &k, nil
-	if first {
-		st.AutoSwitch = true // on by default (README); a later toggle in the menu or `baton config` sticks
+	if first && !st.AutoSwitchChosen {
+		st.AutoSwitch = true // on by default (README)
 	}
 	if captured {
 		st.ActiveDesktop = &k
@@ -299,7 +299,7 @@ func (a *App) Status() (Status, error) {
 	}
 	s := Status{AutoSwitch: st.AutoSwitch, PendingReason: st.PendingReason, AutoUpdate: a.autoUpdateOn(), Update: a.UpdateAvailable(st), Accounts: rows}
 	if st.DesktopDisabled { // like the menu: the pending switch can't happen, so say why
-		s.PendingReason, s.DesktopPaused = "", DesktopPausedLabel(st, "")
+		s.PendingReason, s.DesktopPaused = "", a.DesktopPaused(st)
 	}
 	on := st.ActiveCode
 	if on != nil { // without a daemon nothing has followed a /login or a logout since the last command

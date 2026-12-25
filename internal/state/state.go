@@ -2,6 +2,7 @@
 package state
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -81,6 +82,14 @@ type Switching struct {
 	Auto bool       `json:"auto,omitempty"`
 }
 
+// StoppedSession is a Claude Code session that a limit stopped, as noted by its `baton hook --resume`.
+type StoppedSession struct {
+	Hook  int       `json:"hook,omitempty"` // the process of that hook, which wakes the session after a switch; 0 once it has ended
+	Since time.Time `json:"since"`
+	Asks  bool      `json:"asks,omitempty"`  // Claude Code asks the user something before the session goes on
+	Model string    `json:"model,omitempty"` // the one model whose limit it was; "" for one of the whole account
+}
+
 // LoginCheck waits to hear from Desktop's log whether the login a switch gave Desktop works.
 type LoginCheck struct {
 	To        AccountKey `json:"to"`
@@ -93,49 +102,47 @@ type LoginCheck struct {
 }
 
 type State struct {
-	ActiveCode            *AccountKey `json:"activeCode,omitempty"`
-	Switching             *Switching  `json:"switching,omitempty"` // still there later: baton died mid-switch, or a switch that failed half-way
-	ActiveDesktop         *AccountKey `json:"activeDesktop,omitempty"`
-	PendingDesktop        *AccountKey `json:"pendingDesktop,omitempty"`
-	PendingReason         string      `json:"pendingReason,omitempty"`
-	PendingSince          time.Time   `json:"pendingSince"`                  // since when Desktop is meant to leave its account, whichever way
-	PostponedUntil        time.Time   `json:"postponedUntil"`                // the user postponed the pending Desktop switch until then
-	PendingManual         bool        `json:"pendingManual,omitempty"`       // the user asked for the pending switch: Desktop needn't wait for its account to run out
-	NoticeSince           time.Time   `json:"noticeSince"`                   // when the user was told Desktop would restart: the notice runs from here
-	RelaunchDesktop       bool        `json:"relaunchDesktop,omitempty"`     // baton quit Desktop for a switch and owes it a relaunch
-	DesktopHalfRestored   bool        `json:"desktopHalfRestored,omitempty"` // a restore of Desktop's login began and didn't finish: never start Desktop on it
-	LoginCheck            *LoginCheck `json:"loginCheck,omitempty"`
-	LastSwitch            time.Time   `json:"lastSwitch"`
-	DesktopBackoffUntil   time.Time   `json:"desktopBackoffUntil"`
-	QuitUnfinished        bool        `json:"quitUnfinished,omitempty"` // baton gave up waiting for Desktop to quit: that backoff ends once it has
-	AutoSwitch            bool        `json:"autoSwitch"`
-	NotifiedAllExhausted  bool        `json:"notifiedAllExhausted"`
-	DesktopDisabled       bool        `json:"desktopDisabled"`
-	DesktopDisabledReason string      `json:"desktopDisabledReason,omitempty"`
-	WarnedAccount         *AccountKey `json:"warnedAccount,omitempty"`       // the active account baton last warned was nearly full
-	WarnedUntil           time.Time   `json:"warnedUntil"`                   // until that warning's window resets
-	UpdateCheckedAt       time.Time   `json:"updateCheckedAt"`               // last check for a baton update
-	UpdateVersion         string      `json:"updateVersion,omitempty"`       // newer release that check found, like "1.2.3"
-	UpdateNotes           string      `json:"updateNotes,omitempty"`         // one line about UpdateVersion: its release name or first note
-	UpdateFailedVersion   string      `json:"updateFailedVersion,omitempty"` // a version auto-update failed to install: told once, retried daily
-	UpdateFailedAt        time.Time   `json:"updateFailedAt"`                // when auto-update last failed to install UpdateFailedVersion
-	SessionsKept          bool        `json:"sessionsKept,omitempty"`        // baton turned Claude Code's account question off: undone by uninstall
-	SessionsAsked         bool        `json:"sessionsAsked,omitempty"`       // the user chose whether open sessions go on after a switch: don't ask again
-	RanVersion            string      `json:"ranVersion,omitempty"`          // the version the daemon last started as, to tell the user it was updated
+	ActiveCode            *AccountKey               `json:"activeCode,omitempty"`
+	Switching             *Switching                `json:"switching,omitempty"` // still there later: baton died mid-switch, or a switch that failed half-way
+	ActiveDesktop         *AccountKey               `json:"activeDesktop,omitempty"`
+	PendingDesktop        *AccountKey               `json:"pendingDesktop,omitempty"`
+	PendingReason         string                    `json:"pendingReason,omitempty"`
+	PendingSince          time.Time                 `json:"pendingSince"`                  // since when Desktop is meant to leave its account, whichever way
+	PostponedUntil        time.Time                 `json:"postponedUntil"`                // the user postponed the pending Desktop switch until then
+	PendingManual         bool                      `json:"pendingManual,omitempty"`       // the user asked for the pending switch: Desktop needn't wait for its account to run out
+	PendingAsked          bool                      `json:"pendingAsked,omitempty"`        // they asked for it now (Switch Desktop now): it goes on whatever the desktop setting is
+	NoticeSince           time.Time                 `json:"noticeSince"`                   // when the user was told Desktop would restart: the notice runs from here
+	NoticeAsks            bool                      `json:"noticeAsks,omitempty"`          // that was a question, which says nothing about when
+	EarlyTold             int                       `json:"earlyTold,omitempty"`           // how often they were told of a restart at a quiet moment that then passed
+	EarlyRefused          bool                      `json:"earlyRefused,omitempty"`        // Desktop wouldn't quit at such a moment: this switch waits until its account is full
+	RelaunchDesktop       bool                      `json:"relaunchDesktop,omitempty"`     // baton quit Desktop for a switch and owes it a relaunch
+	DesktopHalfRestored   bool                      `json:"desktopHalfRestored,omitempty"` // a restore of Desktop's login began and didn't finish: never start Desktop on it
+	LoginCheck            *LoginCheck               `json:"loginCheck,omitempty"`
+	LastSwitch            time.Time                 `json:"lastSwitch"`
+	StoppedSessions       map[string]StoppedSession `json:"stoppedSessions,omitempty"` // of Claude Code, by id
+	DesktopBackoffUntil   time.Time                 `json:"desktopBackoffUntil"`
+	QuitUnfinished        bool                      `json:"quitUnfinished,omitempty"` // baton gave up waiting for that: Desktop may still quit until DesktopBackoffUntil, which ends once it has
+	AutoSwitch            bool                      `json:"autoSwitch"`
+	AutoSwitchChosen      bool                      `json:"autoSwitchChosen,omitempty"` // by the user: adding the first account doesn't turn it on
+	NotifiedAllExhausted  bool                      `json:"notifiedAllExhausted"`
+	DesktopDisabled       bool                      `json:"desktopDisabled"`
+	DesktopDisabledReason string                    `json:"desktopDisabledReason,omitempty"`
+	WarnedAccount         *AccountKey               `json:"warnedAccount,omitempty"`       // the active account baton last warned was nearly full
+	UpdateCheckedAt       time.Time                 `json:"updateCheckedAt"`               // last check for a baton update
+	UpdateCheckFailed     bool                      `json:"updateCheckFailed,omitempty"`   // that one got no answer
+	UpdateVersion         string                    `json:"updateVersion,omitempty"`       // newer release that check found, like "1.2.3"
+	UpdateNotes           string                    `json:"updateNotes,omitempty"`         // one line about UpdateVersion: its release name or first note
+	UpdateFailedVersion   string                    `json:"updateFailedVersion,omitempty"` // a version auto-update failed to install: told once, retried daily
+	UpdateFailedAt        time.Time                 `json:"updateFailedAt"`                // when auto-update last failed to install UpdateFailedVersion
+	SessionsKept          bool                      `json:"sessionsKept,omitempty"`        // baton turned Claude Code's account question off: undone by uninstall
+	SessionsAsked         bool                      `json:"sessionsAsked,omitempty"`       // the user chose whether open sessions go on after a switch: don't ask again
+	RanVersion            string                    `json:"ranVersion,omitempty"`          // the version the daemon last started as, to tell the user it was updated
+	// Warned: a limit of WarnedAccount, by its name in engine.Window -> when the window ends that the user was warned of
+	Warned map[string]time.Time `json:"warned,omitempty"`
 	// Resumed: Claude Code session id -> the LastSwitch `baton hook --resume` woke it for, so it wakes once per switch
 	Resumed map[string]time.Time `json:"resumed,omitempty"`
 	// WentOn: a chat in Desktop's Code tab -> the limit's stop after which baton had it go on, so it does once per stop
 	WentOn map[string]time.Time `json:"wentOn,omitempty"`
-}
-
-type Settings struct {
-	ThresholdPct, HysteresisPct    float64
-	Cooldown, PollEvery, InputIdle time.Duration
-	Strategy                       string
-	ChatHandoff                    bool // off by default: it reads claude.ai's undocumented API
-	AutoContinue                   bool // opt-in, off by default: `baton hook --resume` wakes a session stopped by a limit after a switch
-	AutoUpdate                     bool // off by default: the daemon installs a new release by itself
-	KeepSessions                   bool // off until the user says yes: Claude Code doesn't stop open sessions after a switch to ask about the account
 }
 
 // DesktopSignedOut reports whether the last switch brought Desktop up at its login page for the account with this uuid,
@@ -144,28 +151,15 @@ func (st State) DesktopSignedOut(uuid string) bool {
 	return st.LoginCheck != nil && st.LoginCheck.SignedOut && st.LoginCheck.To.AccountUUID == uuid
 }
 
+// WantNow marks the pending Desktop switch as one the user wants now: it waits for no limit, no yes and no postponement.
+func (st *State) WantNow() {
+	st.PendingManual, st.PendingAsked, st.NoticeAsks, st.PostponedUntil = true, true, false, time.Time{}
+}
+
 // ClearPending drops the pending Desktop switch and everything that times it.
 func (st *State) ClearPending() {
 	st.PendingDesktop, st.PendingReason, st.PendingSince, st.PostponedUntil, st.PendingManual = nil, "", time.Time{}, time.Time{}, false
-	st.NoticeSince, st.QuitUnfinished = time.Time{}, false
-}
-
-// settingsFile stores durations as readable strings like "5m0s".
-type settingsFile struct {
-	ThresholdPct  float64 `json:"thresholdPct"`
-	HysteresisPct float64 `json:"hysteresisPct"`
-	Cooldown      string  `json:"cooldown"`
-	PollEvery     string  `json:"pollEvery"`
-	InputIdle     string  `json:"inputIdle"`
-	Strategy      string  `json:"strategy"`
-	ChatHandoff   bool    `json:"chatHandoff"`
-	AutoContinue  bool    `json:"autoContinue"`
-	AutoUpdate    bool    `json:"autoUpdate"`
-	KeepSessions  bool    `json:"keepSessions"`
-}
-
-func defaultSettings() Settings {
-	return Settings{95, 10, 5 * time.Minute, 60 * time.Second, 60 * time.Second, "best", false, false, false, false}
+	st.PendingAsked, st.NoticeSince, st.NoticeAsks, st.EarlyTold, st.EarlyRefused = false, time.Time{}, false, 0, false
 }
 
 type Store struct {
@@ -195,6 +189,9 @@ func (s *Store) load(name string, v any) error {
 		return err
 	}
 	if err := json.Unmarshal(b, v); err != nil {
+		if at := (*json.SyntaxError)(nil); errors.As(err, &at) { // settings.json may be edited by hand
+			return fmt.Errorf("%s: line %d: %w", name, 1+bytes.Count(b[:max(0, at.Offset-1)], []byte("\n")), err)
+		}
 		return fmt.Errorf("%s: %w", name, err)
 	}
 	return nil
@@ -222,31 +219,6 @@ func (s *Store) Usage() (u map[AccountKey]Usage, err error) {
 	return
 }
 func (s *Store) SaveUsage(u map[AccountKey]Usage) error { return s.save("usage.json", u) }
-
-func (s *Store) Settings() (Settings, error) {
-	d := defaultSettings()
-	f := settingsFile{d.ThresholdPct, d.HysteresisPct, d.Cooldown.String(), d.PollEvery.String(), d.InputIdle.String(), d.Strategy, d.ChatHandoff, d.AutoContinue, d.AutoUpdate, d.KeepSessions}
-	if err := s.load("settings.json", &f); err != nil {
-		return d, err
-	}
-	out := Settings{ThresholdPct: f.ThresholdPct, HysteresisPct: f.HysteresisPct, Strategy: f.Strategy, ChatHandoff: f.ChatHandoff, AutoContinue: f.AutoContinue, AutoUpdate: f.AutoUpdate, KeepSessions: f.KeepSessions}
-	for _, p := range []struct {
-		src string
-		dst *time.Duration
-	}{{f.Cooldown, &out.Cooldown}, {f.PollEvery, &out.PollEvery}, {f.InputIdle, &out.InputIdle}} {
-		v, err := time.ParseDuration(p.src)
-		if err != nil {
-			return d, fmt.Errorf("settings.json: %w", err)
-		}
-		*p.dst = v
-	}
-	return out, nil
-}
-
-func (s *Store) SaveSettings(v Settings) error {
-	return s.save("settings.json", settingsFile{v.ThresholdPct, v.HysteresisPct,
-		v.Cooldown.String(), v.PollEvery.String(), v.InputIdle.String(), v.Strategy, v.ChatHandoff, v.AutoContinue, v.AutoUpdate, v.KeepSessions})
-}
 
 // Find matches in five passes: slot number, then email (case-insensitive), then alias (exact), then "<email> #<number>", then the part of the
 // email before the @ of an account without an alias, which is how baton shows it. An email or a part of it that fits

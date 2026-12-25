@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -28,7 +29,8 @@ func PidAlive(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
-// Live lists sessions from <claudeHome>/sessions/*.json, dropping dead pids and unreadable files.
+// Live lists sessions from <claudeHome>/sessions/<pid>.json, dropping dead pids. One whose record can't be read, as while
+// Claude Code writes it, has only its PID. Without that folder, which Claude Code makes for its first record, the list is nil.
 func Live(claudeHome string, alive func(pid int) bool) ([]LiveSession, error) {
 	dir := filepath.Join(claudeHome, "sessions")
 	ents, err := os.ReadDir(dir)
@@ -38,15 +40,13 @@ func Live(claudeHome string, alive func(pid int) bool) ([]LiveSession, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []LiveSession
+	out := []LiveSession{}
 	for _, e := range ents {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+		name, ok := strings.CutSuffix(e.Name(), ".json")
+		if e.IsDir() || !ok {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
-		if err != nil {
-			continue
-		}
+		b, _ := os.ReadFile(filepath.Join(dir, e.Name())) // unreadable: as if empty
 		var v struct {
 			PID        int    `json:"pid"`
 			Entrypoint string `json:"entrypoint"`
@@ -54,7 +54,11 @@ func Live(claudeHome string, alive func(pid int) bool) ([]LiveSession, error) {
 			ID         string `json:"sessionId"`
 			Since      int64  `json:"statusUpdatedAt"` // ms
 		}
-		if json.Unmarshal(b, &v) != nil || v.PID <= 0 || !alive(v.PID) {
+		if json.Unmarshal(b, &v) != nil {
+			v.PID, _ = strconv.Atoi(name)
+			v.Entrypoint, v.Status, v.ID, v.Since = "", "", "", 0
+		}
+		if v.PID <= 0 || !alive(v.PID) {
 			continue
 		}
 		x := LiveSession{PID: v.PID, Entrypoint: v.Entrypoint, Status: v.Status, ID: v.ID}
@@ -64,6 +68,14 @@ func Live(claudeHome string, alive func(pid int) bool) ([]LiveSession, error) {
 		out = append(out, x)
 	}
 	return out, nil
+}
+
+// IsOpen reports whether the session with this id is among s, which Live returned. known is false when that can't be told.
+func IsOpen(s []LiveSession, id string) (open, known bool) {
+	if open = slices.ContainsFunc(s, func(x LiveSession) bool { return x.ID == id }); open {
+		return true, true
+	}
+	return false, s != nil && !slices.ContainsFunc(s, func(x LiveSession) bool { return x.ID == "" })
 }
 
 // CodeTab is what the sessions in Desktop's Code tab are at, taken together.

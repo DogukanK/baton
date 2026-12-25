@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -40,6 +41,8 @@ type Env struct {
 	Exe                    string                  // this baton's binary; "" skips checking the hooks point to it
 	BinDirs                []string                // where the baton command is linked, for a bare `baton` off PATH
 	AutoContinue           bool                    // auto-continue is on, so the `--resume` hook is expected
+	SettingsErr            error                   // why baton can't read its settings.json
+	UnknownSettings        []string                // the names in it that nothing reads
 }
 
 func (env Env) live() (codeauth.Live, error) {
@@ -57,7 +60,17 @@ func Run(env Env) []Check {
 	if _, err := os.Stat(env.DesktopDir); !errors.Is(err, os.ErrNotExist) { // no Desktop, no cookie key: nothing to check
 		out = append(out, cookieKey(env))
 	}
-	return append(out, codeLogin(env), plaintextLogin(env), sessionsDir(env), ClaudeHooks(env), accountDialog(env), usage(env), loginItem(env), others(env))
+	return append(out, codeLogin(env), plaintextLogin(env), sessionsDir(env), ClaudeHooks(env), accountDialog(env), usage(env), settings(env), loginItem(env), others(env))
+}
+
+func settings(env Env) Check {
+	if env.SettingsErr != nil {
+		return Check{Name: "Settings", Detail: env.SettingsErr.Error() + ". baton does nothing by itself until this is fixed"}
+	}
+	if len(env.UnknownSettings) > 0 {
+		return Check{Name: "Settings", Warn: true, Detail: "nothing reads this in settings.json: " + strings.Join(env.UnknownSettings, ", ")}
+	}
+	return Check{Name: "Settings", OK: true}
 }
 
 // Desktop is the checks Desktop switching depends on: the daemon pauses Desktop switching while one fails.
@@ -287,6 +300,7 @@ func ClaudeHooks(env Env) Check {
 				} `json:"hooks"`
 			} `json:"StopFailure"`
 		} `json:"hooks"`
+		DisableAll bool `json:"disableAllHooks"`
 	}
 	// settings.local.json too: Claude Code merges the hooks of both
 	for _, name := range []string{"settings.json", "settings.local.json"} {
@@ -300,16 +314,23 @@ func ClaudeHooks(env Env) Check {
 		}
 		for _, m := range set.Hooks.StopFailure {
 			for _, h := range m.Hooks {
-				if p, ok := batonProg(h.Command, " hook"); ok {
-					hook = p
-				} else if p, ok := batonProg(h.Command, " hook --resume"); ok {
-					resume, rewake = p, h.AsyncRewake
+				words := shellWords(h.Command)
+				if len(words) == 0 || filepath.Base(words[0]) != "baton" {
+					continue
+				}
+				switch args := words[1:]; {
+				case slices.Equal(args, []string{"hook"}):
+					hook = words[0]
+				case slices.Equal(args, []string{"hook", "--resume"}):
+					resume, rewake = words[0], h.AsyncRewake
 				}
 			}
 		}
 		set.Hooks.StopFailure = nil
 	}
 	switch {
+	case set.DisableAll:
+		c.Detail = "disableAllHooks in Claude Code's settings turns baton's hooks off too, so it learns of a limit only from the usage numbers"
 	case hook == "":
 		c.Detail = "no `baton hook` StopFailure hook, so baton learns of a limit only from the usage numbers; see the README"
 	case resume == "" && env.AutoContinue:
@@ -331,11 +352,58 @@ func ClaudeHooks(env Env) Check {
 	return c
 }
 
-// batonProg returns the program of a hook command "<prog><args>" whose program is a baton binary, quotes trimmed.
-func batonProg(cmd, args string) (string, bool) {
-	prog, ok := strings.CutSuffix(strings.TrimSpace(cmd), args)
-	prog = strings.Trim(strings.TrimSpace(prog), `"'`)
-	return prog, ok && filepath.Base(prog) == "baton"
+var homeVar = regexp.MustCompile(`^\$(HOME\b|\{HOME\})`)
+
+// shellWords splits a hook's command into words the way the shell that runs it does, with ~ and $HOME filled in. It returns
+// nil for one that does anything beyond starting one program.
+func shellWords(cmd string) (words []string) {
+	home, _ := os.UserHomeDir()
+	var word []byte
+	var quote byte // the one that is open
+	started := false
+	add := func(s string) { word, started = append(word, s...), true }
+	cmd = strings.Trim(cmd, "\n")
+	for i := 0; i < len(cmd); i++ {
+		c := cmd[i]
+		next := cmd[i+1:]
+		switch {
+		case quote != 0 && c == quote:
+			quote = 0
+		case quote == '\'':
+			add(cmd[i : i+1])
+		case quote == 0 && (c == '\'' || c == '"'):
+			quote = c
+			add("")
+		case quote == 0 && (c == ' ' || c == '\t'):
+			if started {
+				words = append(words, string(word))
+			}
+			word, started = nil, false
+		case c == '\\' && next != "" && (quote == 0 || strings.ContainsAny(next[:1], "$`\"\\")):
+			add(next[:1])
+			i++
+		case c == '$':
+			v := homeVar.FindString(cmd[i:])
+			if v == "" || quote == 0 && strings.ContainsAny(home, " \t\n") { // it would be split there
+				return nil
+			}
+			add(home)
+			i += len(v) - 1
+		case c == '~' && !started && strings.HasPrefix(next, "/"):
+			add(home)
+		case c == '`' || quote == 0 && strings.IndexByte(";&|<>()*?[#\n", c) >= 0:
+			return nil
+		default:
+			add(cmd[i : i+1])
+		}
+	}
+	if quote != 0 {
+		return nil
+	}
+	if started {
+		words = append(words, string(word))
+	}
+	return words
 }
 
 // otherBaton says why the hook command prog doesn't run exe, or "" when it does (or exe is unknown). A bare

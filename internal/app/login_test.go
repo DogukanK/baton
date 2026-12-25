@@ -320,9 +320,10 @@ func TestSwitchRefusesALoginTheServerSaysIsSomeoneElses(t *testing.T) {
 				}
 				var from *autoFrom
 				if auto {
+					e.autoSwitch(t)
 					from = &autoFrom{keyA, e.state(t).LastSwitch}
 				}
-				err := e.a.switchCode(context.Background(), keyB, from)
+				err := e.a.switchCode(context.Background(), keyB, from, false)
 				if !errors.Is(err, codeauth.ErrForeignLogin) || !strings.Contains(err.Error(), "/login") {
 					t.Errorf("err = %v", err)
 				}
@@ -519,7 +520,8 @@ func TestRefusedSwitchKeepsTheUnfinishedOne(t *testing.T) {
 			t.Fatalf("err = %v", err)
 		}
 	}
-	if err := e.a.switchCode(context.Background(), keyB, &autoFrom{code: keyA}); !errors.Is(err, errSwapped) {
+	e.autoSwitch(t)
+	if err := e.a.switchCode(context.Background(), keyB, &autoFrom{code: keyA}, false); !errors.Is(err, errSwapped) {
 		t.Fatalf("auto-switch: %v", err)
 	}
 	if sw := e.state(t).Switching; sw == nil || sw.To != keyA || !sw.At.Equal(at) {

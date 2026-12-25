@@ -43,7 +43,7 @@ func TestOfferHandoffNamesAccountAndMarks(t *testing.T) {
 	if _, ok := a.HandoffOffer(); ok || got != "" {
 		t.Fatalf("offered with handoff off: %q", got)
 	}
-	a.SetChatHandoff(true)
+	a.Configure("handoff", "on")
 	a.Notify = nil
 	a.OfferHandoff(key) // nil Notify must not panic
 	a.Notify = func(s string) { got = s }
@@ -169,7 +169,7 @@ func newHandoffEnv(t *testing.T) *handoffEnv {
 		t.Fatal(err)
 	}
 	e.a = NewForTest(st, kc, nil)
-	e.a.SetChatHandoff(true)
+	e.a.Configure("handoff", "on")
 	e.a.Desktop = e.dt
 	e.a.Notify = func(s string) { e.notes = append(e.notes, s) }
 	e.a.copyToClip = func(s string) error { e.clip = s; return nil }
@@ -286,6 +286,43 @@ func TestDaemonStartPrunesOldHandoffs(t *testing.T) {
 	}
 	if _, err := os.Stat(recent); err != nil {
 		t.Fatal("a recent transcript was removed")
+	}
+}
+
+// How long baton keeps the copies it puts aside is the user's choice.
+func TestCopiesAreKeptAsLongAsSet(t *testing.T) {
+	e := newEnv(t)
+	handoff := filepath.Join(paths.Home(), "handoff", "c1.md")
+	when := time.Now().Add(-40 * 24 * time.Hour)
+	chats := filepath.Join(paths.Home(), "backups", when.UTC().Format(time.RFC3339)+"-chats", "local_1.json")
+	writeAll(t, map[string]string{handoff: "x", chats: "{}"})
+	if err := os.Chtimes(handoff, when, when); err != nil {
+		t.Fatal(err)
+	}
+	pruned := func() (gone int) {
+		e.a.pruneOld()
+		for _, p := range []string{handoff, chats} {
+			if _, err := os.Stat(p); os.IsNotExist(err) {
+				gone++
+			}
+		}
+		return gone
+	}
+	e.set(t, "keep", "90d")
+	if n := pruned(); n != 0 {
+		t.Fatalf("%d of 2 copies gone after 40 of 90 days", n)
+	}
+	e.a.prunedAt = time.Time{}                                                                 // a day later
+	os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte(`{"keepCopies"`), 0o600) // it may say a year
+	if n := pruned(); n != 0 {
+		t.Fatalf("%d of 2 copies gone without knowing the setting", n)
+	}
+	if err := e.a.ResetConfig(); err != nil {
+		t.Fatal(err)
+	}
+	e.set(t, "keep", "39d")
+	if n := pruned(); n != 2 { // at once: that wasn't today's turn
+		t.Fatalf("%d of 2 copies gone after 40 of 39 days", n)
 	}
 }
 

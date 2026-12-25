@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping. Please follow the [code of conduct](CODE_OF_CONDUCT.md). baton is small on purpose, so the bar for new options is high and the bar for fixes is low.
+Thanks for helping. Please follow the [code of conduct](CODE_OF_CONDUCT.md). baton is small on purpose, so the bar for new features is high and the bar for fixes is low.
 
 ## The most useful thing you can send
 
@@ -30,6 +30,7 @@ To try your build without disturbing an installed baton, run the CLI from `bin/b
 - **Nothing sensitive in logs or errors.** Ids and error texts only. Never tokens, cookie values, emails or chat text.
 - **claude.ai stays read-only.** The chats client refuses any method but GET, and that guard stays.
 - **Keep the shape.** Decisions are pure functions in `internal/engine`, persistence is in `internal/state`, and `internal/app` wires them. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+- **A setting is one row.** Add it to `state.AllSettings` with a default that suits people who never open Settings; the menu, `baton config` and `settings.json` are made from it. A time or a number that a user could reasonably want otherwise belongs there, not in a constant.
 - **New logic comes with a test.** `go vet ./...` and `go test ./...` must pass. CI runs both.
 - **Plain copy.** Menu items and notifications are short and say what happens.
 

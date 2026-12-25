@@ -11,7 +11,6 @@ import (
 
 	"github.com/DogukanK/baton/internal/chats"
 	"github.com/DogukanK/baton/internal/desktop"
-	"github.com/DogukanK/baton/internal/engine"
 	"github.com/DogukanK/baton/internal/keychain"
 	"github.com/DogukanK/baton/internal/oauth"
 	"github.com/DogukanK/baton/internal/state"
@@ -23,9 +22,9 @@ type App struct {
 	Client *oauth.Client
 
 	Notify func(text string) // nil-safe: use a.notify
-	// NotifyDesktop shows a notice about a Desktop switch with buttons to do it now or to postpone it. Nil, or false
-	// from it: there are no buttons, and the notice goes to Notify.
-	NotifyDesktop func(text string) bool
+	// NotifyDesktop shows a notice about a Desktop switch with a button to do it now and one, titled later, to postpone
+	// it. Nil, or false from it: there are no buttons, and the notice goes to Notify.
+	NotifyDesktop func(text, later string) bool
 	Desktop       desktop.Process
 	// AskKeepSessions asks KeepSessionsQuestion and waits for the answer; ok is false without one. Nil: never ask.
 	AskKeepSessions func(ctx context.Context) (on, ok bool)
@@ -48,6 +47,7 @@ type App struct {
 	loginSeen      loginPair                        // the login mismatch the previous tick saw; zero when it saw none
 	loginFixes     map[loginPair][]time.Time        // the daemon's repairs of each login mismatch in the last hour
 	keepErr        string                           // the askKeepSessions error the loop last logged, so it logs a lasting one once
+	mistake        string                           // what the user was last told about settings.json; only Tick touches it
 	keepAsked      bool                             // askKeepSessions has asked since the start; only the poll goroutine touches it
 	autoFailAt     time.Time                        // last failed auto-switch; only the poll goroutine touches it
 	stayTold       time.Time                        // the reset the user was last told baton stays for; same goroutine
@@ -62,7 +62,6 @@ type App struct {
 	now            func() time.Time                                                                      // test seam; nil means time.Now
 	userHome       string                                                                                // test seam; "" means os.UserHomeDir
 	binDirs        []string                                                                              // test seam; nil means cliDirs' defaults
-	notice         time.Duration                                                                         // Desktop switch notice; New sets engine.DesktopNotice, tests leave 0
 	version        string                                                                                // the running build, like "v1.2.3"; "dev" never updates
 
 	quit     context.Context // guarded by busy: done once baton is quitting; nil outside the daemon
@@ -85,7 +84,7 @@ func New(version string) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &App{Store: st, KC: keychain.System(), Client: oauth.New(version), Desktop: desktop.SystemProcess(), notice: engine.DesktopNotice, version: version, restartGrace: restartGrace}, nil
+	return &App{Store: st, KC: keychain.System(), Client: oauth.New(version), Desktop: desktop.SystemProcess(), version: version, restartGrace: restartGrace}, nil
 }
 
 func NewForTest(st *state.Store, kc keychain.Keychain, c *oauth.Client) *App {

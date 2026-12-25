@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/DogukanK/baton/internal/desktop"
+	"github.com/DogukanK/baton/internal/doctor"
 	"github.com/DogukanK/baton/internal/engine"
 	"github.com/DogukanK/baton/internal/paths"
 	"github.com/DogukanK/baton/internal/sessions"
@@ -162,58 +163,141 @@ func markFull(u state.Usage, l sessions.Limit, now time.Time) state.Usage {
 }
 
 // resumeWait bounds how long ResumeAfterSwitch waits for the daemon to switch; it polls every resumePoll.
-// Vars so tests can shorten them. The hook's own timeout (300 s in the README) must stay above resumeWait
-// plus resumeSettle.
+// Vars so tests can shorten them. The hook's own timeout (300 s in the README) must stay above resumeWait plus
+// recordWait, resumeSettle and two polls.
 var resumeWait, resumePoll = 4 * time.Minute, 2 * time.Second
 
 // resumeSettle is how long after a switch a session is woken. Claude Code keeps the login it read from the Keychain
 // for up to 30 s; woken sooner, a session could go on with the old account and stop again, with no second wake.
 var resumeSettle = 35 * time.Second
 
+// limitMenu: at a limit that resets later than this from now Claude Code opens a menu instead of waiting, and a session that
+// is woken goes on only once the user has pressed Enter there (2.1.353).
+const limitMenu = 24 * time.Hour
+
 // ResumeAfterSwitch serves `baton hook --resume`, an asyncRewake StopFailure hook. After a rate_limit stop it waits
 // until baton has switched Claude Code to an account with room and resumeSettle has passed, then returns the message
 // that wakes the session (the caller prints it to stderr and exits 2). It returns "" to leave the session alone:
 // another event, a session in Desktop's Code tab (it doesn't move with Claude Code, and would only stop again and hold
-// Desktop's own switch back), the autocontinue setting off, no switch within resumeWait, or this session already woken for this
-// switch.
-func (a *App) ResumeAfterSwitch(r io.Reader) (string, error) {
+// Desktop's own switch back), the autocontinue setting off, no switch within resumeWait, or nothing left to wake. So that
+// the daemon knows what a switch does, it notes the session in state.json's StoppedSessions, with its own process id.
+func (a *App) ResumeAfterSwitch(r io.Reader) (msg string, err error) {
+	return a.resumeAfterSwitch(r, os.Getpid())
+}
+
+// waiter is a hook that waits for a switch, to wake its session.
+type waiter struct {
+	session         string
+	stopped         *state.StoppedSession // what it notes; nil when no limit did it: the server was only busy
+	noted           bool
+	seen            bool // Claude Code has listed the session as open
+	since, deadline time.Time
+}
+
+func (a *App) resumeAfterSwitch(r io.Reader, hook int) (msg string, err error) {
 	ev, ok := readStop(r)
 	if !ok || ev.Session == "" || inDesktop(ev.Session) {
 		return "", nil
 	}
-	l, _ := ev.limit() // a session stopped at one model's limit needs room for that model
+	l, limited := ev.limit()
 	// a switch just before the stop counts too: the turn may have failed on the old account (see limitHitGrace)
-	since := time.Now().Add(-limitHitGrace)
-	for deadline := time.Now().Add(resumeWait); ; time.Sleep(resumePoll) {
-		// read each poll: turning auto-continue off also stops a hook that is already waiting
-		if set, err := a.Store.Settings(); err != nil || !set.AutoContinue {
-			return "", err
+	w := waiter{session: ev.Session, since: time.Now().Add(-limitHitGrace), deadline: time.Now().Add(resumeWait)}
+	if limited {
+		// Its menu is open? Without Claude Code's record nobody knows how far away the end of a week is.
+		menu := time.Until(l.Resets) > limitMenu || l.Resets.IsZero() && (l.Kind == sessions.SevenDay || l.Model != "")
+		w.stopped = &state.StoppedSession{Hook: hook, Since: time.Now(), Asks: menu || !questionOff(os.Getenv(doctor.AccountDialogEnv)), Model: l.Model}
+	}
+	for {
+		msg, wait, err := a.look(&w)
+		if !wait {
+			return msg, err
 		}
-		st, err := a.Store.State()
+		time.Sleep(resumePoll)
+	}
+}
+
+// look is one look of w: the message that wakes its session, or whether to wait on. An error may be gone at the next one.
+func (a *App) look(w *waiter) (msg string, wait bool, err error) {
+	wait = time.Now().Before(w.deadline)
+	live, _ := sessions.Live(paths.ClaudeHome(), sessions.PidAlive)
+	switch open, known := sessions.IsOpen(live, w.session); {
+	case open:
+		w.seen = true
+	case known && w.seen: // closed, or it has begun another chat, with /clear
+		return "", false, a.updateState(func(st *state.State) { delete(st.StoppedSessions, w.session) })
+	}
+	if w.stopped != nil && !w.noted {
+		err := a.updateState(func(st *state.State) {
+			checkStopped(st)
+			if st.StoppedSessions == nil {
+				st.StoppedSessions = map[string]state.StoppedSession{}
+			}
+			st.StoppedSessions[w.session] = *w.stopped
+		})
 		if err != nil {
-			return "", err
+			return "", wait, err
 		}
-		settling := false
-		// a session already woken for this switch waits for the next one
-		if st.ActiveCode != nil && st.LastSwitch.After(since) && !st.Resumed[ev.Session].Equal(st.LastSwitch) {
-			us, err := a.Store.Usage()
-			if err != nil {
-				return "", err
-			}
-			switch {
-			case !engine.HasRoom(us[*st.ActiveCode], l.Model, time.Now()):
-			case time.Since(st.LastSwitch) < resumeSettle:
-				settling = st.LastSwitch.Before(deadline) // a switch in time gets its full delay, past the deadline too
-			default:
-				if msg, err := a.resumeOnce(ev.Session, *st.ActiveCode); msg != "" || err != nil {
-					return msg, err
-				}
-			}
+		w.noted = true
+	}
+	set, err := a.Store.Settings()
+	if err != nil {
+		return "", wait, err
+	}
+	if !set.AutoContinue { // read each time: turning it off also stops a hook that is already waiting
+		return "", false, nil
+	}
+	st, err := a.Store.State()
+	if err != nil {
+		return "", wait, err
+	}
+	if w.noted && st.StoppedSessions[w.session].Hook != w.stopped.Hook { // it has stopped again: that hook waits, or has woken it
+		return "", false, nil
+	}
+	// a session already woken for this switch waits for the next one
+	if st.ActiveCode == nil || !st.LastSwitch.After(w.since) || st.Resumed[w.session].Equal(st.LastSwitch) {
+		return "", wait, nil
+	}
+	model := ""
+	if w.stopped != nil {
+		model = w.stopped.Model
+	}
+	us, err := a.Store.Usage()
+	if err != nil || !engine.HasRoom(us[*st.ActiveCode], model, time.Now()) {
+		return "", wait, err
+	}
+	if time.Since(st.LastSwitch) < resumeSettle {
+		// A switch while it still waited gets its full delay, past the deadline too. Both are taken by their age, since the
+		// deadline moves on while the Mac sleeps.
+		return "", wait || time.Since(w.deadline)-time.Since(st.LastSwitch) <= resumePoll, nil
+	}
+	msg, err = a.resumeOnce(w.session, *st.ActiveCode)
+	return msg, wait && msg == "", err
+}
+
+// hookLife is how long the process id of a hook counts. A hook waits for minutes, or longer while the Mac sleeps. Later, or
+// after a restart, another process can have its number, one that never ends.
+const hookLife = 24 * time.Hour
+
+// checkStopped goes through the sessions st says have stopped: one without its hook needs the user now, unless it is closed.
+// It reports whether anything has changed.
+func checkStopped(st *state.State) (changed bool) {
+	if len(st.StoppedSessions) == 0 {
+		return false
+	}
+	live, _ := sessions.Live(paths.ClaudeHome(), sessions.PidAlive)
+	for id, s := range st.StoppedSessions {
+		if s.Hook != 0 && time.Since(s.Since).Abs() < hookLife && sessions.PidAlive(s.Hook) {
+			continue // that one looks after its session
 		}
-		if !settling && time.Now().After(deadline) {
-			return "", nil
+		if open, known := sessions.IsOpen(live, id); known && !open {
+			delete(st.StoppedSessions, id)
+			changed = true
+		} else if s.Hook != 0 {
+			s.Hook, changed = 0, true
+			st.StoppedSessions[id] = s
 		}
 	}
+	return changed
 }
 
 // resumeOnce records that session was woken for the current switch and returns the wake message, or "" when it
@@ -232,6 +316,7 @@ func (a *App) resumeOnce(session string, to state.AccountKey) (msg string, err e
 			st.Resumed = map[string]time.Time{}
 		}
 		st.Resumed[session] = st.LastSwitch
+		delete(st.StoppedSessions, session)
 		msg = "baton switched Claude Code to " + a.displayName(to) + ". Continue the task you were doing before the usage limit."
 	})
 	if err != nil {

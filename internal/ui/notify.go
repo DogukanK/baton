@@ -13,7 +13,7 @@ import (
 // Notify shows a notification titled "baton": native when running from the .app bundle, else through osascript.
 func Notify(text string) {
 	if hasBundle() {
-		nativeNotify("baton", text, false)
+		nativeNotify("baton", text, "")
 		return
 	}
 	// The text travels as an argument ("--" ends osascript's options), never as AppleScript or shell source.
@@ -24,13 +24,13 @@ func Notify(text string) {
 // desktopButton runs when the user clicks a button of the notice about a Desktop switch: switch now, or else later.
 var desktopButton atomic.Pointer[func(now bool)]
 
-// NotifyDesktop is Notify with buttons for what the menu offers while a Desktop switch waits. Only the .app bundle can
-// have them; without it nothing is shown and it returns false.
-func NotifyDesktop(text string) bool {
+// NotifyDesktop is Notify with buttons for what the menu offers while a Desktop switch waits: to do it now, and one
+// titled later. Only the .app bundle can have them; without it nothing is shown and it returns false.
+func NotifyDesktop(text, later string) bool {
 	if !hasBundle() {
 		return false
 	}
-	nativeNotify("baton", text, true)
+	nativeNotify("baton", text, later)
 	return true
 }
 

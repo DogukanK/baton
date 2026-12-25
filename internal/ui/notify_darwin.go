@@ -38,22 +38,40 @@ static NSString *const laterButton = @"later";
 }
 @end
 
-// baton_watch_buttons makes the buttons work, also those of a notice that an earlier baton showed.
 static void baton_watch_buttons(void) {
 	static BatonNotifyDelegate *delegate;
 	static dispatch_once_t once;
 	dispatch_once(&once, ^{
-		UNUserNotificationCenter *c = [UNUserNotificationCenter currentNotificationCenter];
 		delegate = [BatonNotifyDelegate new];
-		c.delegate = delegate;
+		[UNUserNotificationCenter currentNotificationCenter].delegate = delegate;
+	});
+}
+
+// baton_buttons gives the notices about a Desktop switch their buttons, the second one titled later.
+static void baton_buttons(const char *later) {
+	@autoreleasepool {
+		baton_watch_buttons();
 		NSArray *buttons = @[
 			[UNNotificationAction actionWithIdentifier:nowButton title:@"Switch Now" options:UNNotificationActionOptionNone],
-			[UNNotificationAction actionWithIdentifier:laterButton title:@"Wait 30 Minutes" options:UNNotificationActionOptionNone],
+			[UNNotificationAction actionWithIdentifier:laterButton title:([NSString stringWithUTF8String:later] ?: @"Wait")
+			                                    options:UNNotificationActionOptionNone],
 		];
-		[c setNotificationCategories:[NSSet setWithObject:
+		[[UNUserNotificationCenter currentNotificationCenter] setNotificationCategories:[NSSet setWithObject:
 			[UNNotificationCategory categoryWithIdentifier:desktopNotice actions:buttons intentIdentifiers:@[]
 			                                       options:UNNotificationCategoryOptionNone]]];
-	});
+	}
+}
+
+// post shows r. Asking for the categories first waits until macOS has the buttons set just before it.
+static void post(UNNotificationRequest *r) {
+	UNUserNotificationCenter *c = [UNUserNotificationCenter currentNotificationCenter];
+	if (r.content.categoryIdentifier.length == 0) {
+		[c addNotificationRequest:r withCompletionHandler:nil];
+		return;
+	}
+	[c getNotificationCategoriesWithCompletionHandler:^(NSSet<UNNotificationCategory *> *all) {
+		[c addNotificationRequest:r withCompletionHandler:nil];
+	}];
 }
 
 // Requests made before the authorization answer are queued and sent from its completion handler.
@@ -78,7 +96,7 @@ static void baton_notify(const char *title, const char *body, int desktop) {
 					[queued removeAllObjects];
 				}
 				for (UNNotificationRequest *r in pending) {
-					[c addNotificationRequest:r withCompletionHandler:nil];
+					post(r);
 				}
 			}];
 		});
@@ -97,7 +115,7 @@ static void baton_notify(const char *title, const char *body, int desktop) {
 				return;
 			}
 		}
-		[c addNotificationRequest:req withCompletionHandler:nil];
+		post(req);
 	}
 }
 */
@@ -110,17 +128,24 @@ import (
 
 var hasBundle = sync.OnceValue(func() bool { return C.baton_has_bundle() != 0 })
 
-// nativeNotify shows a notification; with desktop set it has the buttons for a Desktop switch.
-func nativeNotify(title, body string, desktop bool) {
+// nativeNotify shows a notification; with later given it has the buttons for a Desktop switch, that one being the title
+// of the button to postpone it.
+func nativeNotify(title, body, later string) {
 	ct, cb := C.CString(title), C.CString(body)
 	defer C.free(unsafe.Pointer(ct))
 	defer C.free(unsafe.Pointer(cb))
 	buttons := C.int(0)
-	if desktop {
+	if later != "" {
+		watchButtons(later)
 		buttons = 1
 	}
 	C.baton_notify(ct, cb, buttons)
 }
 
-// watchButtons makes the buttons of notifications call desktopButton. It needs the bundle.
-func watchButtons() { C.baton_watch_buttons() }
+// watchButtons makes the buttons of notifications call desktopButton, also those of a notice that an earlier baton
+// showed. It needs the bundle.
+func watchButtons(later string) {
+	cl := C.CString(later)
+	defer C.free(unsafe.Pointer(cl))
+	C.baton_buttons(cl)
+}

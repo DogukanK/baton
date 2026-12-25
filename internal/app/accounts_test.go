@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/DogukanK/baton/internal/desktop"
+	"github.com/DogukanK/baton/internal/doctor"
 	"github.com/DogukanK/baton/internal/keychain"
 	"github.com/DogukanK/baton/internal/oauth"
 	"github.com/DogukanK/baton/internal/paths"
@@ -48,6 +49,7 @@ func newEnv(t *testing.T) *env {
 	// keep the installed Claude Desktop's version out of the tests: an unreadable plist holds nothing back
 	t.Setenv("BATON_DESKTOP_PLIST", filepath.Join(e.dir, "Claude.app", "Contents", "Info.plist"))
 	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "") // set when the tests run inside a Claude session
+	t.Setenv(doctor.AccountDialogEnv, "")
 	t.Setenv("USER", "tester")
 	os.MkdirAll(filepath.Join(e.dir, ".claude"), 0o700)
 	os.MkdirAll(paths.DesktopDir(), 0o700)
@@ -66,7 +68,8 @@ func newEnv(t *testing.T) *env {
 	}
 	e.kc = keychain.NewFake()
 	e.a = NewForTest(st, e.kc, &oauth.Client{HTTP: srv.Client(), TokenURL: srv.URL, APIBase: srv.URL, Version: "test"})
-	e.a.userHome = e.dir // ~/Library/LaunchAgents and ~/.local/bin stay in the temp dir
+	e.a.userHome = e.dir      // ~/Library/LaunchAgents and ~/.local/bin stay in the temp dir
+	e.set(t, "notice", "off") // Desktop switches at once
 	return e
 }
 
@@ -545,9 +548,6 @@ func TestSetOrderRenumbers(t *testing.T) {
 	if err := e.a.SetOrder([]string{"home", "1"}); err == nil {
 		t.Fatal("naming the same account twice was accepted")
 	}
-	if err := e.a.SetStrategy("random"); err == nil {
-		t.Fatal("unknown strategy accepted")
-	}
 }
 
 func TestAddRefusesLoginThatIsNotTheNamedAccount(t *testing.T) {
@@ -572,7 +572,7 @@ func TestFirstAddTurnsAutoSwitchOn(t *testing.T) {
 	if st, _ := e.a.Store.State(); !st.AutoSwitch {
 		t.Fatal("auto-switch is off after the first account was added")
 	}
-	if err := e.a.SetAutoSwitch(false); err != nil {
+	if err := e.a.Configure("autoswitch", "off"); err != nil {
 		t.Fatal(err)
 	}
 	e.login(t, acctB, orgB, hour())
@@ -581,6 +581,38 @@ func TestFirstAddTurnsAutoSwitchOn(t *testing.T) {
 	}
 	if st, _ := e.a.Store.State(); st.AutoSwitch {
 		t.Fatal("adding a second account turned auto-switch back on")
+	}
+}
+
+// What the user sets before there is an account counts too, and until then the setting shows what the first one brings.
+func TestAutoSwitchChosenBeforeTheFirstAccount(t *testing.T) {
+	for _, c := range []struct {
+		before string // setting=value, or reset
+		on     bool
+	}{{"", true}, {"threshold=80", true}, {"autoswitch=off", false}, {"autoswitch=off autoswitch=on", true}, {"autoswitch=off threshold=80", false}, {"autoswitch=off reset", true}} {
+		e := newEnv(t)
+		for _, set := range strings.Fields(c.before) {
+			name, value, _ := strings.Cut(set, "=")
+			if name == "reset" {
+				if err := e.a.ResetConfig(); err != nil {
+					t.Fatal(err)
+				}
+				continue
+			}
+			e.set(t, name, value)
+		}
+		before := e.config(t).AutoSwitch
+		e.login(t, acctA, orgA, hour())
+		if _, err := e.a.Add(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if s, err := e.a.Status(); err != nil || before != c.on || s.AutoSwitch != c.on || e.config(t).AutoSwitch != c.on {
+			t.Errorf("%q: before %v, after %v, err %v, want %v", c.before, before, s.AutoSwitch, err, c.on)
+		}
+	}
+	e := newSwitchEnv(t) // off since baton 0.3.0, which didn't note who had turned it off
+	if e.config(t).AutoSwitch {
+		t.Error("an update turned it on")
 	}
 }
 
@@ -603,7 +635,7 @@ func TestListShowsResetWindowsAndStaleReads(t *testing.T) {
 	if err != nil || len(rows) != 1 {
 		t.Fatal(rows, err)
 	}
-	if got := MenuTitle(rows); got != "me 0%" {
+	if got := MenuTitle(rows, "account"); got != "me 0%" {
 		t.Errorf("title = %q", got)
 	}
 	if got := RowLabel(rows[0]); got != "✓ me  5h 0% · 7d 94%  usage not updated in 45m" {

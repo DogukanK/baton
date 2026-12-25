@@ -48,8 +48,15 @@ func (a *App) notify(text string) {
 	a.Notify(text)
 }
 
-// tell shows text every time: for the result of something the user just did, which must not be swallowed by
-// notify's dedup when they do it twice.
+// news is notify for what the user doesn't have to do anything about. They can have baton keep that to itself.
+func (a *App) news(text string) {
+	if set, _ := a.Store.Settings(); set.Notifications != state.NotifyImportant {
+		a.notify(text)
+	}
+}
+
+// tell shows text every time: for a switch or a restart to come, and for the result of something the user just did. A
+// second one must not be swallowed by notify's dedup.
 func (a *App) tell(text string) {
 	if a.Notify != nil {
 		a.Notify(text)
@@ -182,10 +189,8 @@ func pbcopyCmd(text string) *exec.Cmd {
 	return cmd
 }
 
-const handoffKeep = 30 * 24 * time.Hour
-
-// pruneHandoffs removes the transcripts Handoff wrote more than 30 days before now.
-func pruneHandoffs(now time.Time) error {
+// pruneHandoffs removes the transcripts Handoff wrote longer than keep before now.
+func pruneHandoffs(now time.Time, keep time.Duration) error {
 	dir := filepath.Join(paths.Home(), "handoff")
 	ents, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -196,7 +201,7 @@ func pruneHandoffs(now time.Time) error {
 	}
 	var errs []error
 	for _, e := range ents {
-		if fi, err := e.Info(); err == nil && fi.Mode().IsRegular() && now.Sub(fi.ModTime()) > handoffKeep {
+		if fi, err := e.Info(); err == nil && fi.Mode().IsRegular() && now.Sub(fi.ModTime()) > keep {
 			errs = append(errs, os.Remove(filepath.Join(dir, e.Name())))
 		}
 	}
@@ -218,7 +223,7 @@ func (a *App) OfferHandoff(from state.AccountKey) {
 	a.mu.Lock()
 	a.offer, a.wantChats = &from, true
 	a.mu.Unlock()
-	a.notify(fmt.Sprintf("Continue a chat from %s? Pick it from the baton menu.", a.displayName(from)))
+	a.news(fmt.Sprintf("Continue a chat from %s? Pick it from the baton menu.", a.displayName(from)))
 }
 
 // displayName is what baton calls the account (names), or its uuid when it isn't saved.

@@ -2,11 +2,14 @@ package doctor
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -327,6 +330,25 @@ func TestClaudeHooks(t *testing.T) {
 	if c := ClaudeHooks(env); !c.OK {
 		t.Fatalf("quoted path in settings.local.json: %+v", c)
 	}
+	// the shell that runs the hooks knows where home is
+	t.Setenv("HOME", filepath.Dir(other))
+	for _, prog := range []string{"~/baton", "$HOME/baton", `\"$HOME/baton\"`, "${HOME}/baton"} {
+		write(`{"type":"command","command":"` + prog + ` hook"},{"type":"command","command":"` + prog + ` hook --resume","asyncRewake":true}`)
+		os.Remove(filepath.Join(env.ClaudeHome, "settings.local.json"))
+		if c := ClaudeHooks(env); !c.OK {
+			t.Errorf("%s: %+v", prog, c)
+		}
+	}
+	// Claude Code runs none of them then. What stands in settings.local.json counts for more
+	for local, ok := range map[string]bool{`{}`: false, `{"disableAllHooks":false}`: true} {
+		b, _ := os.ReadFile(filepath.Join(env.ClaudeHome, "settings.json"))
+		os.WriteFile(filepath.Join(env.ClaudeHome, "settings.json"), []byte(strings.Replace(string(b), `{`, `{"disableAllHooks":true,`, 1)), 0o600)
+		os.WriteFile(filepath.Join(env.ClaudeHome, "settings.local.json"), []byte(local), 0o600)
+		if c := ClaudeHooks(env); c.OK != ok || c.Warn == ok || !ok && !strings.Contains(c.Detail, "disableAllHooks") {
+			t.Errorf("local %s: %+v", local, c)
+		}
+		os.WriteFile(filepath.Join(env.ClaudeHome, "settings.json"), b, 0o600)
+	}
 }
 
 func TestPlaintextLogin(t *testing.T) {
@@ -361,5 +383,59 @@ func TestDoctorNamesAnUnknownSessionStatus(t *testing.T) {
 	chat("claude-desktop", "compacting")
 	if got := sessionsDir(env); got.OK || !got.Warn || got.Detail != `a chat in Desktop has the status "compacting", which this baton doesn't know, so it counts as busy and Desktop isn't restarted` {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// The doctor calls a hook fine when the shell would run it, and only then.
+func TestClaudeHooksReadLikeTheShell(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	exe := filepath.Join(home, "baton")
+	os.WriteFile(exe, []byte("#!/bin/sh\n"), 0o755)
+	for _, dir := range []string{"my bin", "söz"} {
+		os.MkdirAll(filepath.Join(home, dir), 0o700)
+		os.Symlink(exe, filepath.Join(home, dir, "baton"))
+	}
+	env := Env{ClaudeHome: t.TempDir(), Exe: exe}
+	for prog, runs := range map[string]bool{
+		`"$HOME"/baton`: true, `"${HOME}/baton"`: true, `$HOME/"my bin"/baton`: true, `$HOME/'my bin/baton'`: true, `$HOME/my\ bin/baton`: true,
+		`"$HOME/my bin"/baton`: true, ` $HOME/baton `: true, `$HOME/'söz'/baton`: true, `$HOME/söz/baton`: true,
+		`'$HOME/baton'`: false, `"~/baton"`: false, `$HOME/my bin/baton`: false, `"$HOME/my\ bin/baton"`: false, `"$HOME/baton`: false,
+		`$HOMES/baton`: false, `$OTHER/baton`: false,
+	} {
+		b, _ := json.Marshal(prog + " hook")
+		os.WriteFile(filepath.Join(env.ClaudeHome, "settings.json"), []byte(`{"hooks":{"StopFailure":[{"hooks":[{"type":"command","command":`+string(b)+`}]}]}}`), 0o600)
+		if c := ClaudeHooks(env); c.OK != runs {
+			t.Errorf("%s: %+v", prog, c)
+		}
+		if out, _ := exec.Command("/bin/sh", "-c", "command -v "+prog).Output(); strings.HasPrefix(string(out), home+"/") != runs {
+			t.Errorf("%s: the shell finds %q", prog, out)
+		}
+	}
+	for cmd, want := range map[string][]string{"baton hook\n": {"baton", "hook"}, "baton hook\r\n": {"baton", "hook\r"}} {
+		if w := shellWords(cmd); !slices.Equal(w, want) {
+			t.Errorf("%q: %q, want %q", cmd, w, want)
+		}
+	}
+	for cmd, runs := range map[string]bool{`"$HOME/baton" hook --resume`: true, `"$HOME/baton" 'hook --resume'`: false} { // one argument, which baton doesn't know
+		b, _ := json.Marshal(cmd)
+		os.WriteFile(filepath.Join(env.ClaudeHome, "settings.json"), []byte(`{"hooks":{"StopFailure":[{"hooks":[{"command":"\"$HOME/baton\" hook"},{"command":`+string(b)+`,"asyncRewake":true}]}]}}`), 0o600)
+		env.AutoContinue = true
+		if c := ClaudeHooks(env); c.OK != runs {
+			t.Errorf("%s: %+v", cmd, c)
+		}
+	}
+	// the shell splits what it fills in without quotes
+	t.Setenv("HOME", filepath.Join(home, "my bin"))
+	for cmd, want := range map[string][]string{`$HOME/baton hook`: nil, `"$HOME/baton" hook`: {home + "/my bin/baton", "hook"}, `~/baton hook`: {home + "/my bin/baton", "hook"}} {
+		if w := shellWords(cmd); !slices.Equal(w, want) {
+			t.Errorf("%q: %q, want %q", cmd, w, want)
+		}
+	}
+	// more than one program, or a mistake: baton doesn't guess what comes of it
+	for _, cmd := range []string{`true; $HOME/baton hook`, `$(which baton) hook`, "`which baton` hook", `$HOME/baton hook &`, `$HOME/baton hook | cat`, `$HOME/baton "hook`} {
+		if w := shellWords(cmd); w != nil {
+			t.Errorf("%s: %q", cmd, w)
+		}
 	}
 }

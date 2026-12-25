@@ -19,7 +19,7 @@ import (
 
 	"github.com/DogukanK/baton/internal/app"
 	"github.com/DogukanK/baton/internal/doctor"
-	"github.com/DogukanK/baton/internal/engine"
+	"github.com/DogukanK/baton/internal/paths"
 	"github.com/DogukanK/baton/internal/state"
 	"github.com/DogukanK/baton/internal/ui"
 )
@@ -39,11 +39,10 @@ const usage = `usage: baton [--json] <command>
   switch [n|email|alias] [--now]
                             move Code now and Desktop when safe (no account: the one with the most room;
                             --now: restart Desktop now)
-  config [threshold <20-100> | strategy best|order | autoswitch on|off | handoff on|off | sessions on|off | autocontinue on|off | autoupdate on|off]
-                            show settings; set the usage % at which auto-switch moves on, whether it
-                            picks the account with the most room (best) or the next one in order (order),
-                            and turn auto-switch, chat handoff, keeping open sessions going,
-                            auto-continue or auto-update on or off
+  config                    show every setting and what it does
+  config <setting> [<value>|default]
+                            show or change one, like baton config threshold 90
+  config reset              put every setting back to its default
   order <account>...        renumber accounts: the ones named first, in that order
   daemon                    run the menu bar app and auto-switch loop
   doctor                    check that everything baton relies on looks right
@@ -102,21 +101,47 @@ var errUsage = errors.New("bad arguments")
 // usageErr is errUsage with what was wrong, printed before the usage text.
 func usageErr(hint string) error { return fmt.Errorf("%s: %w", hint, errUsage) }
 
-// showConfig prints the settings, as JSON with --json.
-func showConfig(a *app.App, jsonOut bool) error {
-	set, err := a.Store.Settings()
-	if err != nil {
-		return err
+// configCmd shows the settings, or shows or changes the one in rest. With --json it always prints them all.
+func configCmd(a *app.App, rest []string, jsonOut bool) error {
+	text := func(c state.Config) string {
+		if names := a.Store.UnknownSettings(); len(names) > 0 {
+			return app.ConfigText(c) + "\nNothing reads this in settings.json: " + strings.Join(names, ", ") + "\n"
+		}
+		return app.ConfigText(c)
 	}
-	st, err := a.Store.State()
+	if len(rest) == 1 && rest[0] == "reset" {
+		if err := a.ResetConfig(); err != nil {
+			return err
+		}
+		text = func(c state.Config) string {
+			if c.KeepSessions {
+				return "Every setting is back to its default, except sessions: you turned that on in Claude Code's settings yourself.\n"
+			}
+			return "Every setting is back to its default.\n"
+		}
+	} else if _, err := a.Store.Settings(); err != nil {
+		return fmt.Errorf("%w.\nFix it in %s, or run `baton config reset`.", err, filepath.Join(paths.Home(), "settings.json"))
+	} else if len(rest) > 0 {
+		x, err := app.FindSetting(rest[0])
+		if err != nil {
+			return err
+		}
+		text = func(c state.Config) string { return app.SettingText(x, c) }
+		if len(rest) > 1 {
+			if err := a.Configure(x.Name, strings.Join(rest[1:], " ")); err != nil { // "5 minutes" needs no quotes
+				return err
+			}
+			text = func(c state.Config) string { return x.Name + " is now " + x.Text(c) + ".\n" }
+		}
+	}
+	c, err := a.Config()
 	if err != nil {
 		return err
 	}
 	if jsonOut {
-		return emit(map[string]any{"threshold": set.ThresholdPct, "strategy": set.Strategy, "autoSwitch": st.AutoSwitch, "chatHandoff": set.ChatHandoff, "keepSessions": set.KeepSessions, "autoContinue": set.AutoContinue, "autoUpdate": set.AutoUpdate})
+		return emit(app.ConfigValues(c))
 	}
-	fmt.Printf("threshold     %.0f%%\nstrategy      %s\nauto-switch   %s\nchat handoff  %s\nkeep sessions %s\nauto-continue %s\nauto-update   %s\n",
-		set.ThresholdPct, set.Strategy, onOff(st.AutoSwitch), onOff(set.ChatHandoff), onOff(set.KeepSessions), onOff(set.AutoContinue), onOff(set.AutoUpdate))
+	fmt.Print(text(c))
 	return nil
 }
 
@@ -199,63 +224,7 @@ func run(args []string, jsonOut bool) error {
 		}
 		return listCmd(a, jsonOut)
 	case "config":
-		switch {
-		case len(rest) == 0:
-			return showConfig(a, jsonOut)
-		case len(rest) == 2 && rest[0] == "strategy":
-			if err := a.SetStrategy(rest[1]); err != nil {
-				return err
-			}
-			if jsonOut {
-				return showConfig(a, true)
-			}
-			if rest[1] == engine.StrategyOrder {
-				fmt.Println("Auto-switch now picks the next account in order.")
-			} else {
-				fmt.Println("Auto-switch now picks the account with the most room.")
-			}
-			return nil
-		case len(rest) == 2 && (rest[0] == "autoswitch" || rest[0] == "handoff" || rest[0] == "sessions" || rest[0] == "autocontinue" || rest[0] == "autoupdate"):
-			on, err := parseOnOff(rest[1])
-			if err != nil {
-				return err
-			}
-			switch rest[0] {
-			case "autoswitch":
-				err = a.SetAutoSwitch(on)
-			case "handoff":
-				err = a.SetChatHandoff(on)
-			case "sessions":
-				err = a.SetKeepSessions(on)
-			case "autoupdate":
-				err = a.SetAutoUpdate(on)
-			default:
-				err = a.SetAutoContinue(on)
-			}
-			if err != nil {
-				return err
-			}
-			if jsonOut {
-				return showConfig(a, true)
-			}
-			name := map[string]string{"autoswitch": "Auto-switch", "handoff": "Chat handoff", "sessions": "Keep open sessions going", "autocontinue": "Auto-continue", "autoupdate": "Auto-update"}[rest[0]]
-			fmt.Printf("%s is now %s.\n", name, onOff(on))
-			return nil
-		case len(rest) == 2 && rest[0] == "threshold":
-			pct, err := app.ParseThreshold(rest[1])
-			if err != nil {
-				return err
-			}
-			if err := a.SetThreshold(pct); err != nil {
-				return err
-			}
-			if jsonOut {
-				return showConfig(a, true)
-			}
-			fmt.Printf("Auto-switch now moves on at %.0f%%.\n", pct)
-			return nil
-		}
-		return usageErr("config takes: threshold <20-100>, strategy best|order, autoswitch on|off, handoff on|off, sessions on|off, autocontinue on|off or autoupdate on|off")
+		return configCmd(a, rest, jsonOut)
 	case "switch":
 		a.LogToFile() // the switch and its hook scripts show up in baton.log
 		return switchCmd(a, rest, jsonOut)
@@ -328,13 +297,15 @@ func run(args []string, jsonOut bool) error {
 				return errors.New("nothing removed")
 			}
 		}
-		if err := a.Uninstall(purge); err != nil {
+		err := a.Uninstall(purge)
+		if err != nil && !errors.Is(err, app.ErrSettingStays) {
 			return err // the baton command stays, to run this again
 		}
 		if exe, err := selfPath(); err == nil {
 			a.UnlinkCLI(exe)
 		}
 		fmt.Println("baton won't start at login anymore.")
+		return err
 	default:
 		return fmt.Errorf("unknown command %q: %w", args[0], errUsage)
 	}
@@ -419,16 +390,6 @@ func pathHint(dir, home string) string {
 		"  echo 'export PATH=\"%s:$PATH\"' >> ~/.zprofile\n", dir)
 }
 
-func parseOnOff(s string) (bool, error) {
-	switch s {
-	case "on":
-		return true, nil
-	case "off":
-		return false, nil
-	}
-	return false, errUsage
-}
-
 // statusLine prints one line for Claude Code's status bar. It never fails loudly: on any error it prints nothing
 // and exits 0. Claude Code's JSON on stdin is read and dropped: baton can't tell which account a session is on.
 func statusLine() {
@@ -511,7 +472,11 @@ func switchCmd(a *app.App, rest []string, jsonOut bool) error {
 		a.Notify = func(text string) { fmt.Println(text) }
 	}
 	if !finish {
-		if err := a.SwitchCode(ctx, to); err != nil {
+		do := a.SwitchCode
+		if now {
+			do = a.SwitchNow
+		}
+		if err := do(ctx, to); err != nil {
 			return err
 		}
 	}

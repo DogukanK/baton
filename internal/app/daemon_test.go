@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -19,6 +21,8 @@ import (
 	"time"
 
 	"github.com/DogukanK/baton/internal/codeauth"
+	"github.com/DogukanK/baton/internal/doctor"
+	"github.com/DogukanK/baton/internal/engine"
 	"github.com/DogukanK/baton/internal/keychain"
 	"github.com/DogukanK/baton/internal/oauth"
 	"github.com/DogukanK/baton/internal/paths"
@@ -131,7 +135,7 @@ func (e *switchEnv) account(t *testing.T, k state.AccountKey) state.Account {
 
 func (e *switchEnv) autoSwitch(t *testing.T) {
 	t.Helper()
-	if err := e.a.SetAutoSwitch(true); err != nil {
+	if err := e.a.Configure("autoswitch", "on"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -291,23 +295,6 @@ func TestNotifyDedup(t *testing.T) {
 	}
 }
 
-func TestSetAutoSwitchAndThresholdPersist(t *testing.T) {
-	e := newSwitchEnv(t)
-	e.autoSwitch(t)
-	if st := e.state(t); !st.AutoSwitch || *st.ActiveCode != keyA {
-		t.Fatalf("state = %+v", st)
-	}
-	if err := e.a.SetAutoSwitch(false); err != nil || e.state(t).AutoSwitch {
-		t.Fatal("auto-switch not turned off")
-	}
-	if err := e.a.SetThreshold(90); err != nil {
-		t.Fatal(err)
-	}
-	if set, _ := e.a.Store.Settings(); set.ThresholdPct != 90 || set.Cooldown != 5*time.Minute {
-		t.Fatalf("settings = %+v", set)
-	}
-}
-
 func TestDaemonLockIsExclusive(t *testing.T) {
 	e := newSwitchEnv(t)
 	unlock, ok, err := e.a.Store.TryLock("daemon.lock")
@@ -420,31 +407,36 @@ func TestTickRetriesSavingRotatedToken(t *testing.T) {
 	}
 }
 
+// The pause between switches is about switches that worked: after a failed one the limit is as near as before.
 func TestTickBacksOffAfterFailedAutoSwitch(t *testing.T) {
-	e := newSwitchEnv(t)
-	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 97, "at-B": 10}}
-	api.serve(t, e)
-	e.autoSwitch(t)
-	swaps := 0
-	e.a.swap = func(keychain.Keychain, state.AccountKey, state.AccountKey, map[string]any) error {
-		swaps++
-		return errors.New("swap failed")
-	}
-	e.a.Tick(context.Background())
-	e.a.Tick(context.Background())
-	if swaps != 1 {
-		t.Fatalf("auto-switch tried %d times inside the cooldown", swaps)
-	}
-	if !slices.Contains(e.notes, "Couldn't switch Claude Code. See baton.log.") {
-		t.Fatalf("notes = %q", e.notes)
-	}
-	if err := e.a.SwitchCode(context.Background(), keyB); err == nil || swaps != 2 {
-		t.Fatal("a manual switch must not be held back")
-	}
-	e.a.autoFailAt = time.Now().Add(-6 * time.Minute)
-	e.a.Tick(context.Background())
-	if swaps != 3 {
-		t.Fatalf("auto-switch not retried after the cooldown: %d", swaps)
+	for _, cooldown := range []string{"5m", "off", "1h"} {
+		e := newSwitchEnv(t)
+		api := &fakeAPI{usage: map[string]int{"at-" + acctA: 97, "at-B": 10}}
+		api.serve(t, e)
+		e.autoSwitch(t)
+		e.set(t, "cooldown", cooldown)
+		swaps := 0
+		e.a.swap = func(keychain.Keychain, state.AccountKey, state.AccountKey, map[string]any) error {
+			swaps++
+			return errors.New("swap failed")
+		}
+		e.a.Tick(context.Background())
+		e.a.autoFailAt = time.Now().Add(-4 * time.Minute)
+		e.a.Tick(context.Background())
+		if swaps != 1 {
+			t.Fatalf("cooldown %s: auto-switch tried %d times in 5 minutes", cooldown, swaps)
+		}
+		if !slices.Contains(e.notes, "Couldn't switch Claude Code. See baton.log.") {
+			t.Fatalf("notes = %q", e.notes)
+		}
+		if err := e.a.SwitchCode(context.Background(), keyB); err == nil || swaps != 2 {
+			t.Fatal("a manual switch must not be held back")
+		}
+		e.a.autoFailAt = time.Now().Add(-6 * time.Minute)
+		e.a.Tick(context.Background())
+		if swaps != 3 {
+			t.Fatalf("cooldown %s: auto-switch not retried after 5 minutes: %d", cooldown, swaps)
+		}
 	}
 }
 
@@ -674,33 +666,70 @@ func TestEarliestReset(t *testing.T) {
 		keyB:               {FiveHour: &state.Window{Pct: 99, ResetsAt: at(3)}, SevenDay: &state.Window{Pct: 10, ResetsAt: at(2)}},
 		{AccountUUID: "c"}: {FiveHour: &state.Window{Pct: 99, ResetsAt: at(0)}},
 	}
-	if got := earliestReset(accts, us, 85, now0); !got.Equal(at(3)) {
+	if got := earliestReset(accts, us, engine.Point{FiveHour: 85, SevenDay: 85}, now0); !got.Equal(at(3)) {
 		t.Fatalf("got %v", got)
 	}
 	// a rate-limited account is still blocked only by its windows over the limit, not by a low one
 	us[keyB] = state.Usage{Limited: true, FiveHour: &state.Window{Pct: 100, ResetsAt: at(4)}, SevenDay: &state.Window{Pct: 10, ResetsAt: at(9)}}
-	if got := earliestReset(accts, us, 85, now0); !got.Equal(at(4)) {
+	if got := earliestReset(accts, us, engine.Point{FiveHour: 85, SevenDay: 85}, now0); !got.Equal(at(4)) {
 		t.Fatalf("limited: got %v", got)
 	}
-	if got := earliestReset(accts, nil, 85, now0); !got.IsZero() {
+	if got := earliestReset(accts, nil, engine.Point{FiveHour: 85, SevenDay: 85}, now0); !got.IsZero() {
 		t.Fatalf("no readings: %v", got)
 	}
 	// a reset that has already passed is no answer: B's 5h window reset an hour ago, so A's 7d one is next
 	us[keyB] = state.Usage{FiveHour: &state.Window{Pct: 100, ResetsAt: at(-1)}}
-	if got := earliestReset(accts, us, 85, now0); !got.Equal(at(50)) {
+	if got := earliestReset(accts, us, engine.Point{FiveHour: 85, SevenDay: 85}, now0); !got.Equal(at(50)) {
 		t.Fatalf("past reset: got %v", got)
 	}
 }
 
 func TestPollEvery(t *testing.T) {
 	e := newEnv(t)
-	for set, want := range map[time.Duration]time.Duration{0: time.Minute, 5 * time.Second: minPollEvery, 2 * time.Minute: 2 * time.Minute} {
-		s, _ := e.a.Store.Settings()
-		s.PollEvery = set
-		e.a.Store.SaveSettings(s)
-		if got := e.a.pollEvery(); got != want {
-			t.Fatalf("pollEvery setting %v: got %v, want %v", set, got, want)
+	if e.set(t, "poll", "2m"); e.a.pollEvery() != 2*time.Minute {
+		t.Fatalf("pollEvery = %v", e.a.pollEvery())
+	}
+	os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte("{"), 0o600)
+	if e.a.pollEvery() != time.Minute {
+		t.Fatalf("with a broken file: %v", e.a.pollEvery())
+	}
+}
+
+// How often usage is read is the user's choice, but never so often that the server stops answering.
+func TestReadEvery(t *testing.T) {
+	e := newSwitchEnv(t)
+	day := time.Now().Add(24 * time.Hour) // the logins outlast this test's clock
+	e.login(t, acctA, orgA, day)
+	e.kc.Set("baton", acctB+":"+orgB+":code", []byte(credsJSON("B", day)))
+	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 20, "at-B": 30}}
+	api.serve(t, e)
+	at := func(skew time.Duration, want int) {
+		t.Helper()
+		e.tickAt(t, skew)
+		if a, b := api.count("at-"+acctA), api.count("at-B"); a != want || b != want {
+			t.Fatalf("after %v: %d and %d readings, want %d", skew, a, b, want)
 		}
+	}
+	at(0, 1)
+	at(2*time.Minute, 1)
+	at(3*time.Minute, 2)
+	e.set(t, "refresh", "20m")
+	at(6*time.Minute, 2)
+	at(22*time.Minute, 2)
+	at(23*time.Minute, 3)
+	// a failed one is tried again soon: baton knows nothing until then, and the network may only just be coming up
+	good := api.usage
+	api.set(func() { api.usage = nil })
+	at(43*time.Minute, 4)
+	api.set(func() { api.usage = good })
+	at(45*time.Minute, 4)
+	at(46*time.Minute, 5)
+	at(65*time.Minute, 5)
+	at(66*time.Minute, 6)
+	os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte("{"), 0o600)
+	e.skew = 69 * time.Minute // a file that can't be read doesn't stop the readings
+	if err := e.a.Tick(context.Background()); err == nil || api.count("at-B") != 7 {
+		t.Fatalf("%d readings, err %v", api.count("at-B"), err)
 	}
 }
 
@@ -762,6 +791,9 @@ func TestLogNeverNamesAnAccount(t *testing.T) {
 		t.Fatalf("log = %q", got)
 	}
 }
+
+// usageEvery is how often a tick reads usage by default.
+const usageEvery = 3 * time.Minute
 
 // tickAt moves the schedule clock to d after the start, then ticks.
 func (e *switchEnv) tickAt(t *testing.T, d time.Duration) {
@@ -978,29 +1010,6 @@ func TestTickOnStartSkipsFreshReadings(t *testing.T) {
 	}
 }
 
-func TestThresholdValidation(t *testing.T) {
-	for in, want := range map[string]float64{"85": 85, " 90% ": 90, "100": 100, "20": 20} {
-		if got, err := ParseThreshold(in); err != nil || got != want {
-			t.Errorf("ParseThreshold(%q) = %v %v", in, got, err)
-		}
-	}
-	for _, in := range []string{"", "abc", "19", "101", "-5"} {
-		if _, err := ParseThreshold(in); err == nil {
-			t.Errorf("ParseThreshold(%q) accepted", in)
-		}
-	}
-	e := newSwitchEnv(t)
-	if err := e.a.SetThreshold(150); err == nil {
-		t.Fatal("150% accepted")
-	}
-	if err := e.a.SetThreshold(85); err != nil {
-		t.Fatal(err)
-	}
-	if set, _ := e.a.Store.Settings(); set.ThresholdPct != 85 {
-		t.Fatalf("threshold = %v", set.ThresholdPct)
-	}
-}
-
 func TestTickWarnsOnceBeforeTheSwitchPoint(t *testing.T) {
 	e := newSwitchEnv(t)
 	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 88, "at-B": 10}}
@@ -1015,7 +1024,7 @@ func TestTickWarnsOnceBeforeTheSwitchPoint(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	msg := "work is at 88%. baton moves Claude Code to home at 95%."
+	msg := "work is at 88% of its 5-hour limit. baton moves Claude Code to home at 95%."
 	if n := countOf(e.notes, msg); n != 1 {
 		t.Fatalf("warning sent %d times; notes = %q", n, e.notes)
 	}
@@ -1211,7 +1220,7 @@ func TestAutoSwitchLeavesClaudeJSONToFollowLive(t *testing.T) {
 	e := newSwitchEnv(t)
 	e.staleClaudeJSON(t, acctB, orgB)
 	st := e.state(t)
-	if err := e.a.switchCode(context.Background(), keyB, &autoFrom{code: *st.ActiveCode, lastSwitch: st.LastSwitch}); err == nil {
+	if err := e.a.switchCode(context.Background(), keyB, &autoFrom{code: *st.ActiveCode, lastSwitch: st.LastSwitch}, false); err == nil {
 		t.Fatal("switched over a mismatched login")
 	}
 	if e.configAcct() != acctA {
@@ -1320,6 +1329,82 @@ func TestSwitchAndAddFixClaudeJSONFirst(t *testing.T) {
 	})
 }
 
+// The limit that is nearly used up can be the weekly one, with a switch point of its own.
+func TestWarningNamesTheLimit(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.autoSwitch(t)
+	e.set(t, "weekly", "87.5")
+	warn := func() {
+		t.Helper()
+		accts, _ := e.a.Store.Accounts()
+		us := map[state.AccountKey]state.Usage{
+			keyA: {FiveHour: &state.Window{Pct: 30, ResetsAt: now0.Add(time.Hour)}, SevenDay: &state.Window{Pct: 79, ResetsAt: now0.Add(50 * time.Hour)}},
+			keyB: {FiveHour: &state.Window{Pct: 10, ResetsAt: now0.Add(time.Hour)}, SevenDay: &state.Window{Pct: 20, ResetsAt: now0.Add(50 * time.Hour)}},
+		}
+		if err := e.a.warnNearing(accts, e.state(t), us, e.config(t).Settings, now0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.set(t, "warn", "off")
+	if warn(); len(e.notes) != 0 {
+		t.Fatalf("notes = %q", e.notes)
+	}
+	e.set(t, "warn", "10")
+	if warn(); !slices.Equal(e.notes, []string{"work is at 79% of its weekly limit. baton moves Claude Code to home at 87.5%."}) {
+		t.Fatalf("notes = %q", e.notes)
+	}
+}
+
+// Each limit has its own warning. The weekly one resets in days, and the 5-hour one fills up many times until then.
+func TestEachLimitIsWarnedOf(t *testing.T) {
+	const five, week = "work is at 86% of its 5-hour limit. baton moves Claude Code to home at 95%.", "work is at 86% of its weekly limit. baton moves Claude Code to home at 95%."
+	e := newSwitchEnv(t)
+	e.autoSwitch(t)
+	accts, _ := e.a.Store.Accounts()
+	for _, c := range []struct {
+		hour       int // since now0. A 5-hour window ends at 5, 10, ...
+		five, week float64
+		want       []string
+	}{
+		{0, 30, 86, []string{week}},
+		{1, 86, 86, []string{five}},
+		{2, 90, 90, nil}, // both told
+		{5, 50, 90, nil},
+		{7, 86, 90, []string{five}}, // the next window
+		{60, 86, 40, []string{five}},
+		{61, 86, 86, []string{week}},
+		{170, 85, 86, []string{week}}, // both at once: one message, about the closer one
+		{171, 86, 86, nil},
+	} {
+		at := now0.Add(time.Duration(c.hour) * time.Hour)
+		us := map[state.AccountKey]state.Usage{keyB: {FiveHour: &state.Window{Pct: 10}}, keyA: {
+			FiveHour: &state.Window{Pct: c.five, ResetsAt: now0.Add(time.Duration(c.hour/5+1) * 5 * time.Hour)},
+			SevenDay: &state.Window{Pct: c.week, ResetsAt: now0.Add(time.Duration(c.hour/60+1) * 60 * time.Hour)}}}
+		e.notes, e.a.notified = nil, nil
+		if err := e.a.warnNearing(accts, e.state(t), us, e.config(t).Settings, at); err != nil || !slices.Equal(e.notes, c.want) {
+			t.Errorf("%d hours in: %q, want %q (err %v)", c.hour, e.notes, c.want, err)
+		}
+	}
+}
+
+// Being warned of one account says nothing about the next. Without a known reset the warning holds for an hour.
+func TestEachAccountIsWarnedOf(t *testing.T) {
+	e := newSwitchEnv(t)
+	accts, _ := e.a.Store.Accounts()
+	us := map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 86}}, keyB: {FiveHour: &state.Window{Pct: 86}}}
+	for _, c := range []struct {
+		on    state.AccountKey
+		after time.Duration
+		want  int
+	}{{keyA, 0, 1}, {keyB, time.Minute, 1}, {keyB, time.Hour, 0}, {keyB, 61 * time.Minute, 1}} {
+		e.notes, e.a.notified = nil, nil
+		e.a.updateState(func(s *state.State) { s.ActiveCode = &c.on })
+		if err := e.a.warnNearing(accts, e.state(t), us, e.config(t).Settings, now0.Add(c.after)); err != nil || len(e.notes) != c.want {
+			t.Errorf("%s in, on %v: %q, want %d (err %v)", c.after, c.on, e.notes, c.want, err)
+		}
+	}
+}
+
 func TestWarningNamesTheAccountAutoSwitchWouldPick(t *testing.T) {
 	e := newSwitchEnv(t)
 	api := &fakeAPI{usage: map[string]int{"at-" + acctA: 90}, limit: map[string]string{"at-B": ""}}
@@ -1327,7 +1412,7 @@ func TestWarningNamesTheAccountAutoSwitchWouldPick(t *testing.T) {
 	e.autoSwitch(t)
 	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyB: {FiveHour: &state.Window{Pct: 3, ResetsAt: hour()}, FetchedAt: time.Now().Add(-40 * time.Minute)}})
 	e.tickAt(t, 0)
-	if !slices.Contains(e.notes, "work is at 90%. baton moves Claude Code to home at 95%.") {
+	if !slices.Contains(e.notes, "work is at 90% of its 5-hour limit. baton moves Claude Code to home at 95%.") {
 		t.Fatalf("notes = %q", e.notes)
 	}
 }
@@ -1432,7 +1517,7 @@ func TestUpdateWaitsForAnUnsavedLogin(t *testing.T) {
 	asked := 0
 	e.a.updateTransport = roundTrip(func(*http.Request) (*http.Response, error) { asked++; return nil, errors.New("offline") })
 	e.a.version, e.a.appPath = "v1.2.0", filepath.Join(e.dir, "baton.app") // a place it can be replaced in
-	e.a.SetAutoUpdate(true)
+	e.a.Configure("autoupdate", "on")
 	e.a.updateState(func(s *state.State) { s.UpdateVersion = "1.3.0" })
 	saved := func() string { b, _ := e.kc.Get("baton", acctB+":"+orgB+":code"); return string(b) }
 	e.a.unsaved = map[state.AccountKey]oauth.Creds{keyB: {AccessToken: "at-B2", RefreshToken: "rt-B2", ExpiresAt: hour().Add(time.Hour).UnixMilli()}}
@@ -1554,4 +1639,261 @@ func TestTickStaysWhenTheResetIsNear(t *testing.T) {
 	if len(e.notes) != 2 {
 		t.Fatalf("notes %q", e.notes)
 	}
+}
+
+// resumeHooks puts both of baton's hooks into Claude Code's settings, as the README has them, and turns auto-continue on.
+func (e *switchEnv) resumeHooks(t *testing.T) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	baton := filepath.Join(t.TempDir(), "baton")
+	if err := os.Symlink(exe, baton); err != nil {
+		t.Fatal(err)
+	}
+	claudeSettings(t, `{"env":{"`+doctor.AccountDialogEnv+`":"1"},"hooks":{"StopFailure":[{"matcher":"rate_limit","hooks":[
+		{"type":"command","command":"`+baton+` hook"},{"type":"command","command":"`+baton+` hook --resume","asyncRewake":true,"timeout":300}]}]}}`)
+	if c := doctor.ClaudeHooks(e.a.DoctorEnv()); !c.OK {
+		t.Fatalf("hooks: %+v", c)
+	}
+	e.set(t, "autocontinue", "on")
+}
+
+// stopped is what state.json says about the sessions that have stopped, apart from since when.
+func (e *env) stopped(t *testing.T) map[string]state.StoppedSession {
+	t.Helper()
+	m := e.state(t).StoppedSessions
+	for id, s := range m {
+		if time.Since(s.Since) > time.Minute {
+			t.Errorf("%s stopped %v ago", id, time.Since(s.Since))
+		}
+		s.Since = time.Time{}
+		m[id] = s
+	}
+	return m
+}
+
+// noted waits until hook has noted session s1 as stopped. It has looked then whether the session is open.
+func (e *env) noted(t *testing.T, hook int) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); e.state(t).StoppedSessions["s1"].Hook != hook; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("hook %d hasn't noted s1: %+v", hook, e.state(t).StoppedSessions)
+		}
+	}
+}
+
+// endedHook is the id of a process that has ended.
+func endedHook(t *testing.T) int {
+	t.Helper()
+	cmd := exec.Command("true")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	return cmd.Process.Pid
+}
+
+// With auto-continue baton leaves an account also shortly before its reset, because the hook wakes the session after the
+// switch. Where nothing would wake it, that only ends Claude's own wait, and what baton says has to be true.
+func TestAutoContinueCountsOnlyWhenItWakesTheSession(t *testing.T) {
+	const wakes, message, model = "goes on by itself", "goes on when you send it a message", "needs another model: home is out of Fable too"
+	type changes = []func(t *testing.T, e *switchEnv)
+	stop := func(name string, s state.StoppedSession) func(t *testing.T, e *switchEnv) {
+		return func(t *testing.T, e *switchEnv) {
+			e.a.updateState(func(st *state.State) {
+				if st.StoppedSessions == nil {
+					st.StoppedSessions = map[string]state.StoppedSession{}
+				}
+				if s.Since.IsZero() {
+					s.Since = time.Now()
+				}
+				st.StoppedSessions[name] = s
+			})
+		}
+	}
+	me, ended := os.Getpid(), endedHook(t)
+	itsHookWaits, itHasGivenUp := stop("s1", state.StoppedSession{Hook: me}), stop("s1", state.StoppedSession{Hook: ended})
+	fable := func(home float64) func(t *testing.T, e *switchEnv) { // stopped the session, and home has used that much of its own
+		return func(t *testing.T, e *switchEnv) {
+			us := e.usage(t)
+			a, b := us[keyA], us[keyB]
+			a.HitUntil, a.HitModel = time.Now().Add(time.Hour), "Fable"
+			b.Models = []state.Model{{Name: "Fable", Window: state.Window{Pct: home, ResetsAt: time.Now().Add(50 * time.Hour)}}}
+			e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: a, keyB: b})
+		}
+	}
+	noHooks := func(t *testing.T, e *switchEnv) { claudeSettings(t, "{}") }
+	for name, c := range map[string]struct {
+		change changes
+		goesOn string // "" when no session is known to have stopped
+	}{
+		"its hook waits":                {changes{itsHookWaits}, wakes},
+		"found no other way":            {changes{itsHookWaits, noHooks}, wakes}, // that hook runs, whatever baton makes of Claude Code's settings
+		"auto-continue is off":          {changes{itsHookWaits, func(t *testing.T, e *switchEnv) { e.set(t, "autocontinue", "off") }}, message},
+		"its hook has given up":         {changes{itHasGivenUp}, message},
+		"it has stopped again since":    {changes{itHasGivenUp, itsHookWaits}, wakes},
+		"that of one of two has":        {changes{itsHookWaits, stop("s2", state.StoppedSession{Hook: ended})}, message},
+		"Claude Code asks first":        {changes{stop("s1", state.StoppedSession{Hook: me, Asks: true})}, message},
+		"it stopped days ago":           {changes{stop("s1", state.StoppedSession{Hook: me, Since: time.Now().Add(-25 * time.Hour)})}, message}, // another process has that number by now
+		"nothing has stopped":           {nil, ""},                                                                                              // in a terminal, that is: the limit is of the whole account
+		"nothing has that is open":      {changes{itHasGivenUp, func(t *testing.T, e *switchEnv) { e.terminals(t, "s2") }}, ""},
+		"it is open, its hook gave up":  {changes{itHasGivenUp, func(t *testing.T, e *switchEnv) { e.terminals(t, "s1", "s2") }}, message},
+		"it leaves no record":           {changes{itsHookWaits, func(t *testing.T, e *switchEnv) { e.terminals(t, "s2") }}, wakes},
+		"nothing says what has stopped": {changes{noHooks}, message},
+		"it needs Fable":                {changes{stop("s1", state.StoppedSession{Hook: me, Model: "Fable"}), fable(100)}, model},
+		"it does, and its hook gave up": {changes{stop("s1", state.StoppedSession{Hook: ended, Model: "Fable"}), fable(100)}, model},
+		"home has Fable":                {changes{stop("s1", state.StoppedSession{Hook: me, Model: "Fable"}), fable(10)}, wakes},
+		"home has, its hook gave up":    {changes{stop("s1", state.StoppedSession{Hook: ended, Model: "Fable"}), fable(10)}, message},
+		"one of two needs Fable":        {changes{itsHookWaits, stop("s2", state.StoppedSession{Hook: me, Model: "Fable"}), fable(100)}, model},
+		"the other one a message":       {changes{itHasGivenUp, stop("s2", state.StoppedSession{Hook: me, Model: "Fable"}), fable(100)}, message},
+		"nothing says that it does":     {changes{noHooks, fable(100)}, model},
+	} {
+		for _, near := range []bool{true, false} { // the reset
+			for _, mode := range []string{"all", "important"} {
+				e := newSwitchEnv(t)
+				e.autoSwitch(t)
+				e.resumeHooks(t)
+				e.set(t, "notifications", mode)
+				reset := time.Now().Add(4 * time.Hour)
+				if near {
+					reset = time.Now().Add(10 * time.Minute)
+				}
+				e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{
+					keyA: {FetchedAt: time.Now(), FiveHour: &state.Window{Pct: 100, ResetsAt: reset}},
+					keyB: {FetchedAt: time.Now(), FiveHour: &state.Window{Pct: 10, ResetsAt: reset}}})
+				for _, f := range c.change {
+					f(t, e)
+				}
+				e.notes = nil
+				for range 2 { // it holds for the next look too
+					if err := e.a.autoSwitch(context.Background()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				want, on, news := "Switched Claude Code from work to home.", keyB, c.goesOn == wakes || c.goesOn == ""
+				if c.goesOn != "" {
+					want += " A session stopped by the limit " + c.goesOn + "."
+				}
+				if near && !news {
+					want, on, news = "work has room again at "+reset.Format("15:04")+", so baton stays on it. A session stopped by the limit goes on by itself then.", keyA, true
+				}
+				told := slices.Contains(e.notes, want)
+				if *e.state(t).ActiveCode != on || told != (mode == "all" || !news) {
+					t.Errorf("%s, near %v, notifications %s: Claude Code on %v, notes %q, want %q", name, near, mode, *e.state(t).ActiveCode, e.notes, want)
+				}
+			}
+		}
+	}
+}
+
+// endingKC ends a process when something is written to the Keychain.
+type endingKC struct {
+	*keychain.Fake
+	hook *exec.Cmd
+}
+
+func (k endingKC) Set(service, account string, data []byte) error {
+	k.hook.Process.Kill()
+	k.hook.Wait()
+	return k.Fake.Set(service, account, data)
+}
+
+// A hook can give up while baton is switching. Its session needs the user then.
+func TestHookThatEndsDuringTheSwitch(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.autoSwitch(t)
+	e.resumeHooks(t)
+	hook := exec.Command("sleep", "60")
+	if err := hook.Start(); err != nil {
+		t.Fatal(err)
+	}
+	e.a.KC = endingKC{e.kc, hook}
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: at5h(100, 4*time.Hour), keyB: at5h(10, 4*time.Hour)})
+	e.a.updateState(func(s *state.State) {
+		s.StoppedSessions = map[string]state.StoppedSession{"s1": {Hook: hook.Process.Pid, Since: time.Now()}}
+	})
+	if err := e.a.autoSwitch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if want := "Switched Claude Code from work to home. A session stopped by the limit goes on when you send it a message."; !slices.Contains(e.notes, want) {
+		t.Fatalf("notes %q, want %q", e.notes, want)
+	}
+}
+
+// Before anything has stopped, baton can only go by whether auto-continue is set up.
+func TestAutoContinueBeforeAnythingHasStopped(t *testing.T) {
+	for name, c := range map[string]struct {
+		change func(t *testing.T, e *switchEnv)
+		wakes  bool
+	}{
+		"all is set up":        {func(t *testing.T, e *switchEnv) {}, true},
+		"auto-continue is off": {func(t *testing.T, e *switchEnv) { e.set(t, "autocontinue", "off") }, false},
+		"there is no hook":     {func(t *testing.T, e *switchEnv) { claudeSettings(t, `{"env":{"`+doctor.AccountDialogEnv+`":"1"}}`) }, false},
+		"hooks are turned off": {func(t *testing.T, e *switchEnv) {
+			claudeSettings(t, strings.Replace(claudeSettings(t), `{`, `{"disableAllHooks":true,`, 1))
+		}, false},
+		"Claude Code asks first": {func(t *testing.T, e *switchEnv) {
+			claudeSettings(t, strings.Replace(claudeSettings(t), `"1"`, `"0"`, 1))
+		}, false},
+	} {
+		for _, near := range []bool{true, false} { // the reset
+			e := newSwitchEnv(t)
+			e.autoSwitch(t)
+			e.resumeHooks(t)
+			c.change(t, e)
+			reset := time.Now().Add(4 * time.Hour)
+			if near {
+				reset = time.Now().Add(10 * time.Minute)
+			}
+			e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{
+				keyA: {FetchedAt: time.Now(), FiveHour: &state.Window{Pct: 97, ResetsAt: reset}},
+				keyB: {FetchedAt: time.Now(), FiveHour: &state.Window{Pct: 10, ResetsAt: reset}}})
+			e.notes = nil
+			if err := e.a.autoSwitch(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			const switched = "Switched Claude Code from work to home."
+			want := switched
+			if !c.wakes {
+				want += " A session stopped by the limit goes on when you send it a message."
+			}
+			left := *e.state(t).ActiveCode == keyB
+			if left != (c.wakes || !near) || left != slices.Contains(e.notes, want) {
+				t.Errorf("%s, near %v: left %v, notes %q", name, near, left, e.notes)
+			}
+		}
+	}
+}
+
+// What a hook noted is about a stop. Once there is room again its session may have gone on, unless the hook still waits, and
+// a session that is closed doesn't go on at all.
+func TestStoppedSessionsAreForgotten(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.autoSwitch(t)
+	ended := endedHook(t)
+	e.a.updateState(func(s *state.State) {
+		now := time.Now()
+		s.StoppedSessions = map[string]state.StoppedSession{"waits": {Hook: os.Getpid(), Since: now}, "gave up": {Hook: ended, Since: now, Model: "Fable"}, "is closed": {Hook: ended, Since: now}}
+	})
+	e.terminals(t, "waits", "gave up")
+	for _, c := range []struct {
+		pct  float64
+		left map[string]state.StoppedSession
+	}{
+		{100, map[string]state.StoppedSession{"waits": {Hook: os.Getpid()}, "gave up": {Model: "Fable"}}}, // another process can get that number
+		{10, map[string]state.StoppedSession{"waits": {Hook: os.Getpid()}}},
+	} {
+		e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: at5h(c.pct, 4*time.Hour), keyB: at5h(100, 4*time.Hour)})
+		if err := e.a.autoSwitch(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if left := e.stopped(t); !maps.Equal(left, c.left) {
+			t.Errorf("at %v%%: %+v, want %+v", c.pct, left, c.left)
+		}
+	}
+}
+
+func at5h(pct float64, resets time.Duration) state.Usage {
+	return state.Usage{FetchedAt: time.Now(), FiveHour: &state.Window{Pct: pct, ResetsAt: time.Now().Add(resets)}}
 }

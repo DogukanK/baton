@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -82,7 +84,7 @@ func TestStoppedDesktopChatsGoOnAfterTheSwitch(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			e := newSwitchEnv(t)
 			buf := e.captureLog()
-			e.a.Store.SaveSettings(state.Settings{AutoContinue: c.autoContinue})
+			e.set(t, "autocontinue", map[bool]string{true: "on", false: "off"}[c.autoContinue])
 			e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: full(100, 10), keyB: c.b})
 			desktopChat(t, "five", "five_hour", "5-hour", own)
 			desktopChat(t, "week", "seven_day", "weekly", week)
@@ -124,7 +126,7 @@ func TestStoppedDesktopChatsGoOnAfterTheSwitch(t *testing.T) {
 // baton died once the restore was done, before the chats were carried over: the next try still does it.
 func TestStoppedDesktopChatsGoOnAfterACrash(t *testing.T) {
 	e := newSwitchEnv(t)
-	e.a.Store.SaveSettings(state.Settings{AutoContinue: true})
+	e.set(t, "autocontinue", "on")
 	desktopChat(t, "week", "seven_day", "weekly", time.Now().Add(50*time.Hour))
 	e.dt.running = false
 	e.pendingB(t)
@@ -143,7 +145,7 @@ func TestStoppedDesktopChatsGoOnAfterACrash(t *testing.T) {
 // A list baton can't read holds nothing back: Desktop still switches, and baton says what didn't work.
 func TestUnreadableContinueListDoesNotStopTheSwitch(t *testing.T) {
 	e := newSwitchEnv(t)
-	e.a.Store.SaveSettings(state.Settings{AutoContinue: true})
+	e.set(t, "autocontinue", "on")
 	desktopChat(t, "week", "seven_day", "weekly", time.Now().Add(50*time.Hour))
 	writeAll(t, map[string]string{filepath.Join(paths.DesktopDir(), continueList): `{"windows":`})
 	e.pendingB(t)
@@ -158,7 +160,7 @@ func TestUnreadableContinueListDoesNotStopTheSwitch(t *testing.T) {
 func TestAStoppedChatGoesOnOnlyOnce(t *testing.T) {
 	e := newSwitchEnv(t)
 	e.setPct(keyA, 10)
-	e.a.Store.SaveSettings(state.Settings{AutoContinue: true})
+	e.set(t, "autocontinue", "on")
 	week := time.Now().Add(50 * time.Hour)
 	to := func(k state.AccountKey, want int) {
 		t.Helper()
@@ -173,7 +175,9 @@ func TestAStoppedChatGoesOnOnlyOnce(t *testing.T) {
 		}
 		desktopLogs(t, desktopStarts, signedIn(k))
 	}
-	e.a.updateState(func(s *state.State) { s.WentOn = map[string]time.Time{"local_old": time.Now().Add(-25 * time.Hour)} })
+	e.a.updateState(func(s *state.State) {
+		s.WentOn = map[string]time.Time{"local_old": time.Now().Add(-8 * 24 * time.Hour)}
+	})
 	desktopChat(t, "week", "seven_day", "weekly", week)
 	terminal := filepath.Join(paths.ClaudeHome(), "sessions", "1.json")
 	writeAll(t, map[string]string{terminal: fmt.Sprintf(`{"pid":%d,"entrypoint":"cli","status":"idle","sessionId":"cli-week"}`, os.Getpid())})
@@ -187,6 +191,49 @@ func TestAStoppedChatGoesOnOnlyOnce(t *testing.T) {
 	to(keyB, 1)
 	if _, ok := e.state(t).WentOn["local_old"]; ok {
 		t.Error("a stop that is too old to count is still remembered")
+	}
+}
+
+// How long ago a limit may have stopped a chat for it to go on is the user's choice.
+func TestChatsGoOnAsFarBackAsSet(t *testing.T) {
+	for _, c := range []struct {
+		catchup string
+		want    []string
+	}{{"1h", nil}, {"default", []string{"today"}}, {"3d", []string{"today", "yesterday"}}} {
+		e := newSwitchEnv(t)
+		e.setPct(keyA, 10)
+		e.set(t, "autocontinue", "on")
+		e.set(t, "catchup", c.catchup)
+		week := time.Now().Add(50 * time.Hour)
+		for id, ago := range map[string]time.Duration{"today": 5 * time.Hour, "yesterday": 30 * time.Hour, "before": 80 * time.Hour} {
+			desktopChat(t, id, "seven_day", "weekly", week)
+			_, end := stopChat(t, "seven_day", "weekly", week, time.Now().Add(-ago))
+			writeAll(t, map[string]string{filepath.Join(paths.ClaudeHome(), "projects", "-app", "cli-"+id+".jsonl"): readFile(t, end)})
+		}
+		e.pendingB(t)
+		if switched, _, err := e.a.TryDesktop(context.Background(), true); !switched || err != nil {
+			t.Fatal(switched, err)
+		}
+		if got := slices.Sorted(maps.Keys(goingOn(t, keyB))); !slices.Equal(got, c.want) {
+			t.Errorf("%s: going on: %v, want %v", c.catchup, got, c.want)
+		}
+		// a longer time set later doesn't bring back what had its turn and was unticked
+		desktopLogs(t, desktopStarts, signedIn(keyB))
+		writeAll(t, map[string]string{filepath.Join(paths.DesktopDir(), continueList): `{"choices":{},"windows":{}}`})
+		e.set(t, "catchup", "1h")
+		for _, k := range []state.AccountKey{keyA, keyB} {
+			if err := e.a.SwitchCode(context.Background(), k); err != nil {
+				t.Fatal(err)
+			}
+			if switched, _, err := e.a.TryDesktop(context.Background(), true); !switched || err != nil {
+				t.Fatal(switched, err)
+			}
+			desktopLogs(t, desktopStarts, signedIn(k))
+			e.set(t, "catchup", "7d")
+		}
+		if got := slices.Sorted(maps.Keys(goingOn(t, keyB))); slices.ContainsFunc(got, func(id string) bool { return slices.Contains(c.want, id) }) {
+			t.Errorf("%s: %v go on again, of which %v had their turn", c.catchup, got, c.want)
+		}
 	}
 }
 
@@ -208,7 +255,7 @@ func TestStoppedChatsStillGoOnAfterTheNextSwitch(t *testing.T) {
 	} {
 		e := newSwitchEnv(t)
 		e.setPct(keyA, 10)
-		e.a.Store.SaveSettings(state.Settings{AutoContinue: true})
+		e.set(t, "autocontinue", "on")
 		desktopChat(t, "week", "seven_day", "weekly", time.Now().Add(50*time.Hour))
 		e.dt.running = !c.closed
 		e.pendingB(t)
@@ -236,7 +283,7 @@ func TestStoppedChatsStillGoOnAfterTheNextSwitch(t *testing.T) {
 func TestStoppedChatsWaitForAClosedDesktop(t *testing.T) {
 	e := newSwitchEnv(t)
 	(&fakeAPI{usage: map[string]int{"at-" + acctA: 10, "at-B": 10}}).serve(t, e)
-	e.a.Store.SaveSettings(state.Settings{AutoContinue: true})
+	e.set(t, "autocontinue", "on")
 	desktopChat(t, "week", "seven_day", "weekly", time.Now().Add(50*time.Hour))
 	e.dt.running = false
 	e.pendingB(t)
@@ -290,7 +337,7 @@ func TestChatsOfAnEarlierSwitchDoNotWait(t *testing.T) {
 	e := newSwitchEnv(t)
 	(&fakeAPI{usage: map[string]int{"at-" + acctA: 10, "at-B": 10}}).serve(t, e)
 	e.setPct(keyA, 10)
-	e.a.Store.SaveSettings(state.Settings{AutoContinue: true})
+	e.set(t, "autocontinue", "on")
 	desktopChat(t, "week", "seven_day", "weekly", time.Now().Add(50*time.Hour))
 	e.pendingB(t)
 	e.a.TryDesktop(context.Background(), true)

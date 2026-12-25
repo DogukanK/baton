@@ -22,11 +22,7 @@ import (
 )
 
 const (
-	desktopBackoff = 10 * time.Minute
-	// quietFor is how long nothing must have happened before Desktop restarts for an account that isn't full yet.
-	quietFor = 5 * time.Minute
-	// DesktopPostpone is how long the menu's Postpone holds a Desktop switch back.
-	DesktopPostpone   = 30 * time.Minute
+	desktopBackoff    = 10 * time.Minute
 	foreignDesktopMsg = "Desktop is signed in to an account baton doesn't manage. Log in to Claude Code with that account too, then run baton add."
 )
 
@@ -77,7 +73,13 @@ func byUUID(accts []state.Account, uuid string, prefer *state.AccountKey) (state
 // The pre-switch hook can refuse the switch; the post-switch hook runs once it is done, after the store lock is
 // released.
 func (a *App) SwitchCode(ctx context.Context, to state.AccountKey) error {
-	return a.switchCode(ctx, to, nil)
+	return a.switchCode(ctx, to, nil, false)
+}
+
+// SwitchNow is SwitchCode for a user who wants Desktop to go along now, with the forced TryDesktop that follows. It is
+// saved with the switch, because a tick can come in between, and would drop it when Desktop is to be left alone.
+func (a *App) SwitchNow(ctx context.Context, to state.AccountKey) error {
+	return a.switchCode(ctx, to, nil, true)
 }
 
 // autoFrom is where an automatic switch saw Claude Code when it decided to leave.
@@ -86,12 +88,12 @@ type autoFrom struct {
 	lastSwitch time.Time
 }
 
-// errMovedMeanwhile: Claude Code was switched after auto-switch read the state, so its decision is stale.
-var errMovedMeanwhile = errors.New("Claude Code was switched meanwhile")
+// errOvertaken: after auto-switch read the state, the user switched Claude Code or turned auto-switch off.
+var errOvertaken = errors.New("Claude Code was switched meanwhile, or auto-switch turned off")
 
-// switchCode is SwitchCode, or with auto set an automatic switch: that one goes ahead only if Claude Code is still
-// where auto saw it, and its Desktop switch waits for Desktop's account to run out.
-func (a *App) switchCode(ctx context.Context, to state.AccountKey, auto *autoFrom) error {
+// switchCode is SwitchCode, or with auto set an automatic switch: that one goes ahead only if auto-switch is still on and
+// Claude Code where auto saw it, and its Desktop switch waits for Desktop's account to run out. now is for SwitchNow.
+func (a *App) switchCode(ctx context.Context, to state.AccountKey, auto *autoFrom, now bool) error {
 	a.learnLogin(ctx, true)
 	a.settleSpares(ctx, to)
 	unlock, err := a.Store.Lock()
@@ -99,7 +101,7 @@ func (a *App) switchCode(ctx context.Context, to state.AccountKey, auto *autoFro
 		return err
 	}
 	var from *state.AccountKey // set once Claude Code has moved
-	err = a.switchCodeLocked(ctx, to, auto, &from)
+	err = a.switchCodeLocked(ctx, to, auto, now, &from)
 	unlock()
 	if err == nil && from != nil {
 		a.runHook("post-switch", *from, to) // logged; the switch already happened
@@ -107,7 +109,7 @@ func (a *App) switchCode(ctx context.Context, to state.AccountKey, auto *autoFro
 	return err
 }
 
-func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *autoFrom, from **state.AccountKey) error {
+func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *autoFrom, now bool, from **state.AccountKey) error {
 	accts, err := a.Store.Accounts()
 	if err != nil {
 		return err
@@ -128,8 +130,8 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 	if st.ActiveCode == nil {
 		return errNoActiveCode
 	}
-	if auto != nil && (*st.ActiveCode != auto.code || !st.LastSwitch.Equal(auto.lastSwitch)) {
-		return errMovedMeanwhile
+	if auto != nil && (!st.AutoSwitch || *st.ActiveCode != auto.code || !st.LastSwitch.Equal(auto.lastSwitch)) {
+		return errOvertaken
 	}
 	if auto == nil { // an automatic switch leaves this to followLive, which repairs a mismatch once it outlasts a tick
 		if err := a.adoptCodeLogin(&st, accts); err != nil {
@@ -193,6 +195,11 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 		st.NotifiedAllExhausted = false
 	}
 	desktopFollows(&st, accts, target, auto != nil)
+	if now && st.PendingDesktop != nil {
+		if st.WantNow(); st.DesktopDisabled { // it goes when the pause ends: the user is told again then
+			st.NoticeSince = time.Time{}
+		}
+	}
 	return a.Store.SaveState(st)
 }
 
@@ -237,7 +244,7 @@ func desktopFollows(st *state.State, accts []state.Account, target state.Account
 				st.PendingSince = time.Now()
 			}
 			if st.PendingDesktop == nil || *st.PendingDesktop != to { // a new target gets a fresh notice
-				st.PendingManual, st.NoticeSince = false, time.Time{}
+				st.PendingManual, st.PendingAsked, st.NoticeSince, st.NoticeAsks = false, false, time.Time{}, false
 			}
 			st.PendingDesktop, st.PendingReason = &to, ""
 			st.PendingManual = st.PendingManual || !auto
@@ -334,10 +341,29 @@ func (a *App) FollowCodeLogin(ctx context.Context) {
 // desktopLockWait is how long a forced Desktop switch waits for desktop.lock. Tests shorten it.
 var desktopLockWait = 5 * time.Second
 
+// leavesDesktop reports whether the user wants baton to leave Desktop alone.
+func (a *App) leavesDesktop() bool {
+	set, err := a.Store.Settings()
+	return err == nil && set.Desktop == state.DesktopOff
+}
+
+// upToSettings reports whether the settings decide about the pending Desktop switch: not about one the user asked for by
+// name, nor about one that puts back a login.
+func upToSettings(st state.State) bool {
+	return st.PendingDesktop != nil && !st.PendingAsked && !st.DesktopHalfRestored
+}
+
+// ruledOut reports whether the pending Desktop switch may not happen any more: Desktop is to be left alone, or auto-switch
+// is off and the switch is its own.
+func ruledOut(st state.State, set state.Settings) bool {
+	return upToSettings(st) && (set.Desktop == state.DesktopOff || !st.AutoSwitch && !st.PendingManual)
+}
+
 // TryDesktop moves Claude Desktop to the pending account if the restart rule allows it now (force skips the rule,
 // the backoff, the notice, a postpone and the version gate). Desktop's files are only touched while it is quit,
 // and it is never relaunched half-restored. While a doctor check pauses Desktop switching, the reason says so
-// (and forced, so does the error).
+// (and forced, so does the error). A switch that the settings rule out is dropped, unless the user asked for it with force,
+// now or in an earlier try.
 func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason string, err error) {
 	if err := a.checkDesktop(); err != nil {
 		return false, "", err
@@ -360,10 +386,8 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	}
 	if !ok {
 		reason := "another Desktop switch is running"
-		if force && st.PendingDesktop != nil { // that one may give up before the limit: it is the user's own switch now
-			_, err = a.ifPending(*st.PendingDesktop, func(s *state.State) {
-				s.PendingManual, s.PostponedUntil, s.PendingReason = true, time.Time{}, reason
-			})
+		if force && st.PendingDesktop != nil { // that one may give up before the limit
+			_, err = a.askedFor(*st.PendingDesktop, reason)
 		}
 		return false, reason, err
 	}
@@ -374,7 +398,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	if noDesktop() { // whatever was pending, owed or half done went with it
 		err := a.updateState(func(s *state.State) {
 			s.ClearPending()
-			s.RelaunchDesktop, s.DesktopHalfRestored = false, false
+			s.RelaunchDesktop, s.QuitUnfinished, s.DesktopHalfRestored = false, false, false
 		})
 		if force {
 			reason = "Claude Desktop has no data on this Mac"
@@ -383,6 +407,25 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	}
 	if st, err = a.checkHalfRestored(st); err != nil {
 		return false, "", err
+	}
+	if st, err = a.checkQuit(st); err != nil {
+		return false, "", err
+	}
+	if !force && upToSettings(st) {
+		set, err := a.Store.Settings()
+		if err != nil { // it may say to leave Desktop alone
+			return false, "", err
+		}
+		if ruledOut(st, set) {
+			if err := a.updateState(func(s *state.State) {
+				if ruledOut(*s, set) { // still
+					s.ClearPending()
+				}
+				st = *s
+			}); err != nil {
+				return false, "", err
+			}
+		}
 	}
 	if st.DesktopDisabled || st.PendingDesktop == nil { // the other switch may have just finished
 		return a.nothingToSwitch(st, force)
@@ -395,6 +438,15 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 			}
 		})
 		return false, reason, errors.Join(err, serr)
+	}
+	if force {
+		still, err := a.askedFor(target, "")
+		if err != nil {
+			return wait("couldn't save baton's state", err)
+		}
+		if !still {
+			return false, changedMeanwhile, nil
+		}
 	}
 	foreign := func(err error) (bool, string, error) {
 		if st.PendingReason != foreignDesktopMsg {
@@ -423,7 +475,9 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 			check = newLoginCheck(target, chats)
 		}
 		err = a.updateState(func(s *state.State) {
-			s.ActiveDesktop, s.DesktopBackoffUntil = &target, time.Time{}
+			if s.ActiveDesktop = &target; !s.QuitUnfinished {
+				s.DesktopBackoffUntil = time.Time{}
+			}
 			if check != nil {
 				s.LoginCheck = check
 			}
@@ -440,7 +494,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 
 	if !force {
 		if why := a.DesktopUntested(); why != "" && !st.DesktopHalfRestored { // a half-restored login itself makes checks warn
-			return wait(why, nil)
+			return wait(why, a.reopen(st)) // it can have updated itself as it quit
 		}
 		// The backoff holds while Desktop is quit too, so a failing step isn't retried every tick. But a Desktop that only
 		// took longer to quit is ready now, and closed until the switch is done.
@@ -452,7 +506,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	if err != nil {
 		return wait("can't tell if Claude Desktop is running", err)
 	}
-	if running && st.RelaunchDesktop { // it didn't quit last time, or was opened since: nothing to reopen
+	if running && st.RelaunchDesktop && !st.QuitUnfinished { // opened since
 		if err := a.updateState(func(s *state.State) { s.RelaunchDesktop = false }); err != nil {
 			return false, "", err
 		}
@@ -467,10 +521,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	signIn := !force && !st.PendingManual && !st.DesktopHalfRestored && !savedDesktop(accts, target)
 	signInMsg := "Desktop needs you to sign in to " + a.displayName(target)
 	if signIn && !running {
-		if st.RelaunchDesktop { // baton had quit it, for a switch to another account
-			return wait(signInMsg, a.relaunchDesktop())
-		}
-		return wait(signInMsg, nil)
+		return wait(signInMsg, a.reopen(st)) // baton can have quit it for a switch to another account
 	}
 	early := false // Desktop's account isn't full yet: nobody waits for this switch
 	if running && !force {
@@ -484,12 +535,23 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		if err != nil {
 			return false, "", err
 		}
-		in := a.restartInputs(st, set, target, !signIn)
+		// Only a yes restarts Desktop then. A question cuts nothing off, so it needn't wait until the user is away.
+		ask := set.Desktop == state.DesktopAsk && !st.PendingAsked && !st.DesktopHalfRestored && !signIn
+		in, room := a.restartInputs(st, set, target, !signIn && !ask)
+		in.DesktopFront = in.DesktopFront && !ask
+		if st.PendingAsked { // they want it now, and heard when it is tried again. Only a chat that asked since gets time
+			in.Notice = min(in.Notice, desktopBackoff)
+		}
 		early = !in.CurrentLimited
 		// Desktop's account got room back, or the quiet moment passed: the next time the user is told again, not held to
-		// an old notice.
-		if early && !(in.NearLimit && in.Quiet) && !st.NoticeSince.IsZero() {
-			if err := a.updateState(func(s *state.State) { s.NoticeSince = time.Time{} }); err != nil {
+		// an old notice. The count keeps that from happening in every short break.
+		if early && !(in.NearLimit && in.Quiet) && (!st.NoticeSince.IsZero() || room && st.EarlyTold > 0) {
+			if err := a.updateState(func(s *state.State) {
+				if s.EarlyTold++; room {
+					s.EarlyTold = 0
+				}
+				s.NoticeSince = time.Time{}
+			}); err != nil {
 				return false, "", err
 			}
 			st.NoticeSince = time.Time{}
@@ -497,10 +559,10 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		noNotice := in
 		noNotice.Notice = 0
 		ok, _ := engine.CanRestartDesktop(noNotice, set)
+		model := "" // the one whose limit Desktop's account is out of, when it isn't the whole account
 		// the user's own switch goes ahead: they asked for that account; and any account beats a half-restored login
 		if ok && !st.PendingManual && !st.DesktopHalfRestored {
 			if us, err := a.Store.Usage(); err == nil {
-				model := "" // the one whose limit Desktop's account is out of, when it isn't the whole account
 				if on := st.ActiveDesktop; on != nil && !engine.Limited(us[*on], in.Now) {
 					model = engine.StillStopped(us[*on], st.PendingSince, in.Now)
 				}
@@ -509,27 +571,32 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 				}
 			}
 		}
-		if ok && (in.Notice > 0 || signIn) {
+		if ok && (in.Notice > 0 || signIn || ask) {
 			// Only the notice is left. It runs from when the user is told, which can be long after Code switched
-			// (Desktop's account may fill up hours later): tell them now if this pending switch hasn't been, or if a chat
-			// has asked them something since.
+			// (Desktop's account may fill up hours later): tell them now if this pending switch hasn't been, if a chat has
+			// asked them something since, or if it was a question and no longer is, or the other way round.
 			now := time.Now()
-			asked := in.AskedAt.After(st.NoticeSince) && !in.AskedAt.After(now)
-			if st.NoticeSince.IsZero() || st.NoticeSince.After(now) || asked { // a new target clears it; ahead: the clock was wrong
+			asked := !ask && in.AskedAt.After(st.NoticeSince) && !in.AskedAt.After(now)
+			if st.NoticeSince.IsZero() || st.NoticeSince.After(now) || st.NoticeAsks != ask || asked { // a new target clears it; ahead: the clock was wrong
 				if err := a.updateState(func(s *state.State) {
 					if s.PendingDesktop != nil && *s.PendingDesktop == target { // a switch elsewhere may have landed
-						s.NoticeSince = now
+						s.NoticeSince, s.NoticeAsks = now, ask
 					}
 				}); err != nil {
 					return false, "", err
 				}
 				at, to := now.Add(in.Notice).Local().Format("15:04"), a.displayName(target)
-				text := fmt.Sprintf("Claude Desktop will switch to %s in about %d minutes, when you're idle.", to, max(1, int(in.Notice.Minutes())))
+				text := "Claude Desktop will switch to " + to + " in about " + state.Words(in.Notice) + ", when you're idle."
 				menu, reason := " Postpone it from the baton menu.", "switching at "+at
+				if signIn || ask {
+					menu = " It's Switch Desktop now in the baton menu."
+				}
 				switch {
 				case signIn:
 					text = "Claude Desktop needs you to sign in to " + to + ", so it stays where it is. Switch it now and sign in there once: from then on baton switches it by itself."
-					menu, reason = " It's Switch Desktop now in the baton menu.", signInMsg
+					reason = signInMsg
+				case ask:
+					text, reason = switchQuestion(to, model, st.PendingManual, in.Waiting), waitingForOK
 				case in.Waiting:
 					text = "A chat in Claude Desktop is waiting for your answer. Answer it by " + at + ", or Desktop switches to " + to + " without it."
 				}
@@ -540,13 +607,16 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 				case n > 1:
 					text += fmt.Sprintf(" %d commands running in it will stop.", n)
 				}
-				if a.NotifyDesktop == nil || !a.NotifyDesktop(text) {
-					a.notify(text + menu)
+				if a.NotifyDesktop == nil || !a.NotifyDesktop(text, a.LaterButton()) {
+					a.tell(text + menu)
 				}
 				return wait(reason, nil)
 			}
-			if signIn {
+			switch {
+			case signIn:
 				return wait(signInMsg, nil)
+			case ask:
+				return wait(waitingForOK, nil)
 			}
 			in.PendingSince = st.NoticeSince
 		}
@@ -556,36 +626,47 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	}
 	if running {
 		if inside, err := a.Desktop.Inside(); err == nil && inside {
-			return a.leaveToDaemon(target, force)
+			return a.leaveToDaemon(target)
 		}
 		// Remembered before quitting: a Desktop that quits after the timeout, or that a failed restore or a crash leaves
 		// quit, is reopened once the switch commits or goes away.
-		still, err := a.ifPending(target, func(s *state.State) { s.RelaunchDesktop = true })
+		postponed := false // while this try looked at the Mac
+		still, err := a.ifPending(target, func(s *state.State) {
+			if postponed = !force && !s.PostponedUntil.Equal(st.PostponedUntil); !postponed {
+				s.RelaunchDesktop = true
+			}
+		})
 		if err != nil {
 			return wait("couldn't save baton's state", err)
 		}
-		if !still {
+		if !still || postponed {
 			return false, changedMeanwhile, nil
 		}
-		a.notify("Switching Claude Desktop to " + a.displayName(target))
+		a.news("Switching Claude Desktop to " + a.displayName(target))
 		if err := a.Desktop.Quit(ctx, !early); err != nil {
 			// back off on any failure, so a daemon poll doesn't re-announce the switch every minute
 			until := time.Now().Add(desktopBackoff)
 			at := until.Local().Format("15:04")
-			again := "at " + at
+			again, waits := "at "+at, false
 			serr := a.updateState(func(s *state.State) {
 				s.DesktopBackoffUntil, s.QuitUnfinished = until, true
-				if s.PendingDesktop != nil && *s.PendingDesktop == target {
-					s.PendingReason = "retrying at " + at
+				if waits = s.PendingDesktop != nil && *s.PendingDesktop == target; waits { // else it was called off meanwhile
+					s.PendingReason, s.EarlyRefused = "retrying at "+at, s.EarlyRefused || early
+					if s.NoticeSince.IsZero() { // what they are told below is their notice
+						s.NoticeSince = time.Now()
+					}
 				}
 				if early && !s.PendingManual {
 					again = "when its account is full"
 				}
 			})
-			a.notify("Claude Desktop didn't quit. The switch goes on once it has, and baton asks it again " + again + ".")
 			if errors.Is(err, desktop.ErrQuitRefused) {
 				err = nil // expected outcome (a dialog is open), not a failure
 			}
+			if !waits && serr == nil {
+				return false, changedMeanwhile, err
+			}
+			a.notify("Claude Desktop didn't quit. The switch goes on once it has, and baton asks it again " + again + ".")
 			return false, "retrying at " + at, errors.Join(err, serr)
 		}
 	}
@@ -774,6 +855,23 @@ func setDesktop(accts []state.Account, uuid string, has bool) {
 	}
 }
 
+// checkQuit drops what baton owes a Desktop that didn't quit in time and still runs when the switch would ask it again: it
+// didn't quit for baton, and if it does later, the user quit it. One that is closed at the first look after that counts as
+// having quit for the switch, since the Mac sleeping is what mostly keeps baton from looking. The caller holds desktop.lock.
+func (a *App) checkQuit(st state.State) (state.State, error) {
+	if !st.QuitUnfinished || ahead(st.DesktopBackoffUntil, time.Now(), desktopBackoff) {
+		return st, nil
+	}
+	if running, err := a.Desktop.Running(); err != nil || !running {
+		return st, nil
+	}
+	err := a.updateState(func(s *state.State) {
+		s.RelaunchDesktop, s.QuitUnfinished = false, false
+		st = *s
+	})
+	return st, err
+}
+
 // quitLate reports whether Desktop, which didn't quit in time when a switch asked it to, has quit since.
 func (a *App) quitLate(st state.State) bool {
 	if !st.QuitUnfinished {
@@ -783,14 +881,18 @@ func (a *App) quitLate(st state.State) bool {
 	return err == nil && !running
 }
 
+// reopen opens a Desktop that baton quit for a switch which doesn't go on now, but not before it has quit.
+func (a *App) reopen(st state.State) error {
+	if !st.RelaunchDesktop || st.DesktopHalfRestored || st.QuitUnfinished && !a.quitLate(st) {
+		return nil
+	}
+	return a.relaunchDesktop()
+}
+
 // leaveToDaemon answers TryDesktop when Desktop would have to quit, but started this baton itself (`baton switch` in a
 // Code tab): that would end this process too, halfway through the switch. The daemon does it, once the session is done.
-func (a *App) leaveToDaemon(target state.AccountKey, force bool) (bool, string, error) {
-	still, err := a.ifPending(target, func(s *state.State) {
-		if force { // the user wants it now, so the daemon mustn't wait for a limit
-			s.PendingManual, s.PostponedUntil = true, time.Time{}
-		}
-	})
+func (a *App) leaveToDaemon(target state.AccountKey) (bool, string, error) {
+	still, err := a.ifPending(target, func(*state.State) {})
 	if err == nil && !still {
 		return false, changedMeanwhile, nil
 	}
@@ -805,6 +907,25 @@ func (a *App) leaveToDaemon(target state.AccountKey, force bool) (bool, string, 
 // tick goes by what is pending then.
 const changedMeanwhile = "the switch was changed meanwhile"
 
+// waitingForOK is TryDesktop's reason while the user hasn't said yes to a restart, with the desktop setting on ask.
+const waitingForOK = "waiting for your OK"
+
+// switchQuestion asks for that yes. manual: it is about the user's own switch, else about Desktop's account, which is
+// full, or only at model's limit. waiting: a chat has asked the user something, and a restart loses the question.
+func switchQuestion(to, model string, manual, waiting bool) string {
+	text := "Claude Desktop's account is full. Switch Desktop to " + to + "?"
+	switch {
+	case manual:
+		text = "Switch Claude Desktop to " + to + " too?"
+	case model != "":
+		text = "Claude Desktop's account is at its " + model + " limit. Switch Desktop to " + to + "?"
+	}
+	if waiting {
+		text += " A chat in it is waiting for your answer: answer it first."
+	}
+	return text
+}
+
 // ifPending is updateState, but changes nothing and returns false when the pending Desktop switch no longer goes to
 // target: the user can switch elsewhere while Desktop quits or its login is being saved, and may have removed target.
 func (a *App) ifPending(target state.AccountKey, f func(s *state.State)) (still bool, err error) {
@@ -816,6 +937,15 @@ func (a *App) ifPending(target state.AccountKey, f func(s *state.State)) (still 
 	return still, err
 }
 
+// askedFor records that the user wants the pending switch to target now, for the tries after this one. reason is why this
+// try can't make it, if that is known already.
+func (a *App) askedFor(target state.AccountKey, reason string) (still bool, err error) {
+	return a.ifPending(target, func(s *state.State) {
+		s.WantNow()
+		s.PendingReason = reason
+	})
+}
+
 // shareSessions merges the Code tab sessions of every saved account. Desktop must be quit.
 func (a *App) shareSessions(accts []state.Account) error {
 	keys := make([]state.AccountKey, len(accts))
@@ -824,7 +954,8 @@ func (a *App) shareSessions(accts []state.Account) error {
 	}
 	m, err := sessions.Share(paths.DesktopDir(), paths.Home(), keys)
 	if m.Removed > 0 {
-		a.logf("%d chats deleted on one account are gone from the others too (copies in backups for 30 days)", m.Removed)
+		set, _ := a.Store.Settings()
+		a.logf("%d chats deleted on one account are gone from the others too (copies in backups for %s)", m.Removed, state.Words(set.KeepCopies))
 	}
 	if m.PutBack > 0 {
 		a.logf("%d chats were missing from one account's Code tab list at once: put them back", m.PutBack)
@@ -832,10 +963,7 @@ func (a *App) shareSessions(accts []state.Account) error {
 	return err
 }
 
-const (
-	goOnSpan  = 24 * time.Hour // how long ago a limit may have stopped a chat for goOn to pick it up
-	goOnAgain = 5 * time.Hour  // see keepGoingOn
-)
+const goOnAgain = 5 * time.Hour // see keepGoingOn
 
 // goOn makes Desktop go on by itself, once it runs again, with the Code tab chats that a usage limit stopped before it
 // moved to another account. With auto-continue that is at once, and every chat the new account has room for, but only
@@ -860,7 +988,7 @@ func (a *App) goOn(from *state.AccountKey, to state.AccountKey, only map[string]
 	var also []sessions.StoppedChat
 	if set.AutoContinue && engine.HasRoom(us[to], "", now) {
 		at = now
-		also, err = sessions.Stopped(paths.DesktopDir(), paths.ClaudeHome(), to, now.Add(-goOnSpan))
+		also, err = sessions.Stopped(paths.DesktopDir(), paths.ClaudeHome(), to, now.Add(-set.CatchUp))
 		also = slices.DeleteFunc(also, func(c sessions.StoppedChat) bool {
 			skip := st.WentOn[c.ID].Equal(c.Limit.At)
 			if only != nil {
@@ -900,7 +1028,7 @@ func hadTurn(s *state.State) {
 	if s.WentOn == nil {
 		s.WentOn = map[string]time.Time{}
 	}
-	maps.DeleteFunc(s.WentOn, func(_ string, at time.Time) bool { return time.Since(at) >= goOnSpan })
+	maps.DeleteFunc(s.WentOn, func(_ string, at time.Time) bool { return time.Since(at) >= state.MaxCatchUp })
 	maps.Copy(s.WentOn, c.Chats)
 }
 
@@ -943,14 +1071,11 @@ func (a *App) keepGoingOn() error {
 }
 
 // nothingToSwitch answers TryDesktop when nothing is pending or Desktop switching is paused. A Desktop baton quit
-// for a switch that has gone away since is relaunched, but never on a half-restored login. Before taking
-// desktop.lock, TryDesktop calls it only when there is nothing to relaunch or repair.
+// for a switch that has gone away since is relaunched, but never on a half-restored login, and not before it has quit.
+// Before taking desktop.lock, TryDesktop calls it only when there is nothing to relaunch or repair.
 func (a *App) nothingToSwitch(st state.State, force bool) (bool, string, error) {
-	var err error
-	if st.RelaunchDesktop && !st.DesktopHalfRestored {
-		err = a.relaunchDesktop()
-	}
-	if !st.DesktopDisabled {
+	err := a.reopen(st)
+	if !st.DesktopDisabled || !force && a.leavesDesktop() { // left alone anyway: a pause changes nothing
 		return false, "", err
 	}
 	if force { // asked for by name: an error, not just a reason
@@ -998,7 +1123,11 @@ func (a *App) relaunchDesktop() error {
 			return err
 		}
 	}
-	return a.updateState(func(s *state.State) { s.RelaunchDesktop = false })
+	return a.updateState(func(s *state.State) {
+		if s.RelaunchDesktop = false; s.QuitUnfinished { // it has quit after all: the next switch needn't wait
+			s.QuitUnfinished, s.DesktopBackoffUntil = false, time.Time{}
+		}
+	})
 }
 
 // backupUnsaved copies Desktop's login aside when it is about to be replaced without a snapshot but still has
@@ -1014,14 +1143,11 @@ func (a *App) backupUnsaved(saved bool, uuid string) error {
 	return desktop.BackupLogin(filepath.Join(paths.Home(), "backups", ts+unsavedTag+uuid))
 }
 
-const (
-	unsavedTag = "-unsaved-"
-	backupKeep = 30 * 24 * time.Hour
-)
+const unsavedTag = "-unsaved-"
 
-// pruneBackups removes the logins backupUnsaved and the chat records sessions.Share put aside more than 30 days before
+// pruneBackups removes the logins backupUnsaved and the chat records sessions.Share put aside longer than keep before
 // now, going by the time in their names. The first-run backup stays.
-func pruneBackups(now time.Time) error {
+func pruneBackups(now time.Time, keep time.Duration) error {
 	dir := filepath.Join(paths.Home(), "backups")
 	ents, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -1036,7 +1162,7 @@ func pruneBackups(now time.Time) error {
 		if !ok {
 			ts, ok = strings.CutSuffix(e.Name(), sessions.RemovedTag)
 		}
-		if t, err := time.Parse(time.RFC3339, ts); ok && err == nil && now.Sub(t) > backupKeep {
+		if t, err := time.Parse(time.RFC3339, ts); ok && err == nil && now.Sub(t) > keep {
 			errs = append(errs, os.RemoveAll(filepath.Join(dir, e.Name())))
 		}
 	}
@@ -1061,7 +1187,7 @@ func (a *App) commitDesktop(target state.AccountKey, savedUUID string, works boo
 		}
 	}
 	a.logf("switched Claude Desktop to %s", target.AccountUUID)
-	st.ActiveDesktop, st.DesktopBackoffUntil, st.DesktopHalfRestored = &target, time.Time{}, false
+	st.ActiveDesktop, st.DesktopBackoffUntil, st.QuitUnfinished, st.DesktopHalfRestored = &target, time.Time{}, false, false
 	st.LoginCheck = newLoginCheck(target, chats)
 	if st.PendingDesktop != nil && *st.PendingDesktop == target {
 		st.ClearPending()
@@ -1069,15 +1195,33 @@ func (a *App) commitDesktop(target state.AccountKey, savedUUID string, works boo
 	return a.Store.SaveState(st)
 }
 
-// PostponeDesktop holds the pending Desktop switch back for d. "Switch Desktop now" still goes through.
-func (a *App) PostponeDesktop(d time.Duration) error {
+// LaterButton is the title of the button that postpones a Desktop switch, like "Wait 30 Minutes".
+func (a *App) LaterButton() string {
+	set, _ := a.Store.Settings() // unreadable: the default
+	title := "Wait"
+	for _, w := range strings.Fields(state.Words(set.Postpone)) {
+		title += " " + strings.ToUpper(w[:1]) + w[1:]
+	}
+	return title
+}
+
+// PostponeDesktop holds the pending Desktop switch back for as long as the postpone setting says; after that the user is
+// told again. "Switch Desktop now" still goes through.
+func (a *App) PostponeDesktop() error {
+	set, err := a.Store.Settings()
+	if err != nil {
+		return err
+	}
 	none := false
-	err := a.updateState(func(s *state.State) {
+	err = a.updateState(func(s *state.State) {
 		if s.PendingDesktop == nil {
 			none = true
 			return
 		}
-		s.PostponedUntil = time.Now().Add(d)
+		s.PostponedUntil, s.NoticeSince = time.Now().Add(set.Postpone), time.Time{}
+		if set.Desktop == state.DesktopAsk { // a yes they gave is over: they are asked again
+			s.PendingAsked = false
+		}
 		s.PendingReason = "postponed until " + s.PostponedUntil.Local().Format("15:04")
 	})
 	if err == nil && none {
@@ -1112,8 +1256,8 @@ func holdUntested(v string, checks []doctor.Check) string {
 }
 
 // restartInputs gathers the restart rule's inputs for a switch to target; anything unreadable counts against restarting.
-// early allows one before Desktop's account is full.
-func (a *App) restartInputs(st state.State, set state.Settings, target state.AccountKey, early bool) engine.RestartInputs {
+// early allows one before Desktop's account is full. room: that account is under the switch point.
+func (a *App) restartInputs(st state.State, set state.Settings, target state.AccountKey, early bool) (in engine.RestartInputs, room bool) {
 	idle := a.idle
 	if idle == nil {
 		idle = engine.InputIdle
@@ -1129,7 +1273,7 @@ func (a *App) restartInputs(st state.State, set state.Settings, target state.Acc
 	inFront, ferr := front()
 	live, err := sessions.Live(paths.ClaudeHome(), sessions.PidAlive)
 	tab := sessions.CodeTabOf(live)
-	in := engine.RestartInputs{
+	in = engine.RestartInputs{
 		DesktopFront:   inFront || ferr != nil,
 		SessionBusy:    err != nil || tab.Busy,
 		InputIdle:      d,
@@ -1137,12 +1281,12 @@ func (a *App) restartInputs(st state.State, set state.Settings, target state.Acc
 		Now:            time.Now(),
 		PendingSince:   st.PendingSince,
 		PostponedUntil: st.PostponedUntil,
-		Notice:         a.notice,
+		Notice:         set.DesktopNotice,
 		Waiting:        tab.Waiting,
 		AskedAt:        tab.Asked,
 	}
-	if in.Waiting && in.Notice > 0 {
-		in.Notice = engine.WaitingNotice
+	if in.Waiting {
+		in.Notice = max(in.Notice, set.ChatNotice)
 	}
 	// The user asked for it, or Desktop's login is half-restored and so on no account: no need to wait for a limit.
 	if st.ActiveDesktop != nil && !st.PendingManual && !st.DesktopHalfRestored {
@@ -1150,32 +1294,34 @@ func (a *App) restartInputs(st state.State, set state.Settings, target state.Acc
 		us, err := a.Store.Usage()
 		u := us[*st.ActiveDesktop]
 		in.CurrentLimited = err == nil && (engine.Limited(u, in.Now) || engine.StillStopped(u, st.PendingSince, in.Now) != "")
-		full := 100.0
+		room = err == nil && !engine.Exhausted(u, set, in.Now)
+		full := engine.RealLimit
 		// Before that it may go too, if nobody notices. Once it wouldn't quit for that, it isn't asked again.
-		if early && !in.CurrentLimited && st.AutoSwitch && !st.QuitUnfinished && engine.LeavesEarly(u, us[target], set, in.Now) {
-			in.NearLimit, full = true, set.ThresholdPct
-			in.Quiet = a.quiet(tab, d, in.Now)
+		if early && set.Quiet > 0 && !in.CurrentLimited && st.AutoSwitch && !st.EarlyRefused && engine.LeavesEarly(u, us[target], set, in.Now) {
+			in.NearLimit, full = true, engine.SwitchPoint(set)
+			long := set.Quiet << min(st.EarlyTold, 10) // twice as long after each notice that the user came back to
+			in.Quiet = a.quiet(tab, min(d, in.Now.Sub(tab.Changed)) >= long)
 		}
-		in.BackAt = engine.BackSoon(u, full, in.Now)
+		in.BackAt = engine.BackSoon(u, full, set.StayWithin, in.Now)
 	}
-	if !ahead(in.PostponedUntil, in.Now, DesktopPostpone) {
+	if !ahead(in.PostponedUntil, in.Now, state.MaxPostpone) {
 		in.PostponedUntil = time.Time{}
 	}
-	return in
+	return in, room
 }
 
-// quiet reports whether a restart of Desktop would disturb nothing and nobody: the user has been away from the Mac for a
-// while, the Code tab's chats have been done for as long, and no command runs in it.
-func (a *App) quiet(tab sessions.CodeTab, idle time.Duration, now time.Time) bool {
-	if idle < quietFor || now.Sub(tab.Changed) < quietFor || tab.Busy || tab.Waiting || tab.Running {
+// quiet reports whether a restart of Desktop would disturb nothing and nobody: long says that the user has been away from
+// the Mac for a while and the Code tab's chats have been done for as long; besides, no command may run in it.
+func (a *App) quiet(tab sessions.CodeTab, long bool) bool {
+	if !long || tab.Busy || tab.Waiting || tab.Running {
 		return false
 	}
 	n, err := a.Desktop.Commands()
 	return err == nil && n == 0
 }
 
-// BestTarget picks where a manual `baton switch --best` goes: the lowest usage below the threshold,
-// ignoring auto-switch's hysteresis and cooldown.
+// BestTarget picks where `baton switch` goes when the user names no account: the one with the most room, whatever
+// auto-switch's margin and pause.
 func (a *App) BestTarget() (state.AccountKey, error) {
 	st, err := a.Store.State()
 	if err != nil {
@@ -1196,9 +1342,10 @@ func (a *App) BestTarget() (state.AccountKey, error) {
 	if err != nil {
 		return state.AccountKey{}, err
 	}
-	k, ok := engine.Best(accts, usage, *st.ActiveCode, set.ThresholdPct, time.Now())
-	if !ok {
-		return state.AccountKey{}, errNoCandidate
+	for _, limit := range engine.WithRoom(set) {
+		if k, ok := engine.Best(accts, usage, *st.ActiveCode, limit, time.Now()); ok {
+			return k, nil
+		}
 	}
-	return k, nil
+	return state.AccountKey{}, errNoCandidate
 }
