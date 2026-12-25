@@ -55,8 +55,8 @@ func (a *App) news(text string) {
 	}
 }
 
-// tell shows text every time: for the result of something the user just did, which must not be swallowed by
-// notify's dedup when they do it twice.
+// tell shows text every time: for a switch or a restart to come, and for the result of something the user just did. A
+// second one must not be swallowed by notify's dedup.
 func (a *App) tell(text string) {
 	if a.Notify != nil {
 		a.Notify(text)

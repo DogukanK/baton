@@ -66,6 +66,30 @@ func TestImportantNotificationsOnly(t *testing.T) {
 	}
 }
 
+// Who goes back to the full account by hand and is moved off it again hears of that too, however soon.
+func TestEverySwitchIsTold(t *testing.T) {
+	for _, mode := range []string{"all", "important"} {
+		e := newSwitchEnv(t)
+		e.autoSwitch(t)
+		e.setPct(keyA, 100)
+		e.setPct(keyB, 10)
+		e.set(t, "notifications", mode)
+		e.set(t, "cooldown", "off")
+		for range 2 {
+			if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+				t.Fatal(err)
+			}
+			e.notes = nil
+			if err := e.a.autoSwitch(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if len(e.notes) == 0 || !strings.HasPrefix(e.notes[0], "Switched Claude Code from work to home.") {
+				t.Fatalf("%s: notes %q", mode, e.notes)
+			}
+		}
+	}
+}
+
 func TestImportantNotificationsAboutUpdates(t *testing.T) {
 	for mode, want := range map[string]int{"all": 1, "important": 0} {
 		e := newUpdateEnv(t)

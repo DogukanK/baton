@@ -311,7 +311,7 @@ func TestSwitchNowIsNotHeldBackByALongNotice(t *testing.T) {
 		}
 		e.a.updateState(func(s *state.State) { s.NoticeSince = s.NoticeSince.Add(-desktopBackoff) })
 		e.endBackoff()
-		e.dt.quitErr, e.notes, e.a.notified = nil, nil, nil
+		e.dt.quitErr, e.notes = nil, nil
 		e.chat(t, "2", "waiting", 5*time.Minute) // it has asked something since, and that would be lost
 		e.wantTry(t, "switching at "+time.Now().Add(desktopBackoff).Format("15:04"))
 		if len(e.notes) != 1 || !strings.HasPrefix(e.notes[0], "A chat in Claude Desktop is waiting for your answer.") {
@@ -357,7 +357,6 @@ func TestDesktopAsksFirst(t *testing.T) {
 	}
 	e.chat(t, "1", "idle", time.Minute)
 	for range 3 {
-		e.a.notified = nil
 		e.wantTry(t, "waiting for your OK")
 		e.a.updateState(func(s *state.State) { s.NoticeSince = s.NoticeSince.Add(-time.Hour) })
 		e.chat(t, "1", "waiting", 0) // a chat that asks something later is no reason to ask again
@@ -381,7 +380,6 @@ func TestNoticeFollowsTheDesktopSetting(t *testing.T) {
 	e.autoPendingB(t)
 	e.notes = nil
 	hourLater := func() {
-		e.a.notified = nil
 		e.a.updateState(func(s *state.State) { s.NoticeSince = s.NoticeSince.Add(-time.Hour) })
 	}
 	e.wantTry(t, "waiting for your OK")
@@ -551,7 +549,6 @@ func TestShortBreaksDontBringTheNoticeAgainAndAgain(t *testing.T) {
 	away := func(minutes int, want string, notes int) {
 		t.Helper()
 		e.a.idle = func() (time.Duration, error) { return time.Duration(minutes) * time.Minute, nil }
-		e.a.notified = nil
 		for range 2 {
 			if e.wantTry(t, want); len(e.notes) != notes {
 				t.Fatalf("%d minutes: notes %q, want %d", minutes, e.notes, notes)

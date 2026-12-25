@@ -1314,7 +1314,7 @@ func TestDesktopNoticeAgainAfterAReset(t *testing.T) {
 	try("you're active")
 	e.a.idle = func() (time.Duration, error) { return time.Hour, nil }
 	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 100}}})
-	e.notes, e.a.notified = nil, nil
+	e.notes = nil
 	try("switching at ")
 	if len(e.notes) != 1 || !strings.Contains(e.notes[0], "in about 2 minutes") {
 		t.Fatalf("notes = %q", e.notes)
@@ -1351,7 +1351,6 @@ func TestDesktopDoesNotWaitForeverForAnAnswer(t *testing.T) {
 		waits := func(want int) { // want: how many notices the user has had by now
 			t.Helper()
 			had := len(e.notes)
-			e.a.notified = nil
 			switched, reason, err := e.a.TryDesktop(context.Background(), false)
 			at := e.state(t).NoticeSince.Add(10 * time.Minute).Local().Format("15:04")
 			if switched || err != nil || reason != "switching at "+at || len(e.notes) != want {
@@ -1463,7 +1462,6 @@ func TestQuietMomentPasses(t *testing.T) {
 	e.nearLimit(t)
 	try := func(want string, notices int) {
 		t.Helper()
-		e.a.notified = nil
 		if switched, reason, err := e.a.TryDesktop(context.Background(), false); switched || err != nil || !strings.HasPrefix(reason, want) || len(e.notes) != notices {
 			t.Fatalf("%v %q %v, want %q; notes %q", switched, reason, err, want, e.notes)
 		}

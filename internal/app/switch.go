@@ -606,7 +606,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 					text += fmt.Sprintf(" %d commands running in it will stop.", n)
 				}
 				if a.NotifyDesktop == nil || !a.NotifyDesktop(text, a.LaterButton()) {
-					a.notify(text + menu)
+					a.tell(text + menu)
 				}
 				return wait(reason, nil)
 			}

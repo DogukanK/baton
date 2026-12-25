@@ -1000,14 +1000,14 @@ func (a *App) autoSwitch(ctx context.Context) error {
 			errs = append(errs, errors.New("auto-switch: "+logText(err))) // the tick's error goes to baton.log
 			break
 		}
-		goesOn, tell := "goes on when you send it a message", a.news
+		goesOn, needed := "goes on when you send it a message", engine.Stopped(us[from], now)
 		if wakes {
-			goesOn = "goes on by itself"
-		} else if engine.Stopped(us[from], now) { // it waits for the user
-			tell = a.notify
+			goesOn, needed = "goes on by itself", false
 		}
-		tell(fmt.Sprintf("Switched Claude Code from %s to %s. A session stopped by the limit %s.",
-			a.displayName(from), a.displayName(d.Target), goesOn))
+		if needed || set.Notifications != state.NotifyImportant {
+			a.tell(fmt.Sprintf("Switched Claude Code from %s to %s. A session stopped by the limit %s.",
+				a.displayName(from), a.displayName(d.Target), goesOn))
+		}
 	case d.NotifyAllExhausted:
 		a.logf("all accounts are near their limit")
 		msg := "All accounts are near their limit. Staying on " + a.displayName(*st.ActiveCode) + "."
