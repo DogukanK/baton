@@ -184,13 +184,26 @@ type SettingsTab struct {
 type SettingsRow struct {
 	Name        string // the setting, or one of the actions below
 	Label, Help string
-	Kind        string         // RowSwitch, RowChoice, RowButton or RowText
+	Kind        string         // RowSwitch, RowChoice, RowButton, RowMenu or RowText
 	On          bool           // RowSwitch
 	Value       string         // RowChoice: which of Choices it is on
 	Choices     []state.Choice // RowChoice
 	Type        string         // RowChoice: what to say when the user wants to type a value; "": they can't
-	Button      string         // RowButton: its title
+	Button      string         // RowButton, RowMenu: its title
+	Items       []RowItem      // RowMenu
 	Confirm     string         // RowButton: what to ask first
+}
+
+// RowItem is something to do in the menu of a RowMenu. One without a Label is a line.
+type RowItem struct {
+	Name   string // see CutAccountAct
+	Label  string
+	Off    bool   // it can't be done now
+	Ask    string // what to ask first, with Help below it and Button to go on; "": nothing
+	Help   string
+	Button string
+	Type   bool // the answer is a text, and Value the one to begin with
+	Value  string
 }
 
 // The kinds of SettingsRow.
@@ -198,6 +211,7 @@ const (
 	RowSwitch = "switch"
 	RowChoice = "choice"
 	RowButton = "button"
+	RowMenu   = "menu"
 	RowText   = "text"
 )
 
@@ -211,10 +225,11 @@ const (
 	ActReset        = "reset settings"
 )
 
-const generalTab, troubleTab = "General", "Troubleshooting"
+const generalTab, accountsTab, troubleTab = "General", "Accounts", "Troubleshooting"
 
 var tabIcons = map[string]string{
 	generalTab:           "gearshape",
+	accountsTab:          "person.2",
 	"Switching":          "arrow.left.arrow.right",
 	"Claude Desktop":     "macwindow",
 	"Notifications":      "bell",
@@ -234,12 +249,8 @@ func (a *App) SettingsTabs(rows []Row, c state.Config, st state.State, mistake e
 		}
 		tabs[i].Rows = append(tabs[i].Rows, rows...)
 	}
-	names := make([]string, len(rows))
-	for i, r := range rows {
-		names[i] = RowName(r)
-	}
-	accounts := SettingsRow{Name: ActAdd, Label: "Accounts", Kind: RowButton, Button: "Add",
-		Help: cmp.Or(strings.Join(names, ", "), "None yet") + ". Add saves the account Claude Code is logged in to."}
+	accounts := append(accountRows(rows, st, a.clock()), SettingsRow{Name: ActAdd, Label: "Add an account", Kind: RowButton, Button: "Add",
+		Help: "Saves the account Claude Code is logged in to now."})
 	reset := SettingsRow{Name: ActReset, Label: "Reset all settings", Help: "Your accounts stay as they are.", Kind: RowButton, Button: "Reset…",
 		Confirm: "Put every setting back to its default?"}
 	doctor := SettingsRow{Name: ActDoctor, Label: "Doctor", Help: "Checks in Terminal whether everything baton needs is in order.", Kind: RowButton, Button: "Run Doctor"}
@@ -249,14 +260,16 @@ func (a *App) SettingsTabs(rows []Row, c state.Config, st state.State, mistake e
 			SettingsRow{Label: "baton can't read your settings", Kind: RowText,
 				Help: "It does nothing by itself until this is fixed: " + strings.TrimPrefix(mistake.Error(), "settings.json: ") + "."},
 			SettingsRow{Name: ActOpenSettings, Label: "Fix it yourself", Help: "The file is ~/.baton/settings.json.", Kind: RowButton, Button: "Open File"},
-			reset, accounts)
+			reset)
+		add(accountsTab, accounts...)
 		add(troubleTab, doctor, log)
 		return tabs
 	}
+	add(generalTab)
+	add(accountsTab, accounts...)
 	for _, x := range state.AllSettings {
 		add(cmp.Or(x.Group, generalTab), settingRow(x, c))
 	}
-	add(generalTab, accounts)
 	add("Updates", SettingsRow{Name: ActCheckUpdate, Label: "Look for a new version", Help: lastCheck(st, a.clock()) + ".", Kind: RowButton, Button: "Check Now"})
 	add(troubleTab, doctor, log, reset)
 	return tabs
@@ -277,18 +290,6 @@ func settingRow(x state.Setting, c state.Config) SettingsRow {
 		row.Type = "Type " + x.Takes() + "."
 	}
 	return row
-}
-
-// CheckSetting tells people what is wrong with value for the setting called name, or "".
-func CheckSetting(name, value string) string {
-	x, err := FindSetting(name)
-	if err == nil {
-		err = x.Set(new(state.Config), value)
-	}
-	if err != nil {
-		return err.Error()
-	}
-	return ""
 }
 
 // OpenSettingsFile opens settings.json in the user's text editor.

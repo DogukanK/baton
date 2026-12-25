@@ -105,25 +105,9 @@ func (a *App) Add(ctx context.Context) (state.Account, error) {
 		return state.Account{}, err
 	}
 
-	idx, maxSlot := -1, 0
-	for i, x := range accts {
-		maxSlot = max(maxSlot, x.Slot)
-		if x.Key == live.Key {
-			idx = i
-		}
-	}
-	if idx < 0 {
-		// Desktop's login is per account: another organization has the same one, working or not.
-		others := slices.DeleteFunc(slices.Clone(accts), func(x state.Account) bool { return x.Key.AccountUUID != uuid })
-		has := slices.ContainsFunc(others, func(x state.Account) bool { return x.HasDesktop }) || len(others) == 0 && desktop.HasSnapshot(uuid)
-		accts = append(accts, state.Account{Slot: maxSlot + 1, Key: live.Key, HasDesktop: has})
-		idx = len(accts) - 1
-	}
-	acct := &accts[idx]
-	acct.Email, acct.OrgName, acct.OAuthAccount = email, orgName, live.OAuthAccount
-	acct.HasCode = true
-	acct.Unhealthy, acct.RefreshFailures = false, 0 // the profile request just showed the login works
-	if captured && !st.DesktopSignedOut(uuid) {     // a snapshot alone may hold a login that stopped working
+	accts, acct := withLogin(accts, live) // the profile request just showed that it works
+	acct.Email, acct.OrgName = email, orgName
+	if captured && !st.DesktopSignedOut(uuid) { // a snapshot alone may hold a login that stopped working
 		setDesktop(accts, uuid, true)
 	}
 	if err := a.Store.SaveAccounts(accts); err != nil {
@@ -341,27 +325,36 @@ func FormatRow(r Row, now time.Time) string {
 	}
 	parts = append(parts, email)
 	line := strings.Join(parts, "  ")
-	if ws := windowLabels(r.Usage, func(name string, w *state.Window) string {
+	if ws := usageLabel(r, now); ws != "" {
+		line += "  " + ws
+	}
+	if fs := flags(r); len(fs) > 0 {
+		line += "  " + strings.Join(fs, " · ")
+	}
+	return line
+}
+
+// usageLabel is r's usage with the time until each reset: `5h 2% (4h 45m) · 7d 2% (6d 18h)`.
+func usageLabel(r Row, now time.Time) string {
+	return windowLabels(r.Usage, func(name string, w *state.Window) string {
 		if !w.ResetsAt.After(now) { // unknown or already passed: no countdown to show
 			return name + " " + pctLabel(w.Pct)
 		}
 		return fmt.Sprintf("%s %s (%s)", name, pctLabel(w.Pct), countdown(w.ResetsAt.Sub(now)))
-	}); ws != "" {
-		line += "  " + ws
-	}
-	var flags []string
+	})
+}
+
+// flags are what else there is to know about r.
+func flags(r Row) (fs []string) {
 	if r.Disabled {
-		flags = append(flags, "auto-switch off")
+		fs = append(fs, "auto-switch off")
 	}
 	if r.Unhealthy {
-		flags = append(flags, "needs sign-in")
+		fs = append(fs, "needs sign-in")
 	} else if r.Stale != "" {
-		flags = append(flags, r.Stale)
+		fs = append(fs, r.Stale)
 	}
-	if len(flags) > 0 {
-		line += "  " + strings.Join(flags, " · ")
-	}
-	return line
+	return fs
 }
 
 // windowLabels renders u's 5h and 7d windows, and those of models in use, with f, joined by " · "; f returning ""
@@ -423,15 +416,20 @@ func countdown(d time.Duration) string {
 
 // Remove forgets an account's saved logins. The active account is refused.
 func (a *App) Remove(query string) error {
+	acct, err := a.Store.Find(query)
+	if err != nil {
+		return err
+	}
+	return a.RemoveKey(acct.Key)
+}
+
+// RemoveKey is Remove by account key.
+func (a *App) RemoveKey(k state.AccountKey) error {
 	unlock, err := a.Store.Lock()
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	acct, err := a.Store.Find(query)
-	if err != nil {
-		return err
-	}
 	st, err := a.Store.State()
 	if err != nil {
 		return err
@@ -440,6 +438,11 @@ func (a *App) Remove(query string) error {
 	if err != nil {
 		return err
 	}
+	i := slices.IndexFunc(accts, func(x state.Account) bool { return x.Key == k })
+	if i < 0 {
+		return errNotSaved
+	}
+	acct := accts[i]
 	if (st.ActiveCode != nil && *st.ActiveCode == acct.Key) || (st.ActiveDesktop != nil && *st.ActiveDesktop == acct.Key) {
 		if len(accts) == 1 {
 			return fmt.Errorf("%s is your only account. To stop using baton, run baton uninstall --purge.", acct.Email)
@@ -494,7 +497,7 @@ func (a *App) update(k state.AccountKey, f func(x *state.Account, all []state.Ac
 	}
 	i := slices.IndexFunc(accts, func(x state.Account) bool { return x.Key == k })
 	if i < 0 {
-		return errors.New("that account isn't saved in baton anymore.")
+		return errNotSaved
 	}
 	if err := f(&accts[i], accts); err != nil {
 		return err
@@ -524,15 +527,8 @@ func (a *App) SetAlias(query, alias string) error {
 func (a *App) SetAliasKey(k state.AccountKey, alias string) error {
 	alias = strings.TrimSpace(alias)
 	return a.update(k, func(x *state.Account, all []state.Account) error {
-		if _, err := strconv.Atoi(alias); err == nil {
-			return errors.New("an alias can't be a number, it would clash with slot numbers")
-		}
-		for _, o := range all {
-			// "<email> #<number>" is baton's own name for an account whose email is shared
-			name, _, _ := strings.Cut(alias, " #")
-			if alias != "" && o.Key != x.Key && (o.Alias == alias || strings.EqualFold(o.Email, alias) || strings.EqualFold(o.Email, name)) {
-				return peopleErr{fmt.Sprintf("alias %q is already in use", alias), "that alias is already in use"} // it may be an email
-			}
+		if err := checkAlias(x.Key, all, alias); err != nil {
+			return err
 		}
 		x.Alias = alias
 		return nil
@@ -542,6 +538,31 @@ func (a *App) SetAliasKey(k state.AccountKey, alias string) error {
 // SetOrder renumbers the accounts: the ones named come first, in the order given, then the rest as they were. The
 // numbers are what baton list shows, what "baton switch <n>" takes, and the order the "order" strategy uses.
 func (a *App) SetOrder(queries []string) error {
+	return a.reorder(func(accts []state.Account) error {
+		var first []state.AccountKey
+		for _, q := range queries {
+			x, err := a.Store.Find(q)
+			if err != nil {
+				return err
+			}
+			if slices.Contains(first, x.Key) {
+				return fmt.Errorf("%s is named twice", q)
+			}
+			first = append(first, x.Key)
+		}
+		rank := func(x state.Account) int {
+			if i := slices.Index(first, x.Key); i >= 0 {
+				return i
+			}
+			return len(first) + x.Slot
+		}
+		slices.SortStableFunc(accts, func(x, y state.Account) int { return rank(x) - rank(y) })
+		return nil
+	})
+}
+
+// reorder numbers the accounts in the order f puts them in. f gets them in the one they have.
+func (a *App) reorder(f func(accts []state.Account) error) error {
 	unlock, err := a.Store.Lock()
 	if err != nil {
 		return err
@@ -552,24 +573,9 @@ func (a *App) SetOrder(queries []string) error {
 		return err
 	}
 	slices.SortFunc(accts, func(x, y state.Account) int { return x.Slot - y.Slot })
-	var first []state.AccountKey
-	for _, q := range queries {
-		x, err := a.Store.Find(q)
-		if err != nil {
-			return err
-		}
-		if slices.Contains(first, x.Key) {
-			return fmt.Errorf("%s is named twice", q)
-		}
-		first = append(first, x.Key)
+	if err := f(accts); err != nil {
+		return err
 	}
-	rank := func(x state.Account) int {
-		if i := slices.Index(first, x.Key); i >= 0 {
-			return i
-		}
-		return len(first) + x.Slot
-	}
-	slices.SortStableFunc(accts, func(x, y state.Account) int { return rank(x) - rank(y) })
 	for i := range accts {
 		accts[i].Slot = i + 1
 	}

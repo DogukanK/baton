@@ -78,7 +78,7 @@ Every update gets the same checks as a download: signed by baton's Developer ID 
 
 1. Log in to Claude Code (`claude`, then `/login`) and Claude Desktop with your first account.
 2. baton menu > **Add the account Claude Code is logged in to**, or `baton add`.
-3. Log in to both with your second account and add it the same way. From then on **Add** is in **Settings > General**.
+3. Log in to both with your second account and add it the same way. From then on **Add** is in **Settings > Accounts**.
 
 Used claude-swap before? Pick **Import from claude-swap**, or quit baton from its menu and run `baton import --disable-others`.
 
@@ -220,11 +220,15 @@ The settings are saved in `~/.baton/settings.json`, except for auto-switch and *
 
 ### Accounts
 
-| | How |
+A click on an account in the menu switches to it. From 80% on its row says when that limit resets. **Settings > Accounts** has each account with an **Edit** menu:
+
+| | In Terminal |
 |---|---|
-| Name in the menu: the part of the email before the @, or the whole email when two accounts would look the same | account row > **Rename…**, or `baton alias 1 main` |
-| Order | `baton order backup main` puts backup first |
-| Leave one out of auto-switch | account row > **Disable from auto-switch**, or `baton disable <account>` |
+| **Rename…**: without a name of its own an account is called by the part of its email before the @, or the whole email when two would look the same | `baton alias 1 main` |
+| **Move Up** and **Move Down**: the order of the accounts, which **Next account** can go by | `baton order backup main` puts backup first |
+| **Leave Out of Auto-Switch** | `baton disable <account>` |
+| **Sign In Again**, when baton says an account needs it. A click on the account in the menu does the same. Terminal opens Claude Code's own sign-in. The account in use stays as it is meanwhile | `baton login <account>` |
+| **Remove…**: not while Claude Code or Desktop is on it | `baton remove <account>` |
 
 ## Commands
 
@@ -234,6 +238,7 @@ The settings are saved in `~/.baton/settings.json`, except for auto-switch and *
 | `baton status` | which account Code and Desktop are on, any waiting switch or why Desktop switching is paused, and any update |
 | `baton switch [n\|email\|alias]` | switch now. With no account it picks the one with the most room. `--now` restarts Desktop right away. Typed in Desktop's Code tab, the baton in the menu bar does the restart, since it would end this command too |
 | `baton add` / `remove` / `alias` | manage saved accounts |
+| `baton login <account>` | sign in to a saved account again; the one in use stays |
 | `baton disable` / `enable` | leave an account out of auto-switch |
 | `baton config [<setting> [<value>]]` | show every setting, or show or change one. `baton config reset` puts them all back |
 | `baton order <account>...` | renumber accounts, the ones named first |

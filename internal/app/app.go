@@ -25,7 +25,10 @@ type App struct {
 	// NotifyDesktop shows a notice about a Desktop switch with a button to do it now and one, titled later, to postpone
 	// it. Nil, or false from it: there are no buttons, and the notice goes to Notify.
 	NotifyDesktop func(text, later string) bool
-	Desktop       desktop.Process
+	// NotifySignIn shows a notice about an account that needs a new login, with a button for that. Nil, or false from it:
+	// like NotifyDesktop.
+	NotifySignIn func(text string, k state.AccountKey) bool
+	Desktop      desktop.Process
 	// AskKeepSessions asks KeepSessionsQuestion and waits for the answer; ok is false without one. Nil: never ask.
 	AskKeepSessions func(ctx context.Context) (on, ok bool)
 
@@ -44,6 +47,7 @@ type App struct {
 	lastRecoverErr string                           // the interrupted-switch error followLive last logged, so it logs a stuck one once
 	lastLoginErr   string                           // the login-mismatch error followLive last logged, for the same reason
 	learned        learnedLogin                     // what the server said about the last login learnLogin asked about
+	deadLive       map[state.AccountKey]bool        // see diedLive
 	loginSeen      loginPair                        // the login mismatch the previous tick saw; zero when it saw none
 	loginFixes     map[loginPair][]time.Time        // the daemon's repairs of each login mismatch in the last hour
 	keepErr        string                           // the askKeepSessions error the loop last logged, so it logs a lasting one once

@@ -6,7 +6,7 @@
 extern void batonSettingsAct(char *name, char *value);     // settings_darwin.go
 extern char *batonSettingsCheck(char *name, char *value); // what is wrong with value, or ""; the caller frees it
 
-static const CGFloat paneWidth = 680, margin = 20, padding = 12;
+static const CGFloat paneWidth = 760, margin = 20, padding = 12;
 
 @interface BatonSettings : NSObject <NSToolbarDelegate>
 @property(nonatomic) NSArray<NSDictionary *> *tabs;
@@ -15,7 +15,7 @@ static const CGFloat paneWidth = 680, margin = 20, padding = 12;
 @property(nonatomic) NSArray *shape;  // of the tabs the views were made for
 @property(nonatomic) NSMutableDictionary<NSString *, NSView *> *panes;                  // by the tab's title
 @property(nonatomic) NSMutableDictionary<NSString *, NSControl *> *controls;            // by the row's name
-@property(nonatomic) NSMutableDictionary<NSString *, NSTextField *> *helps;             // too
+@property(nonatomic) NSMutableDictionary<NSString *, NSTextField *> *labels, *helps;    // too
 @end
 
 @implementation BatonSettings
@@ -49,7 +49,7 @@ static const CGFloat paneWidth = 680, margin = 20, padding = 12;
 	}
 	NSDictionary *row = [self rowNamed:control.identifier];
 	if (row != nil) {
-		[self ask:row value:row[@"Value"] problem:nil];
+		[self ask:row[@"Label"] help:row[@"Type"] name:row[@"Name"] value:row[@"Value"] problem:nil];
 	}
 }
 
@@ -59,28 +59,45 @@ static const CGFloat paneWidth = 680, margin = 20, padding = 12;
 		[self act:control.identifier value:@""];
 		return;
 	}
+	[self confirm:row[@"Confirm"] help:row[@"Help"] button:[row[@"Button"] stringByReplacingOccurrencesOfString:@"…" withString:@""]
+	         name:control.identifier];
+}
+
+- (void)pickItem:(NSPopUpButton *)control {
+	NSDictionary *item = control.selectedItem.representedObject;
+	if ([item[@"Ask"] length] == 0) {
+		[self act:item[@"Name"] value:@""];
+	} else if ([item[@"Type"] boolValue]) {
+		[self ask:item[@"Ask"] help:item[@"Help"] name:item[@"Name"] value:item[@"Value"] problem:nil];
+	} else {
+		[self confirm:item[@"Ask"] help:item[@"Help"] button:item[@"Button"] name:item[@"Name"]];
+	}
+}
+
+// confirm does what name says once the user has clicked button.
+- (void)confirm:(NSString *)question help:(NSString *)help button:(NSString *)button name:(NSString *)name {
 	NSAlert *alert = [NSAlert new];
-	alert.messageText = row[@"Confirm"];
-	alert.informativeText = row[@"Help"];
-	NSButton *yes = [alert addButtonWithTitle:[row[@"Button"] stringByReplacingOccurrencesOfString:@"…" withString:@""]];
+	alert.messageText = question;
+	alert.informativeText = help;
+	NSButton *yes = [alert addButtonWithTitle:button];
 	yes.keyEquivalent = @""; // Return must not do it
 	yes.hasDestructiveAction = YES;
 	[alert addButtonWithTitle:@"Cancel"];
 	[alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse r) {
 		if (r == NSAlertFirstButtonReturn) {
-			[self act:control.identifier value:@""];
+			[self act:name value:@""];
 		}
 	}];
 }
 
-// ask lets the user type a value for row, and again while there is a problem with it.
-- (void)ask:(NSDictionary *)row value:(NSString *)value problem:(NSString *)problem {
+// ask lets the user type a value for what name says, and again while there is a problem with it.
+- (void)ask:(NSString *)question help:(NSString *)help name:(NSString *)name value:(NSString *)value problem:(NSString *)problem {
 	NSAlert *alert = [NSAlert new];
-	alert.messageText = row[@"Label"];
-	alert.informativeText = problem ?: row[@"Type"];
+	alert.messageText = question;
+	alert.informativeText = problem ?: help;
 	NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 220, 24)];
 	field.stringValue = value;
-	field.accessibilityLabel = row[@"Label"];
+	field.accessibilityLabel = question;
 	alert.accessoryView = field;
 	[alert addButtonWithTitle:@"Save"];
 	[alert addButtonWithTitle:@"Cancel"];
@@ -90,7 +107,7 @@ static const CGFloat paneWidth = 680, margin = 20, padding = 12;
 			[self fill]; // the control is on Custom…
 			return;
 		}
-		NSString *typed = field.stringValue, *name = row[@"Name"];
+		NSString *typed = field.stringValue;
 		char *c = batonSettingsCheck((char *)name.UTF8String, (char *)typed.UTF8String);
 		NSString *wrong = [NSString stringWithUTF8String:c];
 		free(c);
@@ -99,7 +116,7 @@ static const CGFloat paneWidth = 680, margin = 20, padding = 12;
 			return;
 		}
 		dispatch_async(dispatch_get_main_queue(), ^{ // once this sheet is gone
-			[self ask:row value:typed problem:wrong];
+			[self ask:question help:help name:name value:typed problem:wrong];
 		});
 	}];
 }
@@ -124,6 +141,9 @@ static NSTextField *text(NSString *s, CGFloat size, NSColor *color) {
 	} else if ([kind isEqualToString:@"choice"]) {
 		control = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
 		control.action = @selector(pick:);
+	} else if ([kind isEqualToString:@"menu"]) {
+		control = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:YES];
+		control.action = @selector(pickItem:);
 	} else if ([kind isEqualToString:@"button"]) {
 		control = [NSButton buttonWithTitle:row[@"Button"] target:nil action:@selector(press:)];
 	} else {
@@ -148,6 +168,7 @@ static NSTextField *text(NSString *s, CGFloat size, NSColor *color) {
 	words.spacing = 2;
 	words.translatesAutoresizingMaskIntoConstraints = NO;
 	[view addSubview:words];
+	self.labels[row[@"Name"]] = label;
 	self.helps[row[@"Name"]] = help;
 	NSLayoutXAxisAnchor *end = view.trailingAnchor;
 	NSControl *control = [self controlFor:row];
@@ -216,10 +237,29 @@ static NSTextField *text(NSString *s, CGFloat size, NSColor *color) {
 - (void)fill {
 	for (NSDictionary *tab in self.tabs) {
 		for (NSDictionary *row in tab[@"Rows"]) {
+			self.labels[row[@"Name"]].stringValue = row[@"Label"];
+			if (![row[@"Kind"] isEqualToString:@"button"]) {
+				self.controls[row[@"Name"]].accessibilityLabel = row[@"Label"];
+			}
 			self.helps[row[@"Name"]].stringValue = row[@"Help"];
 			NSControl *control = self.controls[row[@"Name"]];
 			if ([control isKindOfClass:NSSwitch.class]) {
 				((NSSwitch *)control).state = [row[@"On"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+			} else if ([row[@"Kind"] isEqualToString:@"menu"]) {
+				NSPopUpButton *popup = (NSPopUpButton *)control;
+				popup.autoenablesItems = NO;
+				[popup removeAllItems];
+				[popup addItemWithTitle:row[@"Button"]]; // the first one is the button's own title
+				for (NSDictionary *it in row[@"Items"]) {
+					if ([it[@"Label"] length] == 0) {
+						[popup.menu addItem:NSMenuItem.separatorItem];
+						continue;
+					}
+					NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:it[@"Label"] action:nil keyEquivalent:@""];
+					item.representedObject = it;
+					item.enabled = ![it[@"Off"] boolValue];
+					[popup.menu addItem:item];
+				}
 			} else if ([control isKindOfClass:NSPopUpButton.class]) {
 				NSPopUpButton *popup = (NSPopUpButton *)control;
 				[popup removeAllItems];
@@ -289,6 +329,7 @@ static CGFloat heightOf(NSView *pane) {
 	self.shape = shape;
 	self.panes = [NSMutableDictionary new];
 	self.controls = [NSMutableDictionary new];
+	self.labels = [NSMutableDictionary new];
 	self.helps = [NSMutableDictionary new];
 	for (NSDictionary *tab in self.tabs) {
 		self.panes[tab[@"Title"]] = [self paneFor:tab];

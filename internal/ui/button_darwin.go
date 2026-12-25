@@ -2,11 +2,11 @@ package ui
 
 import "C"
 
-// batonDesktopButton is called on the main thread when the user clicks a button of the notice about a Desktop switch.
+// batonNoticeButton is called on the main thread when the user clicks a button of a notification.
 //
-//export batonDesktopButton
-func batonDesktopButton(now C.int) {
-	if f := desktopButton.Load(); f != nil {
-		go (*f)(now != 0)
+//export batonNoticeButton
+func batonNoticeButton(button, info *C.char) {
+	if f := noticeButton.Load(); f != nil {
+		go (*f)(C.GoString(button), C.GoString(info))
 	}
 }

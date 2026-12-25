@@ -260,6 +260,7 @@ func (a *App) Uninstall(purge bool) error {
 	if err != nil {
 		return err
 	}
+	a.dropSignIns(0)
 	for _, x := range accts {
 		if err := codeauth.Forget(a.KC, x.Key); err != nil {
 			return err

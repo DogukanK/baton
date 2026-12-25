@@ -377,7 +377,7 @@ func TestSettingsTabsTypedValue(t *testing.T) {
 		t.Errorf("%+v", row)
 	}
 	for value, want := range map[string]string{"40 min": "", "default": "", "forty": "Pick a time from 10s to 1d, like 5m, or off."} {
-		if got := CheckSetting("cooldown", value); got != want {
+		if got := e.a.CheckTyped("cooldown", value); got != want {
 			t.Errorf("%s: %q, want %q", value, got, want)
 		}
 	}
@@ -393,18 +393,15 @@ func TestSettingsTabsShape(t *testing.T) {
 			t.Errorf("%s has no icon", tab.Title)
 		}
 		for _, r := range tab.Rows {
-			if _, setting := state.FindSetting(r.Name); setting == (r.Kind == RowButton) {
+			if _, setting := state.FindSetting(r.Name); setting == (r.Kind == RowButton || r.Kind == RowMenu) {
 				t.Errorf("%s is a setting: %v, and a %s", r.Name, setting, r.Kind)
 			}
-			if r.Label == "" || r.Help == "" || (r.Kind == RowButton) != (r.Button != "") || r.Name == ActReset && r.Confirm == "" {
+			if r.Label == "" || r.Help == "" || (r.Kind == RowButton || r.Kind == RowMenu) != (r.Button != "") || r.Name == ActReset && r.Confirm == "" {
 				t.Errorf("%s: %+v", tab.Title, r)
-			}
-			if r.Name == ActAdd && !strings.HasPrefix(r.Help, "main, backup. ") {
-				t.Errorf("accounts: %s", r.Help)
 			}
 		}
 	}
-	if want := []string{"General", "Switching", "Claude Desktop", "Notifications", "Chats and sessions", "Updates", "Troubleshooting"}; !slices.Equal(titles, want) {
+	if want := []string{"General", "Accounts", "Switching", "Claude Desktop", "Notifications", "Chats and sessions", "Updates", "Troubleshooting"}; !slices.Equal(titles, want) {
 		t.Errorf("tabs %q, want %q", titles, want)
 	}
 }

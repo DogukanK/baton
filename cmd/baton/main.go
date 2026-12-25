@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/mattn/go-isatty"
 	"io"
 	"os"
 	"os/exec"
@@ -17,7 +16,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mattn/go-isatty"
+
 	"github.com/DogukanK/baton/internal/app"
+	"github.com/DogukanK/baton/internal/codeauth"
 	"github.com/DogukanK/baton/internal/doctor"
 	"github.com/DogukanK/baton/internal/paths"
 	"github.com/DogukanK/baton/internal/state"
@@ -29,6 +31,7 @@ var version = "dev"
 const usage = `usage: baton [--json] <command>
 
   add                       save the account Claude Code is logged in to
+  login <n|email|alias>     sign in to a saved account again; the one in use stays
   list, ls                  show accounts and usage
   status                    show active accounts
   remove <n|email|alias>    forget a saved account
@@ -179,6 +182,11 @@ func run(args []string, jsonOut bool) error {
 		default:
 			fmt.Printf("Added %d  %s for Claude Code.\n", acct.Slot, name)
 		}
+	case "login":
+		if len(rest) != 1 {
+			return usageErr("login needs one account: its number, email or alias")
+		}
+		return loginCmd(a, rest[0])
 	case "list", "ls":
 		if len(rest) != 0 {
 			return errUsage
@@ -248,7 +256,7 @@ func run(args []string, jsonOut bool) error {
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		a.Notify, a.NotifyDesktop = ui.Notify, ui.NotifyDesktop
+		a.Notify, a.NotifyDesktop, a.NotifySignIn = ui.Notify, ui.NotifyDesktop, ui.NotifySignIn
 		a.AskKeepSessions = ui.AskKeepSessions
 		err := a.RunDaemon(ctx, ui.NewMenu(a))
 		if errors.Is(err, app.ErrDaemonRunning) {
@@ -308,6 +316,44 @@ func run(args []string, jsonOut bool) error {
 		return err
 	default:
 		return fmt.Errorf("unknown command %q: %w", args[0], errUsage)
+	}
+	return nil
+}
+
+// loginCmd gives a saved account a new login through Claude Code's own sign-in.
+func loginCmd(a *app.App, query string) error {
+	x, err := a.Store.Find(query)
+	if err != nil {
+		return err
+	}
+	claude, err := exec.LookPath("claude")
+	if err != nil {
+		return errors.New("The claude command isn't on your PATH. Log in to Claude Code with the account, then run baton add.")
+	}
+	a.Notify = func(text string) { fmt.Println(text) }
+	name := a.AccountName(x.Key)
+	fmt.Printf("Sign in to %s in the browser.\n", name)
+	// Ctrl-C or a closed Terminal window ends the sign-in, not baton: it still has to clean up
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer stop()
+	in, err := a.SignIn(context.Background(), x.Key, func(configDir, email string) error {
+		c := exec.CommandContext(ctx, claude, "auth", "login", "--email", email)
+		c.Env = codeauth.SignInEnv(os.Environ(), configDir)
+		c.Cancel = func() error { return c.Process.Signal(syscall.SIGTERM) }
+		c.WaitDelay = 5 * time.Second // then it is killed
+		c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
+		if err := c.Run(); err != nil {
+			return fmt.Errorf("claude auth login didn't finish: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if in.Key != x.Key {
+		fmt.Printf("You signed in to %s, not to %s. baton saved that one.\n", a.AccountName(in.Key), name)
+	} else {
+		fmt.Printf("%s works again.\n", name)
 	}
 	return nil
 }

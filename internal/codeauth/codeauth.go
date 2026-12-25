@@ -12,6 +12,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -52,7 +53,11 @@ func macUser() string {
 
 // readBlob returns Claude Code's credential blob, top-level keys kept as raw bytes, and the service it came from.
 func readBlob(kc keychain.Keychain) (service string, raw []byte, blob map[string]json.RawMessage, err error) {
-	for _, s := range codeServices {
+	return readBlobOf(kc, codeServices)
+}
+
+func readBlobOf(kc keychain.Keychain, services []string) (service string, raw []byte, blob map[string]json.RawMessage, err error) {
+	for _, s := range services {
 		raw, err = kc.Get(s, macUser())
 		if errors.Is(err, keychain.ErrNotFound) {
 			continue
@@ -61,7 +66,7 @@ func readBlob(kc keychain.Keychain) (service string, raw []byte, blob map[string
 			return "", nil, nil, err
 		}
 		if err = json.Unmarshal(raw, &blob); err != nil {
-			if s == "Claude Code" { // a Console API key is stored raw under this name: no subscription login
+			if !strings.Contains(s, "-credentials") { // a Console API key is stored raw under this name: no subscription login
 				continue
 			}
 			return "", nil, nil, errors.New("Claude Code credential is not valid JSON")
@@ -190,7 +195,21 @@ func credKey(kc keychain.Keychain, c oauth.Creds, config state.AccountKey) (stat
 	return named, nil
 }
 
-// ReadLive returns the account Claude Code is logged in to and its credential.
+// ErrEmptied: the server refused Claude Code's login, and Claude Code emptied it. Nothing in it is worth keeping.
+var ErrEmptied = errors.New("Claude Code's login stopped working")
+
+// emptiedLogin reports whether b, a claudeAiOauth, is such a login, and the account it still names.
+func emptiedLogin(b []byte) (bool, state.AccountKey) {
+	var m map[string]any
+	if json.Unmarshal(b, &m) != nil || m["accessToken"] != "" || m["refreshToken"] != "" {
+		return false, state.AccountKey{}
+	}
+	k, _ := ids(m)
+	return true, k
+}
+
+// ReadLive returns the account Claude Code is logged in to and its credential; with ErrEmptied only the account,
+// zero when the login doesn't name it: then it is the one baton last saw there, as ~/.claude.json can be behind.
 // Identity comes from ~/.claude.json; if the credential belongs to another account (credKey), that is
 // ErrForeignLogin, because filing those creds under either key could overwrite another account's saved login. The
 // returned Live then holds only the creds.
@@ -201,6 +220,12 @@ func ReadLive(kc keychain.Keychain) (Live, error) {
 	}
 	if b := blob["claudeAiOauth"]; len(b) == 0 || string(b) == "null" { // only MCP logins left: logged out
 		return Live{}, fmt.Errorf("Claude Code credential has no claudeAiOauth: %w", keychain.ErrNotFound)
+	}
+	if emptied, whose := emptiedLogin(blob["claudeAiOauth"]); emptied {
+		if on, _ := ConfigKey(); whose.AccountUUID != "" && whose.OrgUUID == "" && whose.AccountUUID == on.AccountUUID {
+			whose = on
+		}
+		return Live{Key: whose}, ErrEmptied
 	}
 	c, err := credsFromRaw(blob["claudeAiOauth"])
 	if err != nil {
@@ -459,11 +484,17 @@ func recoverLocked(kc keychain.Keychain) error {
 	if err != nil {
 		return err
 	}
-	live, err := credsFromRaw(blob["claudeAiOauth"])
-	if err != nil {
-		return err
+	emptied, named := emptiedLogin(blob["claudeAiOauth"])
+	if emptied && named != j.To { // nothing was installed
+		return os.Remove(journalPath())
 	}
-	named, _ := ids(live.Raw) // set by Claude Code versions that write the account into the credential
+	var live oauth.Creds
+	if !emptied {
+		if live, err = credsFromRaw(blob["claudeAiOauth"]); err != nil {
+			return err
+		}
+		named, _ = ids(live.Raw) // set by Claude Code versions that write the account into the credential
+	}
 	is := func(k state.AccountKey) bool {
 		if named == k { // still true after Claude Code refreshed the token, which then matches no saved one
 			return true
@@ -555,14 +586,17 @@ func Swap(kc keychain.Keychain, from, to state.AccountKey, toAccount map[string]
 	}
 	// Read after the locks: any refresh that was in flight has landed.
 	live, err := ReadLive(kc)
-	if err != nil {
+	emptied := errors.Is(err, ErrEmptied)
+	if err != nil && !emptied {
 		return err
 	}
-	if live.Key != from {
+	if live.Key != from && !emptied {
 		return ErrForeignLogin
 	}
-	if err := Keep(kc, from, live.Creds); err != nil {
-		return fmt.Errorf("swap: save current login: %w", err)
+	if !emptied { // else there is nothing to save, whosever it was
+		if err := Keep(kc, from, live.Creds); err != nil {
+			return fmt.Errorf("swap: save current login: %w", err)
+		}
 	}
 
 	service, origBlob, blob, err := readBlob(kc)

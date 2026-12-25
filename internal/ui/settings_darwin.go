@@ -15,6 +15,9 @@ import (
 // app.SettingsRow's. It is called on the main thread, in the order of the clicks, and must not wait.
 var settingsAct atomic.Pointer[func(name, value string)]
 
+// settingsCheck tells people what is wrong with a value they typed there, or "".
+var settingsCheck atomic.Pointer[func(name, value string) string]
+
 //export batonSettingsAct
 func batonSettingsAct(name, value *C.char) {
 	if f := settingsAct.Load(); f != nil {
@@ -24,7 +27,11 @@ func batonSettingsAct(name, value *C.char) {
 
 //export batonSettingsCheck
 func batonSettingsCheck(name, value *C.char) *C.char {
-	return C.CString(app.CheckSetting(C.GoString(name), C.GoString(value)))
+	wrong := ""
+	if f := settingsCheck.Load(); f != nil {
+		wrong = (*f)(C.GoString(name), C.GoString(value))
+	}
+	return C.CString(wrong)
 }
 
 // updateSettings gives the Settings window what to show, whether it is open or not.
