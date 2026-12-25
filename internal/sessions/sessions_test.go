@@ -23,6 +23,38 @@ func TestLiveStatusIgnoresDeadPids(t *testing.T) {
 	}
 }
 
+// Whether a session is still open can only be said when every record can be read. Claude Code doesn't write them in one go.
+func TestIsOpen(t *testing.T) {
+	const s1, s2 = `{"pid":1,"sessionId":"s1"}`, `{"pid":2,"sessionId":"s2"}`
+	for name, c := range map[string]struct {
+		files       map[string]string // nil: no folder
+		open, known bool
+	}{
+		"open":                             {map[string]string{"1.json": s1, "2.json": s2}, true, true},
+		"closed":                           {map[string]string{"2.json": s2}, false, true},
+		"it was the only one":              {map[string]string{}, false, true},
+		"it ended without a word":          {map[string]string{"9.json": `{"pid":9,"sessionId":"s1"}`}, false, true},
+		"one is being written":             {map[string]string{"1.json": `{"pid":1,"sess`, "2.json": s2}, false, false},
+		"another one is":                   {map[string]string{"1.json": s1, "2.json": ""}, true, true},
+		"one that has ended was cut off":   {map[string]string{"2.json": s2, "9.json": `{"pid":9`}, false, true},
+		"no record of a session":           {map[string]string{"2.json": s2, "x.json": "{", "2.abc.key": "x"}, false, true},
+		"Claude Code calls it by new name": {map[string]string{"1.json": `{"pid":1,"id":"s1"}`}, false, false},
+		"Claude Code leaves no records":    {nil, false, false},
+	} {
+		home := t.TempDir()
+		if c.files != nil {
+			os.MkdirAll(filepath.Join(home, "sessions"), 0o700)
+		}
+		for f, body := range c.files {
+			os.WriteFile(filepath.Join(home, "sessions", f), []byte(body), 0o600)
+		}
+		live, err := Live(home, func(pid int) bool { return pid < 9 })
+		if open, known := IsOpen(live, "s1"); err != nil || open != c.open || known != c.known {
+			t.Errorf("%s: open %v, known %v, %v, %+v", name, open, known, err, live)
+		}
+	}
+}
+
 // What the sessions in Desktop's Code tab are at decides whether Desktop can restart. Claude Code writes it down itself,
 // in a format that isn't documented: a word baton doesn't know must not pass for "nothing going on".
 func TestCodeTab(t *testing.T) {

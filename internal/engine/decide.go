@@ -293,11 +293,11 @@ func targetLimits(cur state.Usage, set state.Settings, now time.Time) []Point {
 // waits 4 minutes for the next one.
 const stoppedPause = 5 * time.Minute
 
-// Wakes reports whether every Claude Code session known to have stopped at a limit goes on by itself after a switch at at
-// to an account used like to: its hook waits until then, and that account has room for it.
-func Wakes(st state.State, to state.Usage, at time.Time) bool {
+// Wakes reports whether every Claude Code session known to have stopped at a limit goes on by itself after a switch at now
+// to an account used like to: its hook waits, Claude Code asks nothing first, and that account has room for it.
+func Wakes(st state.State, to state.Usage, now time.Time) bool {
 	for _, s := range st.StoppedSessions {
-		if !s.WakesUntil.After(at) || !HasRoom(to, s.Model, at) {
+		if s.Hook == 0 || s.Asks || !HasRoom(to, s.Model, now) {
 			return false
 		}
 	}
@@ -305,9 +305,9 @@ func Wakes(st state.State, to state.Usage, at time.Time) bool {
 }
 
 // Decide picks a switch target for Claude Code with the strategy in set. An account that is out leaves for any with
-// room, unless it has room again soon (BackSoon) and the sessions that have stopped only go on by themselves if it stays
-// (Wakes, or auto-continue off, in set at least: the caller turns it off there when nothing is known of a session that has
-// stopped). One that is only out of a single model (StoppedModel) leaves just for an account with room for that model.
+// room, unless it has room again soon (BackSoon) and staying is what makes the sessions that have stopped go on: those not
+// Wakes, or all with auto-continue off in set, as the caller has it too when no hook would wake one. An account that is only
+// out of a single model (StoppedModel) leaves just for one with room for that model.
 func Decide(now time.Time, st state.State, set state.Settings, accts []state.Account, usage map[state.AccountKey]state.Usage) Decision {
 	if !st.AutoSwitch || st.ActiveCode == nil {
 		return Decision{}

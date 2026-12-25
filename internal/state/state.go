@@ -82,10 +82,11 @@ type Switching struct {
 	Auto bool       `json:"auto,omitempty"`
 }
 
-// StoppedSession is a Claude Code session that a limit stopped, as its `baton hook --resume` sees it.
+// StoppedSession is a Claude Code session that a limit stopped, as noted by its `baton hook --resume`.
 type StoppedSession struct {
-	WakesUntil time.Time `json:"wakesUntil"`      // a switch before then makes it go on: the hook waits for one. Later it needs the user
-	Model      string    `json:"model,omitempty"` // the one it needs room for, when that one's limit stopped it
+	Hook  int    `json:"hook,omitempty"`  // the process of that hook, which wakes the session after a switch; 0 once it has ended
+	Asks  bool   `json:"asks,omitempty"`  // Claude Code asks the user something before the session goes on
+	Model string `json:"model,omitempty"` // the one model whose limit it was; "" for one of the whole account
 }
 
 // LoginCheck waits to hear from Desktop's log whether the login a switch gave Desktop works.
@@ -116,7 +117,7 @@ type State struct {
 	DesktopHalfRestored   bool                      `json:"desktopHalfRestored,omitempty"` // a restore of Desktop's login began and didn't finish: never start Desktop on it
 	LoginCheck            *LoginCheck               `json:"loginCheck,omitempty"`
 	LastSwitch            time.Time                 `json:"lastSwitch"`
-	StoppedSessions       map[string]StoppedSession `json:"stoppedSessions,omitempty"` // of Claude Code, by id: what `baton hook --resume` says about each
+	StoppedSessions       map[string]StoppedSession `json:"stoppedSessions,omitempty"` // of Claude Code, by id
 	DesktopBackoffUntil   time.Time                 `json:"desktopBackoffUntil"`
 	QuitUnfinished        bool                      `json:"quitUnfinished,omitempty"` // baton gave up waiting for Desktop to quit: that backoff ends once it has
 	AutoSwitch            bool                      `json:"autoSwitch"`

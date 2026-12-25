@@ -1333,6 +1333,19 @@ func (e *switchEnv) chat(t *testing.T, id, status string, since time.Duration) {
 	}
 }
 
+// terminals makes these the sessions open in a terminal.
+func (e *switchEnv) terminals(t *testing.T, ids ...string) {
+	t.Helper()
+	dir := filepath.Join(paths.ClaudeHome(), "sessions")
+	os.RemoveAll(dir)
+	os.MkdirAll(dir, 0o700)
+	for _, id := range ids {
+		if err := os.WriteFile(filepath.Join(dir, id+".json"), fmt.Appendf(nil, `{"pid":%d,"sessionId":%q,"entrypoint":"cli","status":"idle"}`, os.Getpid(), id), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // A chat can wait for the user's answer for days, and Desktop's switch used to wait with it. At the limit the user is
 // told, and has ten minutes.
 func TestDesktopDoesNotWaitForeverForAnAnswer(t *testing.T) {

@@ -630,9 +630,6 @@ func TestDecideStaysWhenTheResetIsNear(t *testing.T) {
 func TestDecideStaysForASessionNobodyWakes(t *testing.T) {
 	own := set
 	own.AutoContinue = true
-	waits := func(until time.Duration, model string) state.StoppedSession {
-		return state.StoppedSession{WakesUntil: now.Add(until), Model: model}
-	}
 	b := use(10, 10, later)
 	b.Models = []state.Model{{Name: "Fable", Window: state.Window{Pct: 100, ResetsAt: later}}}
 	for _, c := range []struct {
@@ -641,11 +638,12 @@ func TestDecideStaysForASessionNobodyWakes(t *testing.T) {
 		leaves  bool
 	}{
 		{"none has stopped", nil, true},
-		{"its hook waits", map[string]state.StoppedSession{"1": waits(time.Second, "")}, true},
-		{"its hook has given up", map[string]state.StoppedSession{"1": waits(0, "")}, false},
-		{"that of one of two has", map[string]state.StoppedSession{"1": waits(time.Minute, ""), "2": waits(-time.Minute, "")}, false},
-		{"B has no room for its model", map[string]state.StoppedSession{"1": waits(time.Minute, "Fable")}, false},
-		{"B has", map[string]state.StoppedSession{"1": waits(time.Minute, "Opus")}, true},
+		{"its hook waits", map[string]state.StoppedSession{"1": {Hook: 7}}, true},
+		{"its hook has given up", map[string]state.StoppedSession{"1": {}}, false},
+		{"that of one of two has", map[string]state.StoppedSession{"1": {Hook: 7}, "2": {}}, false},
+		{"Claude Code asks the user first", map[string]state.StoppedSession{"1": {Hook: 7, Asks: true}}, false},
+		{"B has no room for its model", map[string]state.StoppedSession{"1": {Hook: 7, Model: "Fable"}}, false},
+		{"B has", map[string]state.StoppedSession{"1": {Hook: 7, Model: "Opus"}}, true},
 	} {
 		st := active()
 		st.StoppedSessions = c.stopped

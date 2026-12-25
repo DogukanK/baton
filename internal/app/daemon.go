@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -980,8 +981,11 @@ func (a *App) autoSwitch(ctx context.Context) error {
 	}
 	var errs []error
 	now := a.clock()
+	if checkStopped(&st) {
+		errs = append(errs, a.updateState(func(s *state.State) { checkStopped(s) }))
+	}
 	code := set
-	code.AutoContinue = a.autoContinues(st, set, st.ActiveCode != nil && engine.Stopped(us[*st.ActiveCode], now))
+	code.AutoContinue = a.autoContinues(st, set)
 	d := engine.Decide(now, st, code, accts, us)
 	switch {
 	case d.Switch && now.Sub(a.autoFailAt) < switchRetry: // the last attempt failed
@@ -1001,17 +1005,11 @@ func (a *App) autoSwitch(ctx context.Context) error {
 		}
 		if after, err := a.Store.State(); err == nil { // a hook may have come or gone since
 			st = after
+			checkStopped(&st)
 		}
-		needed := engine.Stopped(us[from], now)
-		goesOn, model := "goes on when you send it a message", engine.StoppedModel(us[from], now)
-		if a.autoContinues(st, set, needed) && engine.Wakes(st, us[d.Target], st.LastSwitch) {
-			goesOn, needed = "goes on by itself", false
-		} else if model != "" && !engine.HasRoom(us[d.Target], model, now) {
-			goesOn = "needs another model: " + a.displayName(d.Target) + " is out of " + model + " too"
-		}
+		stopped, needed := a.afterSwitch(st, set, us, from, d.Target, now)
 		if needed || set.Notifications != state.NotifyImportant {
-			a.tell(fmt.Sprintf("Switched Claude Code from %s to %s. A session stopped by the limit %s.",
-				a.displayName(from), a.displayName(d.Target), goesOn))
+			a.tell(fmt.Sprintf("Switched Claude Code from %s to %s.%s", a.displayName(from), a.displayName(d.Target), stopped))
 		}
 	case d.NotifyAllExhausted:
 		a.logf("all accounts are near their limit")
@@ -1038,7 +1036,7 @@ func (a *App) autoSwitch(ctx context.Context) error {
 		errs = append(errs, a.warnNearing(accts, st, us, set, now))
 	}
 	// A session that needs the user may have gone on, once there is room for it again
-	over := func(_ string, s state.StoppedSession) bool { return !s.WakesUntil.After(now) }
+	over := func(_ string, s state.StoppedSession) bool { return s.Hook == 0 }
 	if st.ActiveCode != nil && !engine.Stopped(us[*st.ActiveCode], now) {
 		if n := len(st.StoppedSessions); n > 0 {
 			if maps.DeleteFunc(st.StoppedSessions, over); len(st.StoppedSessions) < n {
@@ -1053,11 +1051,39 @@ func (a *App) autoSwitch(ctx context.Context) error {
 	return errors.Join(append(errs, err)...)
 }
 
-// autoContinues reports whether baton may count on auto-continue for Claude Code. What becomes of the sessions that have
-// stopped their hooks say (engine.Wakes). With none known, one that has stopped has no hook. Before that, it is enough that
-// everything is set up: the hook is there, and Claude Code doesn't ask about the new account first.
-func (a *App) autoContinues(st state.State, set state.Settings, stopped bool) bool {
-	return set.AutoContinue && (len(st.StoppedSessions) > 0 || !stopped && sessionsGoOn() && doctor.ClaudeHooks(a.DoctorEnv()).OK)
+// autoContinues reports whether baton may count on auto-continue for Claude Code. What becomes of the sessions known to have
+// stopped, their hooks say (engine.Wakes). With none, it is enough that everything is set up: the hook is there, and Claude
+// Code doesn't ask about the new account first.
+func (a *App) autoContinues(st state.State, set state.Settings) bool {
+	return set.AutoContinue && (len(st.StoppedSessions) > 0 || sessionsGoOn() && doctor.ClaudeHooks(a.DoctorEnv()).OK)
+}
+
+// afterSwitch says what becomes of a session that has stopped at a limit of from, now that Claude Code is on to, and
+// whether the user is needed for one. It says nothing when its hook would have noted such a session and there is none: a
+// chat in Desktop, or another computer, can use up the account as well.
+func (a *App) afterSwitch(st state.State, set state.Settings, us map[state.AccountKey]state.Usage, from, to state.AccountKey, now time.Time) (text string, needed bool) {
+	const message, itself = " A session stopped by the limit goes on when you send it a message.", " A session stopped by the limit goes on by itself."
+	out := func(model string) string { // to has no room for it, or ""
+		if model == "" || engine.HasRoom(us[to], model, now) {
+			return ""
+		}
+		return " A session stopped by the limit needs another model: " + a.displayName(to) + " is out of " + model + " too."
+	}
+	auto := a.autoContinues(st, set)
+	if len(st.StoppedSessions) == 0 {
+		if auto {
+			return "", false
+		}
+		return cmp.Or(out(engine.StoppedModel(us[from], now)), message), engine.Stopped(us[from], now)
+	}
+	for _, s := range st.StoppedSessions { // when they differ, what the user can do something about counts
+		if other := out(s.Model); other != "" {
+			text = other
+		} else if !auto || s.Hook == 0 || s.Asks {
+			return message, true
+		}
+	}
+	return cmp.Or(text, itself), text != ""
 }
 
 // decideDesktop makes a Desktop switch pending when Desktop is on another account than Claude Code and runs out there.

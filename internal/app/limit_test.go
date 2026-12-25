@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -327,91 +328,103 @@ func TestResumeLeavesSessionAlone(t *testing.T) {
 	if msg, _ := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); msg != "" || time.Since(start) > time.Second {
 		t.Fatalf("woke after auto-continue went off: %q after %v", msg, time.Since(start))
 	}
-	if s, ok := e.state(t).StoppedSessions["s1"]; !ok || s.WakesUntil.After(time.Now()) {
-		t.Fatalf("nothing wakes it now, turned on again or not: %v %+v", ok, s)
-	}
 }
 
-// The daemon goes by what the hook says about its session: until when a switch makes it go on, or that it needs the user.
-func TestResumeSaysWhatASwitchDoes(t *testing.T) {
-	const asks, on, off = "Claude Code asks about the account", "on", "off"
+// The daemon goes by what the hook notes about its session: who it is, so that baton sees whether it still waits, and whether
+// Claude Code asks the user something before the session goes on.
+func TestResumeNotesItsSession(t *testing.T) {
 	week, _ := stopChat(t, "seven_day", "weekly", time.Now().Add(50*time.Hour), time.Now())
 	today, _ := stopChat(t, "seven_day", "weekly", time.Now().Add(20*time.Hour), time.Now())
 	fable, _ := stopChat(t, "seven_day_overage_included", "Fable", time.Now().Add(20*time.Hour), time.Now())
+	const weekly = `{"hook_event_name":"StopFailure","error":"rate_limit","session_id":"s1","last_assistant_message":"You've hit your weekly limit"}`
 	for name, c := range map[string]struct {
-		hook, auto, question, model string
-		wakes                       bool // by itself, as long as the hook waits
+		hook, auto, question string
+		model                string
+		asks                 bool
 	}{
-		"a limit":                          {stopRateLimit, on, "1", "", true},
-		"auto-continue off":                {stopRateLimit, off, "1", "", false},
-		asks:                               {stopRateLimit, on, "", "", false},
-		"it is told to ask":                {stopRateLimit, on, "0", "", false},
-		"its menu is open, days from here": {week, on, "1", "", false},
-		"the week ends today":              {today, on, "1", "", true},
-		"one model's limit":                {fable, on, "1", "Fable", true},
+		"a limit":                                {stopRateLimit, "on", "1", "", false},
+		"auto-continue off":                      {stopRateLimit, "off", "1", "", false}, // its hook ends at once, which says it
+		"Claude Code asks":                       {stopRateLimit, "on", "", "", true},
+		"it is told to ask":                      {stopRateLimit, "on", "0", "", true},
+		"its menu is open, days from here":       {week, "on", "1", "", true},
+		"nobody knows how far the week's end is": {weekly, "on", "1", "", true},
+		"the week ends today":                    {today, "on", "1", "", false},
+		"one model's limit":                      {fable, "on", "1", "Fable", false},
 	} {
 		e := newSwitchEnv(t)
 		shortResume(t)
 		e.set(t, "autocontinue", c.auto)
 		t.Setenv(doctor.AccountDialogEnv, c.question)
-		e.a.updateState(func(s *state.State) {
-			s.StoppedSessions = map[string]state.StoppedSession{"long ago": {WakesUntil: time.Now().Add(-25 * time.Hour)}, "s2": {WakesUntil: time.Now().Add(-time.Hour)}}
-		})
-		began, back := time.Now(), make(chan string, 1)
+		want := map[string]state.StoppedSession{"s1": {Hook: os.Getpid(), Asks: c.asks, Model: c.model}}
+		back := make(chan string, 1)
 		go func() {
 			msg, err := e.a.ResumeAfterSwitch(strings.NewReader(c.hook))
 			back <- fmt.Sprint(msg, err)
 		}()
 		time.Sleep(resumeWait / 2)
-		s, ok := e.state(t).StoppedSessions["s1"]
-		if want := began.Add(resumeWait); !ok || s.Model != c.model || s.WakesUntil.After(time.Now()) != c.wakes || c.wakes && s.WakesUntil.Sub(want).Abs() > resumeWait/3 {
-			t.Errorf("%s: %v %+v, want one that wakes %v, until %v", name, ok, s, c.wakes, want)
+		if got := e.state(t).StoppedSessions; !maps.Equal(got, want) {
+			t.Errorf("%s: %+v, want %+v", name, got, want)
 		}
-		if msg := <-back; msg != "<nil>" {
-			t.Errorf("%s: %s", name, msg)
-		}
-		all := e.state(t).StoppedSessions
-		if s := all["s1"]; s.WakesUntil.After(time.Now()) || s.Model != c.model || len(all) != 2 || all["s2"].WakesUntil.IsZero() {
-			t.Errorf("%s, once the hook has given up: %+v", name, all)
+		if msg := <-back; msg != "<nil>" || !maps.Equal(e.state(t).StoppedSessions, want) {
+			t.Errorf("%s: %s, then %+v", name, msg, e.state(t).StoppedSessions)
 		}
 	}
 }
 
-// A session can stop twice before baton switches, when the user has sent it another message. The later hook's word counts:
-// the earlier one giving up says nothing about it, nor about a session that has been woken.
-func TestResumeLeavesWhatALaterHookSays(t *testing.T) {
-	for _, switched := range []bool{false, true} {
-		e := newSwitchEnv(t)
-		shortResume(t)
-		e.set(t, "autocontinue", "on")
-		e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{})
-		hook := func() <-chan string {
-			woken := make(chan string, 1)
-			go func() {
-				msg, _ := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit))
-				woken <- msg
-			}()
-			return woken
+// A session can stop twice before baton switches, when the user has sent it another message. One hook waits for it then, the
+// later one, and one switch wakes it once.
+func TestResumeLeavesItToTheLaterHook(t *testing.T) {
+	e := newSwitchEnv(t)
+	shortResume(t)
+	resumeWait = 5 * time.Second
+	e.set(t, "autocontinue", "on")
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{})
+	hook := func(pid int) <-chan string {
+		woken := make(chan string, 1)
+		go func() {
+			msg, _ := e.a.resumeAfterSwitch(strings.NewReader(stopRateLimit), pid)
+			woken <- msg
+		}()
+		return woken
+	}
+	earlier := hook(os.Getppid())
+	time.Sleep(100 * time.Millisecond)
+	later := hook(os.Getpid())
+	select {
+	case msg := <-earlier:
+		if msg != "" || e.state(t).StoppedSessions["s1"].Hook != os.Getpid() {
+			t.Fatalf("the earlier one: %q, %+v", msg, e.state(t).StoppedSessions)
 		}
-		earlier := hook()
-		time.Sleep(resumeWait / 2)
-		later := hook()
-		if switched {
-			time.Sleep(resumeWait / 4)
-			e.a.updateState(func(s *state.State) { s.LastSwitch = time.Now() })
-		}
-		first := <-earlier
-		s, listed := e.state(t).StoppedSessions["s1"]
-		if !switched && (first != "" || !s.WakesUntil.After(time.Now())) {
-			t.Errorf("the earlier one gave up: %q, %+v", first, s)
-		}
-		second := <-later
-		if switched && ((first == "") == (second == "") || listed) {
-			t.Errorf("woken by %q and %q, still listed: %v", first, second, listed)
-		}
-		if s, listed := e.state(t).StoppedSessions["s1"]; listed == switched || s.WakesUntil.After(time.Now()) {
-			t.Errorf("switched %v, once both are done: listed %v, %+v", switched, listed, s)
-		}
+	case <-time.After(resumeWait / 2):
+		t.Fatal("the earlier one still waits")
+	}
+	e.a.updateState(func(s *state.State) { s.LastSwitch = time.Now() })
+	if msg := <-later; msg == "" || len(e.state(t).StoppedSessions) != 0 {
+		t.Fatalf("the later one: %q, %+v", msg, e.state(t).StoppedSessions)
+	}
+}
+
+// Nothing is left to wake once the session is closed, or has begun a new chat with /clear: that ends its entry, and the hook.
+func TestResumeEndsWithItsSession(t *testing.T) {
+	e := newSwitchEnv(t)
+	shortResume(t)
+	resumeWait = 5 * time.Second
+	e.set(t, "autocontinue", "on")
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{})
+	e.terminals(t, "s1")
+	woken := make(chan string, 1)
+	go func() {
+		msg, _ := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit))
+		woken <- msg
+	}()
+	time.Sleep(100 * time.Millisecond)
+	e.terminals(t, "s2")
+	if err := e.a.autoSwitch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	e.a.updateState(func(s *state.State) { s.LastSwitch = time.Now() })
+	if msg := <-woken; msg != "" || len(e.state(t).StoppedSessions) != 0 {
+		t.Fatalf("%q, %+v", msg, e.state(t).StoppedSessions)
 	}
 }
 
@@ -473,10 +486,28 @@ func TestResumeWaitsThroughAMistake(t *testing.T) {
 	if msg, err := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); msg != "" || err == nil {
 		t.Fatalf("%q %v", msg, err)
 	}
-	if s, ok := e.state(t).StoppedSessions["s1"]; !ok || s.WakesUntil.After(time.Now()) {
-		t.Fatalf("%v %+v", ok, s)
-	}
 	os.WriteFile(file, []byte(good), 0o600)
+	// nor does one in its own file, which it couldn't note its session in at first
+	e.a.updateState(func(s *state.State) { s.LastSwitch = time.Now().Add(-time.Hour) })
+	file = filepath.Join(paths.Home(), "state.json")
+	good = readFile(t, file)
+	os.WriteFile(file, []byte(`{"autoSwitch": tru`), 0o600)
+	resumeWait = 5 * time.Second
+	woken := make(chan string, 1)
+	go func() {
+		msg, _ := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit))
+		woken <- msg
+	}()
+	time.Sleep(100 * time.Millisecond)
+	os.WriteFile(file, []byte(good), 0o600)
+	time.Sleep(100 * time.Millisecond)
+	if s := e.state(t).StoppedSessions["s1"]; s.Hook != os.Getpid() {
+		t.Fatalf("not noted: %+v", s)
+	}
+	e.a.updateState(func(s *state.State) { s.LastSwitch = time.Now() })
+	if msg := <-woken; msg == "" {
+		t.Fatal("not woken")
+	}
 }
 
 func TestLimitHitWithLastSwitchAhead(t *testing.T) {
@@ -518,7 +549,7 @@ func TestResumeWaitsForClaudeCodeToPickUpTheSwitch(t *testing.T) {
 }
 
 func TestResumeFitsTheHookTimeout(t *testing.T) {
-	if total := resumeWait + resumeSettle + resumePoll; total >= 300*time.Second {
+	if total := recordWait + resumeWait + resumeSettle + 2*resumePoll; total >= 300*time.Second {
 		t.Fatalf("the hook may run %v, past the README's 300 s timeout", total)
 	}
 }
