@@ -45,3 +45,7 @@ func updateSettings(tabs []app.SettingsTab) {
 
 // showSettings opens the Settings window. It needs an updateSettings first.
 func showSettings() { C.baton_settings_show() }
+
+// openWithApp makes a double-click on baton.app open the Settings window while baton runs: macOS starts no second one, it
+// tells this one. Call it once the app has launched.
+func openWithApp() { C.baton_settings_on_reopen() }

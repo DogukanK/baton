@@ -15,7 +15,7 @@ func TestSettingsDefaults(t *testing.T) {
 	got, err := open(t).Settings()
 	want := Settings{ThresholdPct: 95, HysteresisPct: 10, WarnPct: 10, Strategy: "best", Cooldown: 5 * time.Minute, StayWithin: 15 * time.Minute,
 		PollEvery: time.Minute, ReadEvery: 3 * time.Minute, InputIdle: time.Minute, Desktop: "auto", DesktopNotice: 2 * time.Minute, ChatNotice: 10 * time.Minute,
-		Postpone: 30 * time.Minute, Quiet: 5 * time.Minute, Notifications: "all", MenuBar: "account",
+		Postpone: 30 * time.Minute, Quiet: 5 * time.Minute, Notifications: "all", MenuBar: "account", Shortcut: "off",
 		CatchUp: 24 * time.Hour, KeepCopies: 30 * 24 * time.Hour, UpdateCheck: 24 * time.Hour}
 	if err != nil || got != want {
 		t.Fatalf("got %+v, err %v, want %+v", got, err, want)
@@ -26,7 +26,7 @@ func TestSettingsRoundTrip(t *testing.T) {
 	s := open(t)
 	in := Settings{ThresholdPct: 87.5, HysteresisPct: 5, WeeklyPct: 90, WarnPct: 3, Strategy: "order", Cooldown: 150 * time.Second, StayWithin: time.Hour,
 		PollEvery: 30 * time.Second, ReadEvery: 10 * time.Minute, InputIdle: 15 * time.Second, Desktop: "ask", DesktopNotice: time.Minute, ChatNotice: time.Hour,
-		Postpone: 2 * time.Hour, Quiet: 20 * time.Minute, Notifications: "important", MenuBar: "icon",
+		Postpone: 2 * time.Hour, Quiet: 20 * time.Minute, Notifications: "important", MenuBar: "icon", Shortcut: "ctrl+opt+b",
 		CatchUp: 12 * time.Hour, KeepCopies: 90 * 24 * time.Hour, UpdateCheck: 6 * time.Hour, ChatHandoff: true, AutoUpdate: true}
 	if err := s.SaveSettings(in); err != nil {
 		t.Fatal(err)
@@ -275,6 +275,9 @@ func TestSettingValues(t *testing.T) {
 		{"strategy", "order", "order"}, {"strategy", "ORDER", "order"}, {"strategy", "random", ""},
 		{"autoupdate", "on", "on"}, {"autoupdate", "off", "off"}, {"autoupdate", "default", "off"}, {"autoupdate", "maybe", ""},
 		{"autoswitch", "off", "off"}, {"autoswitch", "default", "on"},
+		{"shortcut", "ctrl+opt+b", "ctrl+opt+b"}, {"shortcut", "Command + Alt + 7", "opt+cmd+7"}, {"shortcut", "shift-control-B", "ctrl+shift+b"}, {"shortcut", "⌃⌥B", "ctrl+opt+b"},
+		{"shortcut", "off", "off"}, {"shortcut", "ctrl+b", ""}, {"shortcut", "b", ""}, {"shortcut", "ctrl+ctrl+b", ""}, {"shortcut", "ctrl+opt", ""}, {"shortcut", "ctrl+opt+b+c", ""},
+		{"shortcut", "ctrl+opt+ş", ""}, {"shortcut", "ctrl+opt+f1", ""}, {"shortcut", "", ""},
 	} {
 		x, ok := FindSetting(c.name)
 		if !ok {
@@ -309,11 +312,49 @@ func TestSettingRefusals(t *testing.T) {
 		"keep":       "Pick a time from 1d to 365d, like 30d.",
 		"strategy":   "Pick best or order.",
 		"autoupdate": "Pick on or off.",
+		"shortcut":   "Pick a letter or a digit with at least two of ctrl, opt, shift and cmd, like ctrl+opt+b, or off.",
 	} {
 		x, _ := FindSetting(name)
 		c := DefaultConfig()
 		if err := x.Set(&c, "?"); err == nil || err.Error() != want {
 			t.Errorf("%s: %v, want %s", name, err, want)
+		}
+	}
+}
+
+// A setting that does nothing with the others as they are says why. All of them work with the defaults and auto-continue on.
+func TestSettingsUnused(t *testing.T) {
+	for _, c := range []struct{ set, to, unused string }{
+		{"autocontinue", "on", ""},
+		{"autocontinue", "off", "catchup"},
+		{"autoswitch", "off", "strategy margin cooldown stay quiet warn"},
+		{"desktop", "off", "notice postpone chatnotice quiet away"},
+		{"desktop", "ask", "notice chatnotice quiet away"},
+	} {
+		cfg := DefaultConfig()
+		cfg.AutoContinue = true
+		x, _ := FindSetting(c.set)
+		if err := x.Set(&cfg, c.to); err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]bool{}
+		for _, name := range strings.Fields(c.unused) {
+			want[name] = true
+		}
+		for _, x := range AllSettings {
+			if got := x.Unused != nil && x.Unused(cfg) != ""; got != want[x.Name] {
+				t.Errorf("%s %s: %s unused %v", c.set, c.to, x.Name, got)
+			}
+		}
+	}
+}
+
+func TestShortcutLabel(t *testing.T) {
+	x, _ := FindSetting("shortcut")
+	for in, want := range map[string]string{"off": "Off", "ctrl+opt+b": "⌃⌥B", "cmd+shift+opt+ctrl+0": "⌃⌥⇧⌘0"} {
+		c := DefaultConfig()
+		if err := x.Set(&c, in); err != nil || x.Shown(c) != want {
+			t.Errorf("%s: %s, err %v, want %s", in, x.Shown(c), err, want)
 		}
 	}
 }

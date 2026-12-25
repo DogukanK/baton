@@ -11,6 +11,7 @@ static const CGFloat paneWidth = 760, margin = 20, padding = 12;
 @interface BatonSettings : NSObject <NSToolbarDelegate>
 @property(nonatomic) NSArray<NSDictionary *> *tabs;
 @property(nonatomic) NSWindow *window;
+@property(nonatomic) NSMutableSet<NSString *> *unfolded; // the titles of the tabs that show what is folded away
 @property(nonatomic) NSString *shown; // the title of the tab in front
 @property(nonatomic) NSArray *shape;  // of the tabs the views were made for
 @property(nonatomic) NSMutableDictionary<NSString *, NSView *> *panes;                  // by the tab's title
@@ -193,12 +194,16 @@ static NSTextField *text(NSString *s, CGFloat size, NSColor *color) {
 	return view;
 }
 
-- (NSView *)paneFor:(NSDictionary *)tab {
+// cardFor is a box with the rows of tab that are advanced, or with the others; nil without any.
+- (NSView *)cardFor:(NSDictionary *)tab advanced:(BOOL)advanced {
 	NSStackView *rows = [NSStackView new];
 	rows.orientation = NSUserInterfaceLayoutOrientationVertical;
 	rows.spacing = 0;
 	rows.translatesAutoresizingMaskIntoConstraints = NO;
 	for (NSDictionary *row in tab[@"Rows"]) {
+		if ([row[@"Advanced"] boolValue] != advanced) {
+			continue;
+		}
 		if (rows.arrangedSubviews.count > 0) {
 			NSBox *line = [NSBox new];
 			line.boxType = NSBoxSeparator;
@@ -209,6 +214,9 @@ static NSTextField *text(NSString *s, CGFloat size, NSColor *color) {
 		[rows addArrangedSubview:view];
 		[view.widthAnchor constraintEqualToAnchor:rows.widthAnchor].active = YES;
 	}
+	if (rows.arrangedSubviews.count == 0) {
+		return nil;
+	}
 	NSBox *card = [NSBox new];
 	card.boxType = NSBoxCustom;
 	card.titlePosition = NSNoTitle;
@@ -218,19 +226,63 @@ static NSTextField *text(NSString *s, CGFloat size, NSColor *color) {
 	card.contentViewMargins = NSZeroSize;
 	card.translatesAutoresizingMaskIntoConstraints = NO;
 	[card.contentView addSubview:rows];
-	NSView *pane = [NSView new];
-	[pane addSubview:card];
 	[NSLayoutConstraint activateConstraints:@[
 		[rows.leadingAnchor constraintEqualToAnchor:card.leadingAnchor], // its contentView has a frame, no constraints
 		[rows.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
 		[rows.topAnchor constraintEqualToAnchor:card.topAnchor],
 		[rows.bottomAnchor constraintEqualToAnchor:card.bottomAnchor],
 		[card.widthAnchor constraintEqualToConstant:paneWidth - 2 * margin],
-		[card.leadingAnchor constraintEqualToAnchor:pane.leadingAnchor constant:margin],
-		[card.topAnchor constraintEqualToAnchor:pane.topAnchor constant:margin],
-		[card.bottomAnchor constraintEqualToAnchor:pane.bottomAnchor constant:-margin],
+	]];
+	return card;
+}
+
+- (NSView *)paneFor:(NSDictionary *)tab {
+	NSStackView *cards = [NSStackView new];
+	cards.orientation = NSUserInterfaceLayoutOrientationVertical;
+	cards.alignment = NSLayoutAttributeLeading;
+	cards.spacing = 12;
+	cards.translatesAutoresizingMaskIntoConstraints = NO;
+	NSView *first = [self cardFor:tab advanced:NO], *rest = [self cardFor:tab advanced:YES];
+	if (first != nil) {
+		[cards addArrangedSubview:first];
+	}
+	if (rest != nil) {
+		NSButton *fold = [NSButton buttonWithTitle:@"Advanced" target:self action:@selector(fold:)];
+		fold.identifier = tab[@"Title"];
+		fold.bordered = NO;
+		fold.imagePosition = NSImageLeading;
+		[cards addArrangedSubview:fold];
+		[cards addArrangedSubview:rest];
+		[self showFold:fold card:rest];
+	}
+	NSView *pane = [NSView new];
+	[pane addSubview:cards];
+	[NSLayoutConstraint activateConstraints:@[
+		[cards.leadingAnchor constraintEqualToAnchor:pane.leadingAnchor constant:margin],
+		[cards.topAnchor constraintEqualToAnchor:pane.topAnchor constant:margin],
+		[cards.bottomAnchor constraintEqualToAnchor:pane.bottomAnchor constant:-margin],
 	]];
 	return pane;
+}
+
+// fold shows or hides what is folded away below the button.
+- (void)fold:(NSButton *)button {
+	NSString *title = button.identifier;
+	if ([self.unfolded containsObject:title]) {
+		[self.unfolded removeObject:title];
+	} else {
+		[self.unfolded addObject:title];
+	}
+	[self showFold:button card:((NSStackView *)button.superview).arrangedSubviews.lastObject];
+	[self show:title];
+	[self.window makeFirstResponder:button];
+}
+
+- (void)showFold:(NSButton *)button card:(NSView *)card {
+	BOOL open = [self.unfolded containsObject:button.identifier];
+	card.hidden = !open;
+	button.image = [NSImage imageWithSystemSymbolName:open ? @"chevron.down" : @"chevron.right" accessibilityDescription:nil];
+	button.accessibilityExpanded = open;
 }
 
 // fill puts the values into the controls that are there, so the one the user is on stays.
@@ -243,6 +295,8 @@ static NSTextField *text(NSString *s, CGFloat size, NSColor *color) {
 			}
 			self.helps[row[@"Name"]].stringValue = row[@"Help"];
 			NSControl *control = self.controls[row[@"Name"]];
+			control.enabled = ![row[@"Off"] boolValue];
+			self.labels[row[@"Name"]].textColor = control == nil || control.enabled ? NSColor.labelColor : NSColor.secondaryLabelColor;
 			if ([control isKindOfClass:NSSwitch.class]) {
 				((NSSwitch *)control).state = [row[@"On"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
 			} else if ([row[@"Kind"] isEqualToString:@"menu"]) {
@@ -316,7 +370,7 @@ static CGFloat heightOf(NSView *pane) {
 	for (NSDictionary *tab in self.tabs) {
 		[shape addObject:tab[@"Title"]];
 		for (NSDictionary *row in tab[@"Rows"]) {
-			[shape addObject:@[ row[@"Name"], row[@"Kind"] ]];
+			[shape addObject:@[ row[@"Name"], row[@"Kind"], row[@"Advanced"] ]];
 		}
 	}
 	if ([shape isEqual:self.shape]) {
@@ -354,6 +408,10 @@ static CGFloat heightOf(NSView *pane) {
 	self.window.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace;
 	[self update];
 	[self.window center];
+}
+
+- (void)reopen:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
+	baton_settings_show();
 }
 
 #pragma mark NSToolbarDelegate
@@ -395,6 +453,7 @@ static BatonSettings *settings(void) {
 	static BatonSettings *one;
 	if (one == nil) {
 		one = [BatonSettings new];
+		one.unfolded = [NSMutableSet new];
 	}
 	return one;
 }
@@ -441,5 +500,14 @@ void baton_settings_show(void) {
 		}
 		[NSApp activateIgnoringOtherApps:YES];
 		[settings().window makeKeyAndOrderFront:nil];
+	});
+}
+
+void baton_settings_on_reopen(void) {
+	dispatch_async(dispatch_get_main_queue(), ^{
+		[[NSAppleEventManager sharedAppleEventManager] setEventHandler:settings()
+		                                                   andSelector:@selector(reopen:reply:)
+		                                                 forEventClass:kCoreEventClass
+		                                                    andEventID:kAEReopenApplication];
 	});
 }
