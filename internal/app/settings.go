@@ -103,7 +103,7 @@ func (a *App) ResetConfig() error {
 	err = a.Store.SaveSettings(state.DefaultConfig().Settings)
 	unlock()
 	if err == nil {
-		err = a.updateState(func(s *state.State) { s.AutoSwitch, s.AutoSwitchChosen = true, false })
+		err = a.updateState(func(s *state.State) { s.AutoSwitch = true })
 	}
 	if err != nil {
 		return err

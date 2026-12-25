@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
@@ -71,9 +72,19 @@ func TestConfigureTouchesOnlyItsOwnFile(t *testing.T) {
 	if e.set(t, "threshold", "80"); readFile(t, p) != theirs || !e.state(t).AutoSwitch {
 		t.Fatalf("settings.json: %s, state %+v", readFile(t, p), e.state(t))
 	}
+	// An error means that nothing has changed. Here the file can be read but not written: it is a link into a folder
+	// that takes no new files.
+	if os.Getuid() == 0 {
+		t.Skip("root writes anywhere")
+	}
+	dir := t.TempDir()
 	os.Remove(p)
-	os.Mkdir(p, 0o700) // an error means that nothing has changed
-	if err := e.a.Configure("autoswitch", "off"); err == nil || !e.state(t).AutoSwitch {
+	if err := errors.Join(os.WriteFile(filepath.Join(dir, "settings.json"), []byte(theirs), 0o600), os.Symlink(filepath.Join(dir, "settings.json"), p), os.Chmod(dir, 0o500)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	e.pendingB(t)
+	if err := e.a.Configure("desktop", "off"); err == nil || e.state(t).PendingDesktop == nil {
 		t.Errorf("err %v, state %+v", err, e.state(t))
 	}
 }

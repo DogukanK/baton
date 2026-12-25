@@ -1710,8 +1710,10 @@ func TestAutoContinueCountsOnlyWhenItWakesTheSession(t *testing.T) {
 				keyB: {FetchedAt: time.Now(), FiveHour: &state.Window{Pct: 10, ResetsAt: reset}}})
 			c.change(t, e)
 			e.notes = nil
-			if err := e.a.autoSwitch(context.Background()); err != nil {
-				t.Fatal(err)
+			for range 2 { // it holds for the next look too
+				if err := e.a.autoSwitch(context.Background()); err != nil {
+					t.Fatal(err)
+				}
 			}
 			want, on := "Switched Claude Code from work to home. A session stopped by the limit "+message+".", keyB
 			switch {

@@ -608,6 +608,10 @@ func TestAutoSwitchChosenBeforeTheFirstAccount(t *testing.T) {
 			t.Errorf("%q: before %v, after %v, err %v, want %v", c.before, before, s.AutoSwitch, err, c.on)
 		}
 	}
+	e := newSwitchEnv(t) // off since baton 0.3.0, which didn't note who had turned it off
+	if e.config(t).AutoSwitch {
+		t.Error("an update turned it on")
+	}
 }
 
 // A window whose reset has passed shows 0%, as the switching logic counts it; labels round down; a row whose reads
