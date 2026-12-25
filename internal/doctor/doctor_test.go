@@ -411,8 +411,8 @@ func TestClaudeHooksReadLikeTheShell(t *testing.T) {
 			t.Errorf("%s: the shell finds %q", prog, out)
 		}
 	}
-	// more than one program: baton doesn't guess what comes of it
-	for _, cmd := range []string{`true; $HOME/baton hook`, `$(which baton) hook`, "`which baton` hook", `$HOME/baton hook &`, `$HOME/baton hook | cat`} {
+	// more than one program, or a mistake: baton doesn't guess what comes of it
+	for _, cmd := range []string{`true; $HOME/baton hook`, `$(which baton) hook`, "`which baton` hook", `$HOME/baton hook &`, `$HOME/baton hook | cat`, `$HOME/baton "hook`} {
 		if w := shellWords(cmd); w != nil {
 			t.Errorf("%s: %q", cmd, w)
 		}

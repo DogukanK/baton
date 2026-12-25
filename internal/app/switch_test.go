@@ -1533,12 +1533,15 @@ func TestDesktopIsAskedOnceBeforeTheLimit(t *testing.T) {
 	if switched, reason, err := e.a.TryDesktop(context.Background(), false); switched || err != nil || reason != "account still has room" || e.dt.quits != 1 {
 		t.Fatalf("%v %q %v, quits %d", switched, reason, err, e.dt.quits)
 	}
+	e.a.updateState(func(s *state.State) { s.ClearPending(); s.PendingDesktop = &keyB }) // the next switch gets a try of its own
+	e.a.TryDesktop(context.Background(), false)
+	e.endBackoff()
 	e.setPct(keyA, 100)
 	e.dt.quitErr = nil
 	if switched, reason, err := e.a.TryDesktop(context.Background(), false); !switched || err != nil {
 		t.Fatalf("%v %q %v", switched, reason, err)
 	}
-	if !slices.Equal(e.dt.forced, []bool{false, true}) {
+	if !slices.Equal(e.dt.forced, []bool{false, false, true}) {
 		t.Fatalf("quits forced: %v", e.dt.forced)
 	}
 }

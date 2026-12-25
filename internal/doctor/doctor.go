@@ -388,7 +388,7 @@ func shellWords(cmd string) (words []string) {
 			}
 			add(home)
 			i += len(v) - 1
-		case c == '~' && quote == 0 && !started && strings.HasPrefix(next, "/"):
+		case c == '~' && !started && strings.HasPrefix(next, "/"):
 			add(home)
 		case c == '`' || quote == 0 && strings.IndexByte(";&|<>()*?[#\n", c) >= 0:
 			return nil
