@@ -640,10 +640,11 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 			// back off on any failure, so a daemon poll doesn't re-announce the switch every minute
 			until := time.Now().Add(desktopBackoff)
 			at := until.Local().Format("15:04")
-			again := "at " + at
+			again, waits := "at "+at, false
 			serr := a.updateState(func(s *state.State) {
-				s.DesktopBackoffUntil, s.QuitUnfinished = until, true
-				if s.PendingDesktop != nil && *s.PendingDesktop == target {
+				waits = s.PendingDesktop != nil // else it was called off meanwhile
+				s.DesktopBackoffUntil, s.QuitUnfinished = until, waits
+				if waits && *s.PendingDesktop == target {
 					s.PendingReason = "retrying at " + at
 					if s.NoticeSince.IsZero() { // what they are told below is their notice
 						s.NoticeSince = time.Now()
@@ -653,10 +654,13 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 					again = "when its account is full"
 				}
 			})
-			a.notify("Claude Desktop didn't quit. The switch goes on once it has, and baton asks it again " + again + ".")
 			if errors.Is(err, desktop.ErrQuitRefused) {
 				err = nil // expected outcome (a dialog is open), not a failure
 			}
+			if !waits && serr == nil {
+				return false, changedMeanwhile, err
+			}
+			a.notify("Claude Desktop didn't quit. The switch goes on once it has, and baton asks it again " + again + ".")
 			return false, "retrying at " + at, errors.Join(err, serr)
 		}
 	}
@@ -854,6 +858,16 @@ func (a *App) quitLate(st state.State) bool {
 	return err == nil && !running
 }
 
+// stillQuitting reports whether Desktop may yet quit because a switch asked it to. It counts until the switch would have
+// asked it again: a Desktop that quits later was quit by the user.
+func (a *App) stillQuitting(st state.State) bool {
+	if !ahead(st.DesktopBackoffUntil, time.Now(), desktopBackoff) {
+		return false
+	}
+	running, err := a.Desktop.Running()
+	return err == nil && running
+}
+
 // leaveToDaemon answers TryDesktop when Desktop would have to quit, but started this baton itself (`baton switch` in a
 // Code tab): that would end this process too, halfway through the switch. The daemon does it, once the session is done.
 func (a *App) leaveToDaemon(target state.AccountKey) (bool, string, error) {
@@ -1036,11 +1050,11 @@ func (a *App) keepGoingOn() error {
 }
 
 // nothingToSwitch answers TryDesktop when nothing is pending or Desktop switching is paused. A Desktop baton quit
-// for a switch that has gone away since is relaunched, but never on a half-restored login. Before taking
-// desktop.lock, TryDesktop calls it only when there is nothing to relaunch or repair.
+// for a switch that has gone away since is relaunched, but never on a half-restored login, and not before it has quit.
+// Before taking desktop.lock, TryDesktop calls it only when there is nothing to relaunch or repair.
 func (a *App) nothingToSwitch(st state.State, force bool) (bool, string, error) {
 	var err error
-	if st.RelaunchDesktop && !st.DesktopHalfRestored {
+	if st.RelaunchDesktop && !st.DesktopHalfRestored && !a.stillQuitting(st) {
 		err = a.relaunchDesktop()
 	}
 	if !st.DesktopDisabled || !force && a.leavesDesktop() { // left alone anyway: a pause changes nothing

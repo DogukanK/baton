@@ -588,3 +588,53 @@ func TestShortBreaksDontBringTheNoticeAgainAndAgain(t *testing.T) {
 	}
 	away(60, quiet, 1)
 }
+
+// Desktop can take longer to quit than baton waits. When the user calls the switch off meanwhile it is opened again all the
+// same: it was baton that had it quit. Later than the next try would have been, it is the user who does.
+func TestLateQuitOfASwitchCalledOff(t *testing.T) {
+	for name, c := range map[string]struct {
+		begin func(e *switchEnv)
+		off   string
+	}{
+		"auto-switch's own, auto-switch off":      {func(e *switchEnv) { e.autoPendingB(t); e.a.TryDesktop(context.Background(), false) }, "autoswitch"},
+		"Switch Desktop now, then leave it alone": {func(e *switchEnv) { e.pendingB(t); e.a.TryDesktop(context.Background(), true) }, "desktop"},
+	} {
+		for _, late := range []bool{true, false} {
+			e := newSwitchEnv(t)
+			e.dt.quitErr = desktop.ErrQuitRefused
+			c.begin(e)
+			e.set(t, c.off, "off")
+			e.wantTry(t, "") // still running
+			if !late {
+				e.endBackoff()
+				e.wantTry(t, "")
+			}
+			e.dt.running, e.dt.quitErr = false, nil
+			for range 2 {
+				e.wantTry(t, "")
+			}
+			if st := e.state(t); e.dt.running != late || e.dt.quits != 1 || *st.ActiveDesktop != keyA || st.RelaunchDesktop {
+				t.Errorf("%s, late %v: running %v, %d quits, state %+v", name, late, e.dt.running, e.dt.quits, st)
+			}
+		}
+	}
+}
+
+// Called off while baton waits for the quit, nothing goes on and nothing is asked again.
+func TestCalledOffWhileDesktopQuits(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.autoPendingB(t)
+	e.dt.quitErr = desktop.ErrQuitRefused
+	e.a.Desktop = &hookDesktop{fakeDesktop: e.dt, atQuit: func() { e.set(t, "autoswitch", "off") }}
+	e.notes = nil
+	if switched, reason := e.try(t); switched || reason != changedMeanwhile || !slices.Equal(e.notes, []string{"Switching Claude Desktop to home"}) {
+		t.Fatalf("%v %q, notes %q", switched, reason, e.notes)
+	}
+	if st := e.state(t); st.PendingDesktop != nil || st.QuitUnfinished || !st.RelaunchDesktop {
+		t.Fatalf("state = %+v", st)
+	}
+	e.dt.running = false // now it has
+	if e.wantTry(t, ""); !e.dt.running {
+		t.Fatal("Desktop stays closed")
+	}
+}
