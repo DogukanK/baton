@@ -1194,12 +1194,15 @@ func TestHoldUntested(t *testing.T) {
 }
 
 func TestUntestedDesktopWaitsOnAWarning(t *testing.T) {
+	version := func(v string) {
+		plist := paths.DesktopInfoPlist()
+		os.MkdirAll(filepath.Dir(plist), 0o700)
+		os.WriteFile(plist, []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>`+v+`</string></dict></plist>`), 0o600)
+	}
 	e := newSwitchEnv(t)
 	e.pendingB(t)
-	plist := paths.DesktopInfoPlist()
-	os.MkdirAll(filepath.Dir(plist), 0o700)
-	os.WriteFile(plist, []byte(`<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>99.0.0</string></dict></plist>`), 0o600)
+	version("99.0.0")
 	// the fake Desktop's Cookies isn't a real database, so the cookie checks warn
 	switched, reason, err := e.a.TryDesktop(context.Background(), false)
 	if err != nil || switched || !strings.Contains(reason, "99.0.0 isn't tested yet and the") {
@@ -1207,6 +1210,25 @@ func TestUntestedDesktopWaitsOnAWarning(t *testing.T) {
 	}
 	if switched, _, err := e.a.TryDesktop(context.Background(), true); err != nil || !switched {
 		t.Fatalf("Switch Desktop now = %v %v", switched, err)
+	}
+
+	// One that updates itself as it quits, which takes a while, isn't left closed until somebody opens it.
+	e = newSwitchEnv(t)
+	e.pendingB(t)
+	version("1.0.0")
+	e.dt.quitErr = desktop.ErrQuitRefused
+	e.wantTry(t, "retrying at ")
+	version("99.0.0")
+	e.wantTry(t, "Claude Desktop 99.0.0 isn't tested yet")
+	if e.dt.launches != 0 || !e.state(t).RelaunchDesktop {
+		t.Fatalf("it still quits: %d launches, state %+v", e.dt.launches, e.state(t))
+	}
+	e.dt.running, e.dt.quitErr = false, nil
+	for range 2 {
+		e.wantTry(t, "Claude Desktop 99.0.0 isn't tested yet")
+	}
+	if !e.dt.running || e.dt.launches != 1 || e.dt.quits != 1 {
+		t.Fatalf("running %v, %d launches, %d quits", e.dt.running, e.dt.launches, e.dt.quits)
 	}
 }
 

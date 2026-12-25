@@ -636,50 +636,137 @@ func TestAFailedReadingKeepsTheCountOfNotices(t *testing.T) {
 // Desktop can take longer to quit than baton waits. When the user calls the switch off meanwhile it is opened again all the
 // same: it was baton that had it quit. Later than the next try would have been, it is the user who does.
 func TestLateQuitOfASwitchCalledOff(t *testing.T) {
-	for name, c := range map[string]struct {
-		begin func(e *switchEnv)
-		off   string
-	}{
-		"auto-switch's own, auto-switch off":      {func(e *switchEnv) { e.autoPendingB(t); e.a.TryDesktop(context.Background(), false) }, "autoswitch"},
-		"Switch Desktop now, then leave it alone": {func(e *switchEnv) { e.pendingB(t); e.a.TryDesktop(context.Background(), true) }, "desktop"},
+	ctx := context.Background()
+	itsOwn := func(e *switchEnv) { e.autoPendingB(t); e.a.TryDesktop(ctx, false) }
+	setOff := func(name string) func(e *switchEnv) { return func(e *switchEnv) { e.set(t, name, "off") } }
+	back := func(e *switchEnv) {
+		if err := e.a.SwitchCode(ctx, keyA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, c := range map[string]struct{ begin, off func(e *switchEnv) }{
+		"auto-switch's own, auto-switch off":      {itsOwn, setOff("autoswitch")},
+		"Switch Desktop now, then leave it alone": {func(e *switchEnv) { e.pendingB(t); e.a.TryDesktop(ctx, true) }, setOff("desktop")},
+		"auto-switch's own, switched back":        {itsOwn, back},
+		"the user's own, switched back":           {func(e *switchEnv) { e.pendingB(t); e.a.TryDesktop(ctx, false) }, back},
 	} {
 		for _, late := range []bool{true, false} {
-			e := newSwitchEnv(t)
-			e.dt.quitErr = desktop.ErrQuitRefused
-			c.begin(e)
-			e.set(t, c.off, "off")
-			e.wantTry(t, "") // still running
-			if !late {
-				e.endBackoff()
-				e.wantTry(t, "")
-			}
-			e.dt.running, e.dt.quitErr = false, nil
-			for range 2 {
-				e.wantTry(t, "")
-			}
-			if st := e.state(t); e.dt.running != late || e.dt.quits != 1 || *st.ActiveDesktop != keyA || st.RelaunchDesktop {
-				t.Errorf("%s, late %v: running %v, %d quits, state %+v", name, late, e.dt.running, e.dt.quits, st)
+			for looks := range 3 { // before it quits
+				e := newSwitchEnv(t)
+				e.dt.quitErr = desktop.ErrQuitRefused
+				c.begin(e)
+				c.off(e)
+				for range looks {
+					e.wantTry(t, "")
+				}
+				if !late {
+					e.endBackoff()
+					e.wantTry(t, "")
+				}
+				e.dt.running, e.dt.quitErr = false, nil
+				for range 2 {
+					e.wantTry(t, "")
+				}
+				if st := e.state(t); e.dt.running != late || e.dt.quits != 1 || *st.ActiveDesktop != keyA || st.PendingDesktop != nil || st.RelaunchDesktop || st.QuitUnfinished {
+					t.Errorf("%s, late %v, %d looks: running %v, %d quits, state %+v", name, late, looks, e.dt.running, e.dt.quits, st)
+				}
+				// that is over: the next switch waits for nothing
+				e.dt.running = true
+				e.set(t, "desktop", "auto")
+				e.pendingB(t)
+				if switched, reason := e.try(t); !switched {
+					t.Errorf("%s, late %v, %d looks: the next switch: %q", name, late, looks, reason)
+				}
 			}
 		}
 	}
 }
 
-// Called off while baton waits for the quit, nothing goes on and nothing is asked again.
+// The Mac can sleep while Desktop quits. If Desktop is closed when baton looks again, it quit for the switch. If it runs, it
+// didn't, and what it does from then on is the user's doing.
+func TestDesktopQuitsWhileNobodyLooks(t *testing.T) {
+	for _, c := range []struct {
+		calledOff, running bool
+		quits, launches    int
+		on                 state.AccountKey
+	}{
+		{true, true, 1, 0, keyA},
+		{true, false, 1, 1, keyA},
+		{false, true, 2, 1, keyB}, // asked again
+		{false, false, 1, 1, keyB},
+	} {
+		e := newSwitchEnv(t)
+		e.autoPendingB(t)
+		e.dt.quitErr = desktop.ErrQuitRefused
+		e.try(t)
+		e.dt.running, e.dt.quitErr = c.running, nil
+		e.a.updateState(func(s *state.State) {
+			if s.DesktopBackoffUntil = time.Now().Add(-3 * time.Hour); c.calledOff {
+				s.ClearPending()
+			}
+		})
+		e.try(t)
+		if st := e.state(t); !e.dt.running || e.dt.quits != c.quits || e.dt.launches != c.launches || *st.ActiveDesktop != c.on || st.RelaunchDesktop || st.QuitUnfinished {
+			t.Errorf("%+v: running %v, %d quits, %d launches, state %+v", c, e.dt.running, e.dt.quits, e.dt.launches, st)
+		}
+	}
+}
+
+// Called off and wanted again while Desktop still quits, the switch goes on once it has.
+func TestCalledOffAndOnAgainWhileDesktopQuits(t *testing.T) {
+	for _, c := range [][3]string{{"autoswitch", "off", "on"}, {"desktop", "off", "auto"}} {
+		e := newSwitchEnv(t)
+		look := func() {
+			t.Helper()
+			if err := e.a.autoSwitch(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.setPct(keyB, 10)
+		e.autoPendingB(t)
+		e.dt.quitErr = desktop.ErrQuitRefused
+		look()
+		for _, v := range c[1:] {
+			e.set(t, c[0], v)
+			look()
+		}
+		if st := e.state(t); st.PendingDesktop == nil || !strings.HasPrefix(st.PendingReason, "retrying at ") {
+			t.Fatalf("%s: %+v", c[0], st)
+		}
+		e.dt.running, e.dt.quitErr = false, nil // now it has
+		look()
+		if e.dt.quits != 1 {
+			t.Errorf("%s: asked %d times", c[0], e.dt.quits)
+		}
+		e.wantDesktopOn(t, keyB, 1)
+	}
+}
+
+// Called off while baton waits for the quit, nothing goes on, and nothing is said to.
 func TestCalledOffWhileDesktopQuits(t *testing.T) {
-	e := newSwitchEnv(t)
-	e.autoPendingB(t)
-	e.dt.quitErr = desktop.ErrQuitRefused
-	e.a.Desktop = &hookDesktop{fakeDesktop: e.dt, atQuit: func() { e.set(t, "autoswitch", "off") }}
-	e.notes = nil
-	if switched, reason := e.try(t); switched || reason != changedMeanwhile || !slices.Equal(e.notes, []string{"Switching Claude Desktop to home"}) {
-		t.Fatalf("%v %q, notes %q", switched, reason, e.notes)
-	}
-	if st := e.state(t); st.PendingDesktop != nil || st.QuitUnfinished || !st.RelaunchDesktop {
-		t.Fatalf("state = %+v", st)
-	}
-	e.wantTry(t, "")
-	e.dt.running = false // now it has
-	if e.wantTry(t, ""); !e.dt.running {
-		t.Fatal("Desktop stays closed")
+	for name, off := range map[string]func(e *switchEnv){
+		"auto-switch off": func(e *switchEnv) { e.set(t, "autoswitch", "off") },
+		"switched back": func(e *switchEnv) {
+			if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+				t.Error(err)
+			}
+		},
+	} {
+		e := newSwitchEnv(t)
+		e.autoPendingB(t)
+		e.dt.quitErr = desktop.ErrQuitRefused
+		e.a.Desktop = &hookDesktop{fakeDesktop: e.dt, atQuit: func() { off(e) }}
+		e.notes = nil
+		if switched, reason := e.try(t); switched || reason != changedMeanwhile || !slices.Equal(e.notes, []string{"Switching Claude Desktop to home"}) {
+			t.Fatalf("%s: %v %q, notes %q", name, switched, reason, e.notes)
+		}
+		e.wantTry(t, "")
+		if st := e.state(t); st.PendingDesktop != nil || !st.QuitUnfinished || !st.RelaunchDesktop {
+			t.Fatalf("%s: state = %+v", name, st)
+		}
+		e.dt.running = false // now it has
+		if e.wantTry(t, ""); !e.dt.running {
+			t.Fatalf("%s: Desktop stays closed", name)
+		}
 	}
 }

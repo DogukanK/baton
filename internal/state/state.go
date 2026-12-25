@@ -113,13 +113,14 @@ type State struct {
 	NoticeSince           time.Time                 `json:"noticeSince"`                   // when the user was told Desktop would restart: the notice runs from here
 	NoticeAsks            bool                      `json:"noticeAsks,omitempty"`          // that was a question, which says nothing about when
 	EarlyTold             int                       `json:"earlyTold,omitempty"`           // how often they were told of a restart at a quiet moment that then passed
+	EarlyRefused          bool                      `json:"earlyRefused,omitempty"`        // Desktop wouldn't quit at such a moment: this switch waits until its account is full
 	RelaunchDesktop       bool                      `json:"relaunchDesktop,omitempty"`     // baton quit Desktop for a switch and owes it a relaunch
 	DesktopHalfRestored   bool                      `json:"desktopHalfRestored,omitempty"` // a restore of Desktop's login began and didn't finish: never start Desktop on it
 	LoginCheck            *LoginCheck               `json:"loginCheck,omitempty"`
 	LastSwitch            time.Time                 `json:"lastSwitch"`
 	StoppedSessions       map[string]StoppedSession `json:"stoppedSessions,omitempty"` // of Claude Code, by id
 	DesktopBackoffUntil   time.Time                 `json:"desktopBackoffUntil"`
-	QuitUnfinished        bool                      `json:"quitUnfinished,omitempty"` // baton gave up waiting for Desktop to quit: that backoff ends once it has
+	QuitUnfinished        bool                      `json:"quitUnfinished,omitempty"` // baton gave up waiting for that: Desktop may still quit until DesktopBackoffUntil, which ends once it has
 	AutoSwitch            bool                      `json:"autoSwitch"`
 	AutoSwitchChosen      bool                      `json:"autoSwitchChosen,omitempty"` // by the user: adding the first account doesn't turn it on
 	NotifiedAllExhausted  bool                      `json:"notifiedAllExhausted"`
@@ -157,7 +158,7 @@ func (st *State) WantNow() {
 // ClearPending drops the pending Desktop switch and everything that times it.
 func (st *State) ClearPending() {
 	st.PendingDesktop, st.PendingReason, st.PendingSince, st.PostponedUntil, st.PendingManual = nil, "", time.Time{}, time.Time{}, false
-	st.PendingAsked, st.NoticeSince, st.NoticeAsks, st.EarlyTold, st.QuitUnfinished = false, time.Time{}, false, 0, false
+	st.PendingAsked, st.NoticeSince, st.NoticeAsks, st.EarlyTold, st.EarlyRefused = false, time.Time{}, false, 0, false
 }
 
 type Store struct {

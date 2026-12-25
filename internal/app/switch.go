@@ -405,7 +405,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	if noDesktop() { // whatever was pending, owed or half done went with it
 		err := a.updateState(func(s *state.State) {
 			s.ClearPending()
-			s.RelaunchDesktop, s.DesktopHalfRestored = false, false
+			s.RelaunchDesktop, s.QuitUnfinished, s.DesktopHalfRestored = false, false, false
 		})
 		if force {
 			reason = "Claude Desktop has no data on this Mac"
@@ -413,6 +413,9 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		return false, reason, err
 	}
 	if st, err = a.checkHalfRestored(st); err != nil {
+		return false, "", err
+	}
+	if st, err = a.checkQuit(st); err != nil {
 		return false, "", err
 	}
 	if !force && upToSettings(st) {
@@ -479,7 +482,9 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 			check = newLoginCheck(target, chats)
 		}
 		err = a.updateState(func(s *state.State) {
-			s.ActiveDesktop, s.DesktopBackoffUntil = &target, time.Time{}
+			if s.ActiveDesktop = &target; !s.QuitUnfinished {
+				s.DesktopBackoffUntil = time.Time{}
+			}
 			if check != nil {
 				s.LoginCheck = check
 			}
@@ -496,7 +501,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 
 	if !force {
 		if why := a.DesktopUntested(); why != "" && !st.DesktopHalfRestored { // a half-restored login itself makes checks warn
-			return wait(why, nil)
+			return wait(why, a.reopen(st)) // it can have updated itself as it quit
 		}
 		// The backoff holds while Desktop is quit too, so a failing step isn't retried every tick. But a Desktop that only
 		// took longer to quit is ready now, and closed until the switch is done.
@@ -508,7 +513,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	if err != nil {
 		return wait("can't tell if Claude Desktop is running", err)
 	}
-	if running && st.RelaunchDesktop { // it didn't quit last time, or was opened since: nothing to reopen
+	if running && st.RelaunchDesktop && !st.QuitUnfinished { // opened since
 		if err := a.updateState(func(s *state.State) { s.RelaunchDesktop = false }); err != nil {
 			return false, "", err
 		}
@@ -523,10 +528,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	signIn := !force && !st.PendingManual && !st.DesktopHalfRestored && !savedDesktop(accts, target)
 	signInMsg := "Desktop needs you to sign in to " + a.displayName(target)
 	if signIn && !running {
-		if st.RelaunchDesktop { // baton had quit it, for a switch to another account
-			return wait(signInMsg, a.relaunchDesktop())
-		}
-		return wait(signInMsg, nil)
+		return wait(signInMsg, a.reopen(st)) // baton can have quit it for a switch to another account
 	}
 	early := false // Desktop's account isn't full yet: nobody waits for this switch
 	if running && !force {
@@ -649,10 +651,9 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 			at := until.Local().Format("15:04")
 			again, waits := "at "+at, false
 			serr := a.updateState(func(s *state.State) {
-				waits = s.PendingDesktop != nil // else it was called off meanwhile
-				s.DesktopBackoffUntil, s.QuitUnfinished = until, waits
-				if waits && *s.PendingDesktop == target {
-					s.PendingReason = "retrying at " + at
+				s.DesktopBackoffUntil, s.QuitUnfinished = until, true
+				if waits = s.PendingDesktop != nil && *s.PendingDesktop == target; waits { // else it was called off meanwhile
+					s.PendingReason, s.EarlyRefused = "retrying at "+at, s.EarlyRefused || early
 					if s.NoticeSince.IsZero() { // what they are told below is their notice
 						s.NoticeSince = time.Now()
 					}
@@ -856,6 +857,23 @@ func setDesktop(accts []state.Account, uuid string, has bool) {
 	}
 }
 
+// checkQuit drops what baton owes a Desktop that didn't quit in time and still runs when the switch would ask it again: it
+// didn't quit for baton, and if it does later, the user quit it. One that is closed at the first look after that counts as
+// having quit for the switch, since the Mac sleeping is what mostly keeps baton from looking. The caller holds desktop.lock.
+func (a *App) checkQuit(st state.State) (state.State, error) {
+	if !st.QuitUnfinished || ahead(st.DesktopBackoffUntil, time.Now(), desktopBackoff) {
+		return st, nil
+	}
+	if running, err := a.Desktop.Running(); err != nil || !running {
+		return st, nil
+	}
+	err := a.updateState(func(s *state.State) {
+		s.RelaunchDesktop, s.QuitUnfinished = false, false
+		st = *s
+	})
+	return st, err
+}
+
 // quitLate reports whether Desktop, which didn't quit in time when a switch asked it to, has quit since.
 func (a *App) quitLate(st state.State) bool {
 	if !st.QuitUnfinished {
@@ -865,14 +883,12 @@ func (a *App) quitLate(st state.State) bool {
 	return err == nil && !running
 }
 
-// stillQuitting reports whether Desktop may yet quit because a switch asked it to. It counts until the switch would have
-// asked it again: a Desktop that quits later was quit by the user.
-func (a *App) stillQuitting(st state.State) bool {
-	if !ahead(st.DesktopBackoffUntil, time.Now(), desktopBackoff) {
-		return false
+// reopen opens a Desktop that baton quit for a switch which doesn't go on now, but not before it has quit.
+func (a *App) reopen(st state.State) error {
+	if !st.RelaunchDesktop || st.DesktopHalfRestored || st.QuitUnfinished && !a.quitLate(st) {
+		return nil
 	}
-	running, err := a.Desktop.Running()
-	return err == nil && running
+	return a.relaunchDesktop()
 }
 
 // leaveToDaemon answers TryDesktop when Desktop would have to quit, but started this baton itself (`baton switch` in a
@@ -1060,10 +1076,7 @@ func (a *App) keepGoingOn() error {
 // for a switch that has gone away since is relaunched, but never on a half-restored login, and not before it has quit.
 // Before taking desktop.lock, TryDesktop calls it only when there is nothing to relaunch or repair.
 func (a *App) nothingToSwitch(st state.State, force bool) (bool, string, error) {
-	var err error
-	if st.RelaunchDesktop && !st.DesktopHalfRestored && !a.stillQuitting(st) {
-		err = a.relaunchDesktop()
-	}
+	err := a.reopen(st)
 	if !st.DesktopDisabled || !force && a.leavesDesktop() { // left alone anyway: a pause changes nothing
 		return false, "", err
 	}
@@ -1112,7 +1125,11 @@ func (a *App) relaunchDesktop() error {
 			return err
 		}
 	}
-	return a.updateState(func(s *state.State) { s.RelaunchDesktop = false })
+	return a.updateState(func(s *state.State) {
+		if s.RelaunchDesktop = false; s.QuitUnfinished { // it has quit after all: the next switch needn't wait
+			s.QuitUnfinished, s.DesktopBackoffUntil = false, time.Time{}
+		}
+	})
 }
 
 // backupUnsaved copies Desktop's login aside when it is about to be replaced without a snapshot but still has
@@ -1172,7 +1189,7 @@ func (a *App) commitDesktop(target state.AccountKey, savedUUID string, works boo
 		}
 	}
 	a.logf("switched Claude Desktop to %s", target.AccountUUID)
-	st.ActiveDesktop, st.DesktopBackoffUntil, st.DesktopHalfRestored = &target, time.Time{}, false
+	st.ActiveDesktop, st.DesktopBackoffUntil, st.QuitUnfinished, st.DesktopHalfRestored = &target, time.Time{}, false, false
 	st.LoginCheck = newLoginCheck(target, chats)
 	if st.PendingDesktop != nil && *st.PendingDesktop == target {
 		st.ClearPending()
@@ -1282,7 +1299,7 @@ func (a *App) restartInputs(st state.State, set state.Settings, target state.Acc
 		room = err == nil && !engine.Exhausted(u, set, in.Now)
 		full := engine.RealLimit
 		// Before that it may go too, if nobody notices. Once it wouldn't quit for that, it isn't asked again.
-		if early && set.Quiet > 0 && !in.CurrentLimited && st.AutoSwitch && !st.QuitUnfinished && engine.LeavesEarly(u, us[target], set, in.Now) {
+		if early && set.Quiet > 0 && !in.CurrentLimited && st.AutoSwitch && !st.EarlyRefused && engine.LeavesEarly(u, us[target], set, in.Now) {
 			in.NearLimit, full = true, engine.SwitchPoint(set)
 			long := set.Quiet << min(st.EarlyTold, 10) // twice as long after each notice that the user came back to
 			in.Quiet = a.quiet(tab, min(d, in.Now.Sub(tab.Changed)) >= long)
