@@ -190,6 +190,8 @@ type SettingsRow struct {
 	Choices     []state.Choice // RowChoice
 	Type        string         // RowChoice: what to say when the user wants to type a value; "": they can't
 	Button      string         // RowButton, RowMenu: its title
+	Off         bool           // it does nothing now
+	Advanced    bool           // folded away
 	Items       []RowItem      // RowMenu
 	Confirm     string         // RowButton: what to ask first
 }
@@ -230,7 +232,6 @@ const generalTab, accountsTab, troubleTab = "General", "Accounts", "Troubleshoot
 var tabIcons = map[string]string{
 	generalTab:           "gearshape",
 	accountsTab:          "person.2",
-	"Switching":          "arrow.left.arrow.right",
 	"Claude Desktop":     "macwindow",
 	"Notifications":      "bell",
 	"Chats and sessions": "bubble.left.and.bubble.right",
@@ -253,7 +254,6 @@ func (a *App) SettingsTabs(rows []Row, c state.Config, st state.State, mistake e
 		Help: "Saves the account Claude Code is logged in to now."})
 	reset := SettingsRow{Name: ActReset, Label: "Reset all settings", Help: "Your accounts stay as they are.", Kind: RowButton, Button: "Reset…",
 		Confirm: "Put every setting back to its default?"}
-	doctor := SettingsRow{Name: ActDoctor, Label: "Doctor", Help: "Checks in Terminal whether everything baton needs is in order.", Kind: RowButton, Button: "Run Doctor"}
 	log := SettingsRow{Name: ActOpenLog, Label: "Log", Help: "What baton did and why. It never contains tokens, emails or chat text.", Kind: RowButton, Button: "Open Log"}
 	if mistake != nil {
 		add(generalTab,
@@ -262,7 +262,7 @@ func (a *App) SettingsTabs(rows []Row, c state.Config, st state.State, mistake e
 			SettingsRow{Name: ActOpenSettings, Label: "Fix it yourself", Help: "The file is ~/.baton/settings.json.", Kind: RowButton, Button: "Open File"},
 			reset)
 		add(accountsTab, accounts...)
-		add(troubleTab, doctor, log)
+		add(troubleTab, append(a.checkRows(), log)...)
 		return tabs
 	}
 	add(generalTab)
@@ -271,13 +271,19 @@ func (a *App) SettingsTabs(rows []Row, c state.Config, st state.State, mistake e
 		add(cmp.Or(x.Group, generalTab), settingRow(x, c))
 	}
 	add("Updates", SettingsRow{Name: ActCheckUpdate, Label: "Look for a new version", Help: lastCheck(st, a.clock()) + ".", Kind: RowButton, Button: "Check Now"})
-	add(troubleTab, doctor, log, reset)
+	add(troubleTab, append(a.checkRows(), log, reset)...)
 	return tabs
 }
 
 // settingRow is x in the Settings window: a switch for on and off, else the values to pick from.
 func settingRow(x state.Setting, c state.Config) SettingsRow {
-	row := SettingsRow{Name: x.Name, Label: x.Label, Help: sentence(x.Help)}
+	row := SettingsRow{Name: x.Name, Label: x.Label, Help: sentence(x.Help), Advanced: x.Advanced}
+	if x.Unused != nil {
+		if why := x.Unused(c); why != "" {
+			row.Off = true
+			row.Help += " Not used now: " + why + "."
+		}
+	}
 	if on, ok := x.Value(c).(bool); ok {
 		row.Kind, row.On = RowSwitch, on
 		return row

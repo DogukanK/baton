@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -335,8 +336,11 @@ func (e *env) row(t *testing.T, name string) (tab string, row SettingsRow) {
 func TestSettingsTabsSetEverySetting(t *testing.T) {
 	e := newEnv(t)
 	for _, x := range state.AllSettings {
+		e.set(t, "autoswitch", "on") // else some have no use
+		e.set(t, "autocontinue", "on")
+		e.set(t, "desktop", "auto")
 		tab, row := e.row(t, x.Name)
-		if tab != cmp.Or(x.Group, "General") || row.Label != x.Label || row.Help != sentence(x.Help) {
+		if tab != cmp.Or(x.Group, "General") || row.Label != x.Label || row.Help != sentence(x.Help) || row.Off || row.Advanced != x.Advanced {
 			t.Errorf("%s on %s: %+v", x.Name, tab, row)
 		}
 		if row.Kind == RowSwitch {
@@ -401,7 +405,50 @@ func TestSettingsTabsShape(t *testing.T) {
 			}
 		}
 	}
-	if want := []string{"General", "Accounts", "Switching", "Claude Desktop", "Notifications", "Chats and sessions", "Updates", "Troubleshooting"}; !slices.Equal(titles, want) {
+	if want := []string{"General", "Accounts", "Claude Desktop", "Notifications", "Chats and sessions", "Updates", "Troubleshooting"}; !slices.Equal(titles, want) {
 		t.Errorf("tabs %q, want %q", titles, want)
+	}
+}
+
+func TestSettingsTabsUnused(t *testing.T) {
+	e := newEnv(t)
+	e.set(t, "desktop", "off")
+	if _, row := e.row(t, "postpone"); !row.Off || row.Help != "How long Postpone holds a restart back. Not used now: baton leaves Claude Desktop alone." {
+		t.Errorf("%+v", row)
+	}
+}
+
+// The window has what the doctor found, without the checks that passed.
+func TestDoctorInTheWindow(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.a.run = func(string, ...string) ([]byte, error) { return nil, errors.New("not loaded") }
+	if _, row := e.row(t, ActDoctor); row.Off || row.Help != "Checks whether everything baton needs is in order." {
+		t.Errorf("%+v", row)
+	}
+	e.a.RunChecks(context.Background(), func() {
+		if _, row := e.row(t, ActDoctor); !row.Off || row.Help != "Checking…" {
+			t.Errorf("%+v", row)
+		}
+		e.a.RunChecks(context.Background(), func() { t.Error("a second one started") })
+	})
+	tab, row := e.row(t, "check Login item")
+	if tab != "Troubleshooting" || row.Label != "! Login item" || row.Help != "baton won't start at login. Run baton install." || row.Kind != RowText {
+		t.Errorf("%s: %+v", tab, row)
+	}
+	bad := 0
+	for _, x := range e.a.SettingsTabs(nil, e.config(t), e.state(t), nil) {
+		for _, r := range x.Rows {
+			if strings.HasPrefix(r.Name, "check ") && r.Name != ActCheckUpdate {
+				bad++
+			}
+		}
+	}
+	all := len(e.a.checks)
+	if _, row := e.row(t, ActDoctor); row.Off || bad == 0 || !strings.HasPrefix(row.Help, fmt.Sprintf("%d of %d checks passed at ", all-bad, all)) {
+		t.Errorf("%d bad: %+v", bad, row)
+	}
+	e.a.checks = []doctor.Check{{Name: "one", OK: true}, {Name: "two", OK: true, Detail: "version 24"}}
+	if _, row := e.row(t, ActDoctor); !strings.HasPrefix(row.Help, "All 2 checks passed at ") {
+		t.Errorf("%+v", row)
 	}
 }

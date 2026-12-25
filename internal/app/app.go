@@ -11,6 +11,7 @@ import (
 
 	"github.com/DogukanK/baton/internal/chats"
 	"github.com/DogukanK/baton/internal/desktop"
+	"github.com/DogukanK/baton/internal/doctor"
 	"github.com/DogukanK/baton/internal/keychain"
 	"github.com/DogukanK/baton/internal/oauth"
 	"github.com/DogukanK/baton/internal/state"
@@ -32,6 +33,9 @@ type App struct {
 	// AskKeepSessions asks KeepSessionsQuestion and waits for the answer; ok is false without one. Nil: never ask.
 	AskKeepSessions func(ctx context.Context) (on, ok bool)
 
+	checks         []doctor.Check // the last RunChecks; guarded by mu
+	checked        time.Time      // when that was; guarded by mu
+	checking       bool           // one is running; guarded by mu
 	mu             sync.Mutex
 	ticking        sync.Mutex   // held by each daemon tick; ImportFromMenu and InstallUpdate hold it to pause the loop. Taken before busy
 	busy           sync.RWMutex // read-held by Work; RunDaemon takes it to wait for all of it. Never nested. Taken before the store lock

@@ -1,6 +1,7 @@
 package state
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +30,7 @@ type Settings struct {
 	Quiet                          time.Duration // 0: Desktop never leaves an account that isn't full
 	Notifications                  string        // NotifyAll or NotifyImportant
 	MenuBar                        string        // BarAccount, BarBoth, BarUsage or BarIcon
+	Shortcut                       string        // the keys for Switch to best, like "ctrl+opt+b", or "off"
 	AutoContinue                   bool
 	CatchUp                        time.Duration // how long ago a limit may have stopped a chat for AutoContinue to take it up
 	ChatHandoff                    bool
@@ -78,12 +80,14 @@ type Config struct {
 
 // Setting is one thing the user can change.
 type Setting struct {
-	Name    string   // in `baton config <name> <value>`
-	Group   string   // its tab in the Settings window; "": General
-	Label   string   // in the window
-	Help    string   // what it does, in a line
-	Default string   // as Set takes it
-	Offer   []string // what the window offers of a number or a time, as Set takes it
+	Name     string                // in `baton config <name> <value>`
+	Group    string                // its tab in the Settings window; "": General
+	Label    string                // in the window
+	Help     string                // what it does, in a line
+	Default  string                // as Set takes it
+	Offer    []string              // what the window offers of a number or a time, as Set takes it
+	Advanced bool                  // few people need it: the window has it folded away
+	Unused   func(c Config) string // why it does nothing with the others as they are, like "Auto-switch is off"; "" or nil: it does
 	values
 	key string // in settings.json; "" when it isn't there
 	at  func(c *Config) any
@@ -100,52 +104,56 @@ var AllSettings = []Setting{
 	{Name: "weekly", Label: "Weekly limit", Default: "same", values: percent(20, 100, "same", "Same as Switch at"), Offer: []string{"same", "80%", "90%", "95%", "98%", "100%"},
 		Help: "the switch point of the 7-day limit, if it should have its own",
 		key:  "weeklyPct", at: func(c *Config) any { return &c.WeeklyPct }},
-	{Name: "strategy", Label: "Next account", Default: StrategyBest, values: oneOf{{StrategyBest, "The one with the most room"}, {StrategyOrder, "The next one in order"}},
+	{Name: "strategy", Unused: manual, Label: "Next account", Default: StrategyBest, values: oneOf{{StrategyBest, "The one with the most room"}, {StrategyOrder, "The next one in order"}},
 		Help: "which account comes next",
 		key:  "strategy", at: func(c *Config) any { return &c.Strategy }},
 	{Name: "menubar", Label: "Menu bar", Default: BarAccount, values: oneOf{{BarAccount, "Account and 5-hour usage"}, {BarBoth, "Account, 5-hour and weekly usage"}, {BarUsage, "5-hour usage"}, {BarIcon, "Only the icon"}},
 		Help: "what the menu bar shows",
 		key:  "menuBar", at: func(c *Config) any { return &c.MenuBar }},
 
-	{Name: "margin", Group: "Switching", Label: "Room the next account needs", Default: "10", values: points(0, 50, "", ""), Offer: []string{"5", "10", "20", "30"},
+	{Name: "shortcut", Label: "Shortcut for Switch to best", Default: "off", values: keys{}, Offer: []string{"off", "ctrl+opt+b", "ctrl+opt+s", "ctrl+opt+cmd+b"},
+		Help: "keys that switch to the account with the most room, in any app",
+		key:  "shortcut", at: func(c *Config) any { return &c.Shortcut }},
+
+	{Name: "margin", Advanced: true, Unused: manual, Label: "Room the next account needs", Default: "10", values: points(0, 50, "", ""), Offer: []string{"5", "10", "20", "30"},
 		Help: "how many points below the switch point the next account has to be, up to half of it",
 		key:  "hysteresisPct", at: func(c *Config) any { return &c.HysteresisPct }},
-	{Name: "cooldown", Group: "Switching", Label: "Pause between switches", Default: "5m", values: span(10*time.Second, 24*time.Hour, "off", "None"), Offer: []string{"off", "1m", "5m", "15m", "1h"},
+	{Name: "cooldown", Advanced: true, Unused: manual, Label: "Pause between switches", Default: "5m", values: span(10*time.Second, 24*time.Hour, "off", "None"), Offer: []string{"off", "1m", "5m", "15m", "1h"},
 		Help: "how long auto-switch rests after a switch, 5m at most once the account is used up",
 		key:  "cooldown", at: func(c *Config) any { return &c.Cooldown }},
-	{Name: "stay", Group: "Switching", Label: "Stay if there is room again within", Default: "15m", values: span(time.Minute, 5*time.Hour, "off", "Don't wait"), Offer: []string{"off", "5m", "15m", "30m", "1h"},
+	{Name: "stay", Advanced: true, Unused: manual, Label: "Stay if there is room again within", Default: "15m", values: span(time.Minute, 5*time.Hour, "off", "Don't wait"), Offer: []string{"off", "5m", "15m", "30m", "1h"},
 		Help: "don't leave a full account that has room again within this time, unless work goes on by itself after a switch",
 		key:  "stayWithin", at: func(c *Config) any { return &c.StayWithin }},
-	{Name: "poll", Group: "Switching", Label: "Look whether to switch every", Default: "1m", values: span(20*time.Second, 3*time.Minute, "", ""), Offer: []string{"30s", "1m", "2m", "3m"}, // Claude Code's hook waits 4 minutes for a switch
+	{Name: "poll", Advanced: true, Label: "Look whether to switch every", Default: "1m", values: span(20*time.Second, 3*time.Minute, "", ""), Offer: []string{"30s", "1m", "2m", "3m"}, // Claude Code's hook waits 4 minutes for a switch
 		Help: "how often baton looks whether there is something to do",
 		key:  "pollEvery", at: func(c *Config) any { return &c.PollEvery }},
-	{Name: "refresh", Group: "Switching", Label: "Read each account's usage every", Default: "3m", values: span(3*time.Minute, time.Hour, "", ""), Offer: []string{"3m", "5m", "10m", "30m"}, // the server answers about 28 times an hour
+	{Name: "refresh", Advanced: true, Label: "Read each account's usage every", Default: "3m", values: span(3*time.Minute, time.Hour, "", ""), Offer: []string{"3m", "5m", "10m", "30m"}, // the server answers about 28 times an hour
 		Help: "how often baton asks Claude how full an account is; asked more often than 3m it stops answering",
 		key:  "readEvery", at: func(c *Config) any { return &c.ReadEvery }},
 
 	{Name: "desktop", Group: "Claude Desktop", Label: "Claude Desktop", Default: DesktopAuto, values: oneOf{{DesktopAuto, "Switch it when it's safe"}, {DesktopAsk, "Ask me before restarting it"}, {DesktopOff, "Leave it alone"}},
 		Help: "what baton does with Claude Desktop",
 		key:  "desktop", at: func(c *Config) any { return &c.Desktop }},
-	{Name: "notice", Group: "Claude Desktop", Label: "Tell me before it restarts", Default: "2m", values: span(30*time.Second, 24*time.Hour, "off", "Don't tell me"), Offer: []string{"off", "1m", "2m", "5m", "10m"},
+	{Name: "notice", Group: "Claude Desktop", Unused: asksFirst, Label: "Tell me before it restarts", Default: "2m", values: span(30*time.Second, 24*time.Hour, "off", "Don't tell me"), Offer: []string{"off", "1m", "2m", "5m", "10m"},
 		Help: "how long before a restart baton tells you",
 		key:  "desktopNotice", at: func(c *Config) any { return &c.DesktopNotice }},
-	{Name: "chatnotice", Group: "Claude Desktop", Label: "If a chat waits for your answer", Default: "10m", values: span(30*time.Second, 24*time.Hour, "off", "No extra time"), Offer: []string{"off", "5m", "10m", "30m", "1h"},
+	{Name: "chatnotice", Group: "Claude Desktop", Advanced: true, Unused: asksFirst, Label: "If a chat waits for your answer", Default: "10m", values: span(30*time.Second, 24*time.Hour, "off", "No extra time"), Offer: []string{"off", "5m", "10m", "30m", "1h"},
 		Help: "how long before a restart baton tells you when a chat waits for your answer, which would be lost",
 		key:  "chatNotice", at: func(c *Config) any { return &c.ChatNotice }},
-	{Name: "postpone", Group: "Claude Desktop", Label: "Postpone for", Default: "30m", values: span(time.Minute, MaxPostpone, "", ""), Offer: []string{"15m", "30m", "1h", "2h"},
+	{Name: "postpone", Group: "Claude Desktop", Unused: noDesktop, Label: "Postpone for", Default: "30m", values: span(time.Minute, MaxPostpone, "", ""), Offer: []string{"15m", "30m", "1h", "2h"},
 		Help: "how long Postpone holds a restart back",
 		key:  "postpone", at: func(c *Config) any { return &c.Postpone }},
-	{Name: "quiet", Group: "Claude Desktop", Label: "Switch early when quiet for", Default: "5m", values: span(time.Minute, 24*time.Hour, "off", "Never early"), Offer: []string{"off", "5m", "15m", "30m"},
+	{Name: "quiet", Group: "Claude Desktop", Advanced: true, Unused: notEarly, Label: "Switch early when quiet for", Default: "5m", values: span(time.Minute, 24*time.Hour, "off", "Never early"), Offer: []string{"off", "5m", "15m", "30m"},
 		Help: "after this long with nothing going on, Desktop leaves an account that is only nearly full",
 		key:  "quietFor", at: func(c *Config) any { return &c.Quiet }},
-	{Name: "away", Group: "Claude Desktop", Label: "You're away after", Default: "1m", values: span(5*time.Second, time.Hour, "off", "Don't check"), Offer: []string{"off", "30s", "1m", "2m", "5m"},
+	{Name: "away", Group: "Claude Desktop", Advanced: true, Unused: asksFirst, Label: "You're away after", Default: "1m", values: span(5*time.Second, time.Hour, "off", "Don't check"), Offer: []string{"off", "30s", "1m", "2m", "5m"},
 		Help: "while Desktop is in front, it restarts only this long after your last key or click",
 		key:  "inputIdle", at: func(c *Config) any { return &c.InputIdle }},
 
 	{Name: "notifications", Group: "Notifications", Label: "Notifications", Default: NotifyAll, values: oneOf{{NotifyAll, "Tell me about every step"}, {NotifyImportant, "Only what needs me or went wrong"}},
 		Help: "what baton tells you",
 		key:  "notifications", at: func(c *Config) any { return &c.Notifications }},
-	{Name: "warn", Group: "Notifications", Label: "Warn before the switch point", Default: "10", values: points(1, 50, "off", "Don't warn"), Offer: []string{"off", "5", "10", "20"},
+	{Name: "warn", Group: "Notifications", Unused: manual, Label: "Warn before the switch point", Default: "10", values: points(1, 50, "off", "Don't warn"), Offer: []string{"off", "5", "10", "20"},
 		Help: "how many points before the switch point baton tells you, up to half of it",
 		key:  "warnPct", at: func(c *Config) any { return &c.WarnPct }},
 
@@ -155,14 +163,14 @@ var AllSettings = []Setting{
 	{Name: "autocontinue", Group: "Chats and sessions", Label: "Continue after a switch", Default: "off", values: onOff{},
 		Help: "work that a limit stopped goes on by itself after a switch",
 		key:  "autoContinue", at: func(c *Config) any { return &c.AutoContinue }},
-	{Name: "catchup", Group: "Chats and sessions", Label: "Continue chats stopped within", Default: "1d", values: span(time.Hour, MaxCatchUp, "", ""), Offer: []string{"6h", "12h", "1d", "3d", "7d"},
+	{Name: "catchup", Group: "Chats and sessions", Advanced: true, Unused: noContinue, Label: "Continue chats stopped within", Default: "1d", values: span(time.Hour, MaxCatchUp, "", ""), Offer: []string{"6h", "12h", "1d", "3d", "7d"},
 		Help: "how long ago a limit may have stopped a Code tab chat for it to go on after a switch",
 		key:  "catchUp", at: func(c *Config) any { return &c.CatchUp }},
 	{Name: "handoff", Group: "Chats and sessions", Label: "Chat handoff (unofficial)", Default: "off", values: onOff{},
 		Help: "offer to take along a chat from the Chat tab, through claude.ai's undocumented API",
 		key:  "chatHandoff", at: func(c *Config) any { return &c.ChatHandoff }},
 
-	{Name: "keep", Group: "Chats and sessions", Label: "Keep copies for", Default: "30d", values: span(24*time.Hour, 365*24*time.Hour, "", ""), Offer: []string{"7d", "30d", "90d", "365d"},
+	{Name: "keep", Group: "Chats and sessions", Advanced: true, Label: "Keep copies for", Default: "30d", values: span(24*time.Hour, 365*24*time.Hour, "", ""), Offer: []string{"7d", "30d", "90d", "365d"},
 		Help: "how long baton keeps what it puts aside: a Desktop login it didn't know, entries of deleted chats, chats you took along",
 		key:  "keepCopies", at: func(c *Config) any { return &c.KeepCopies }},
 
@@ -172,6 +180,38 @@ var AllSettings = []Setting{
 	{Name: "autoupdate", Group: "Updates", Label: "Install automatically", Default: "off", values: onOff{},
 		Help: "install new versions of baton by itself",
 		key:  "autoUpdate", at: func(c *Config) any { return &c.AutoUpdate }},
+}
+
+// Why a setting does nothing.
+
+func manual(c Config) string {
+	if !c.AutoSwitch {
+		return "Auto-switch is off"
+	}
+	return ""
+}
+
+func noDesktop(c Config) string {
+	if c.Desktop == DesktopOff {
+		return "baton leaves Claude Desktop alone"
+	}
+	return ""
+}
+
+func asksFirst(c Config) string { // it asks at once, and a yes counts at once
+	if c.Desktop == DesktopAsk {
+		return "baton asks before it restarts Claude Desktop"
+	}
+	return noDesktop(c)
+}
+
+func notEarly(c Config) string { return cmp.Or(asksFirst(c), manual(c)) } // when it asks, its account is full
+
+func noContinue(c Config) string {
+	if !c.AutoContinue {
+		return "Continue after a switch is off"
+	}
+	return ""
 }
 
 // FindSetting is the setting called name.
@@ -398,6 +438,62 @@ func (o oneOf) list(show func(Choice) string) string {
 	}
 	last := len(all) - 1
 	return strings.Join(all[:last], ", ") + " or " + all[last]
+}
+
+// keys is a keyboard shortcut: one letter or digit with at least two of modifiers.
+type keys struct{}
+
+// modifiers in the order macOS shows them, with the other names people have for them.
+var modifiers = []struct{ name, sign, other string }{{"ctrl", "⌃", "control"}, {"opt", "⌥", "option alt"}, {"shift", "⇧", ""}, {"cmd", "⌘", "command"}}
+
+func (keys) Takes() string {
+	return "a letter or a digit with at least two of ctrl, opt, shift and cmd, like ctrl+opt+b, or off"
+}
+func (keys) fit(v any) any     { return v }
+func (keys) text(v any) string { return v.(string) }
+func (keys) label(v any) string {
+	text := keys{}.text(v)
+	if text == "off" {
+		return "Off"
+	}
+	for _, m := range modifiers {
+		text = strings.Replace(text, m.name+"+", m.sign, 1)
+	}
+	return strings.ToUpper(text)
+}
+
+func (keys) read(text string) (any, bool) {
+	if text == "off" {
+		return text, true
+	}
+	for _, m := range modifiers {
+		text = strings.ReplaceAll(text, m.sign, m.name+"+")
+	}
+	var key string
+	held := map[string]bool{}
+	for _, part := range strings.FieldsFunc(text, func(r rune) bool { return r == '+' || r == '-' || r == ' ' }) {
+		i := slices.IndexFunc(modifiers, func(m struct{ name, sign, other string }) bool {
+			return part == m.name || slices.Contains(strings.Fields(m.other), part)
+		})
+		switch {
+		case i >= 0:
+			held[modifiers[i].name] = true
+		case key != "" || len(part) != 1 || !strings.Contains("abcdefghijklmnopqrstuvwxyz0123456789", part):
+			return "", false
+		default:
+			key = part
+		}
+	}
+	if key == "" || len(held) < 2 { // with only one it would take a key that other apps need
+		return "", false
+	}
+	out := ""
+	for _, m := range modifiers {
+		if held[m.name] {
+			out += m.name + "+"
+		}
+	}
+	return out + key, true
 }
 
 // amount is a number or a time from min to max, or zero if that has a name.

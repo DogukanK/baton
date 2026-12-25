@@ -32,6 +32,7 @@ type Menu struct {
 	ready atomic.Bool
 	later atomic.Bool       // a rebuild waits for the menu to close
 	tabs  []app.SettingsTab // the last ones the Settings window got; guarded by mu
+	keys  string            // the shortcut that is set; guarded by mu
 	picks chan pick         // what the user picks in the Settings window, saved one after the other
 }
 
@@ -49,6 +50,9 @@ func (m *Menu) Run(ctx context.Context) {
 		act, check := m.settingsAct, m.a.CheckTyped
 		settingsAct.Store(&act)
 		settingsCheck.Store(&check)
+		best := func() { m.do("switch to best", m.switchToBestAndTell) }
+		hotkey.Store(&best)
+		openWithApp()
 		if hasBundle() {
 			buttons := m.noticeButton
 			noticeButton.Store(&buttons)
@@ -91,6 +95,12 @@ func (m *Menu) Refresh() {
 	}
 	m.tabs = m.a.SettingsTabs(rows, cfg, st, mistake)
 	updateSettings(m.tabs) // first: rebuilding the menu can take half a second
+	if cfg.Shortcut != m.keys {
+		if m.keys = cfg.Shortcut; !setHotkey(m.keys) {
+			x, _ := state.FindSetting("shortcut")
+			m.a.Report("shortcut", errors.New("baton couldn't take the shortcut "+x.Shown(cfg)+". Another app may have it: pick other keys in baton's Settings."))
+		}
+	}
 	src, hasSrc := m.a.HandoffSource()
 	var convs []chats.Conversation
 	var chatErr error
@@ -147,11 +157,8 @@ func (m *Menu) Refresh() {
 	if len(rows) > 1 {
 		systray.AddSeparator()
 		m.on(systray.AddMenuItem("Switch to best", ""), "switch to best", func() error {
-			k, err := m.a.BestTarget()
-			if err != nil {
-				return err
-			}
-			return m.switchTo(ctx, k)
+			_, err := m.switchToBest()
+			return err
 		})
 	}
 	if st.PendingDesktop != nil && !st.DesktopDisabled {
@@ -225,7 +232,10 @@ func (m *Menu) settingsAct(name, value string) {
 	case app.ActCheckUpdate:
 		f = func() error { return m.a.CheckUpdate(m.ctx, true) }
 	case app.ActDoctor:
-		f = func() error { return runInTerminal("doctor") }
+		f = func() error {
+			m.a.RunChecks(m.ctx, m.Refresh)
+			return nil
+		}
 	case app.ActOpenLog:
 		f = func() error { return exec.Command("/usr/bin/open", app.LogPath()).Run() }
 	case app.ActOpenSettings:
@@ -335,6 +345,24 @@ func (m *Menu) desktopNow() error {
 }
 
 func (m *Menu) desktopLater() error { return m.a.PostponeDesktop() }
+
+// switchToBest is switchTo the account with the most room.
+func (m *Menu) switchToBest() (state.AccountKey, error) {
+	k, err := m.a.BestTarget()
+	if err != nil {
+		return k, err
+	}
+	return k, m.switchTo(context.Background(), k)
+}
+
+// switchToBestAndTell is for the shortcut: nobody sees the menu then.
+func (m *Menu) switchToBestAndTell() error {
+	k, err := m.switchToBest()
+	if err == nil {
+		Notify("Claude Code is on " + m.a.AccountName(k) + " now.")
+	}
+	return err
+}
 
 // switchTo moves Code now and Desktop when the restart rule allows, like `baton switch`.
 func (m *Menu) switchTo(ctx context.Context, k state.AccountKey) error {

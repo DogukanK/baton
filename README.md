@@ -149,7 +149,9 @@ baton config threshold default    # put it back
 baton config reset                # put them all back
 ```
 
-The window says below each setting what it does, and a change counts right away. Where it offers a few numbers or times, **Custom…** takes any other.
+The window says below each setting what it does, and a change counts right away. Where it offers a few numbers or times, **Custom…** takes any other. What few people need is folded away under **Advanced**. A setting that does nothing with the others as they are is grey and says why.
+
+To open the window without the menu, open baton again from Applications.
 
 | In the window | `baton config` | Default |
 |---|---|---|
@@ -158,9 +160,10 @@ The window says below each setting what it does, and a change counts right away.
 | **Weekly limit**: the 7-day limit's own switch point. `same` follows **Switch at** | `weekly` | same |
 | **Next account**: `best` is the one with the most room, `order` the next one in [your order](#accounts) | `strategy` | best |
 | **Menu bar**: the active account and its 5-hour usage, the weekly usage too (`both`), no name (`usage`), or only the `icon` | `menubar` | account |
+| **Shortcut for Switch to best**: keys that do it in any app, like `ctrl+opt+b`: a letter or a digit with at least two of ctrl, opt, shift and cmd | `shortcut` | off |
 
 <details>
-<summary><b>Switching</b></summary>
+<summary><b>General > Advanced</b></summary>
 
 | In the window | `baton config` | Default |
 |---|---|---|
@@ -315,7 +318,7 @@ osascript -e "display notification \"now on $BATON_TO\" with title \"baton\""
 
 ## Troubleshooting
 
-- **`baton doctor`** (or **Settings > Troubleshooting > Run Doctor**) checks baton's settings, Desktop's login files and cookie format, the Keychain items, the Claude Code login and its open sessions, the usage endpoint, the LaunchAgent and other switchers still running.
+- **`baton doctor`** (or **Settings > Troubleshooting > Run Doctor**, which shows what didn't pass) checks baton's settings, Desktop's login files and cookie format, the Keychain items, the Claude Code login and its open sessions, the usage endpoint, the LaunchAgent and other switchers still running.
 - If a Desktop check fails, baton pauses Desktop switching entirely until `baton doctor` passes, and keeps switching Claude Code. The menu says which check failed.
 - If Desktop is newer than baton was tested with, baton still switches it automatically, but only while every `baton doctor` Desktop check passes outright; a warning holds the automatic switch. **Switch Desktop now** and `baton switch --now` still work.
 - The log is at `~/.baton/baton.log` (**Settings > Troubleshooting > Open Log**). It never contains tokens, cookies, emails or chat text.
