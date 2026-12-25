@@ -31,7 +31,10 @@ func TestImportantNotificationsOnly(t *testing.T) {
 		}, desktop, []string{switched}},
 		"one that goes on by itself": {func(e *switchEnv) {
 			usage(e, 100, 10, later)
-			e.resumeHooks(t)
+			e.set(t, "autocontinue", "on")
+			e.a.updateState(func(s *state.State) {
+				s.StoppedSessions = map[string]state.StoppedSession{"s1": {WakesUntil: time.Now().Add(time.Minute)}} // its hook waits
+			})
 		}, append([]string{switched}, desktop...), nil},
 		"a switch that fails": {func(e *switchEnv) {
 			usage(e, 97, 10, later)

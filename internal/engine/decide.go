@@ -293,10 +293,21 @@ func targetLimits(cur state.Usage, set state.Settings, now time.Time) []Point {
 // waits 4 minutes for the next one.
 const stoppedPause = 5 * time.Minute
 
+// Wakes reports whether every Claude Code session known to have stopped at a limit goes on by itself after a switch at at
+// to an account used like to: its hook waits until then, and that account has room for it.
+func Wakes(st state.State, to state.Usage, at time.Time) bool {
+	for _, s := range st.StoppedSessions {
+		if !s.WakesUntil.After(at) || !HasRoom(to, s.Model, at) {
+			return false
+		}
+	}
+	return true
+}
+
 // Decide picks a switch target for Claude Code with the strategy in set. An account that is out leaves for any with
-// room, unless it has room again soon (BackSoon) and auto-continue is off, in set at least: the caller turns it off there
-// when it would wake nobody. One that is only out of a single model (StoppedModel) leaves just for an account with room
-// for that model.
+// room, unless it has room again soon (BackSoon) and the sessions that have stopped only go on by themselves if it stays
+// (Wakes, or auto-continue off, in set at least: the caller turns it off there when nothing is known of a session that has
+// stopped). One that is only out of a single model (StoppedModel) leaves just for an account with room for that model.
 func Decide(now time.Time, st state.State, set state.Settings, accts []state.Account, usage map[state.AccountKey]state.Usage) Decision {
 	if !st.AutoSwitch || st.ActiveCode == nil {
 		return Decision{}
@@ -331,7 +342,7 @@ func Decide(now time.Time, st state.State, set state.Settings, accts []state.Acc
 		return Decision{Switch: true, Target: target, Reason: "active account stopped at its " + model + " limit"}
 	}
 	// Claude goes on by itself only where the user left that on. With auto-continue baton wakes the session after a switch.
-	if at := BackSoon(cur, room, set.StayWithin, now); !at.IsZero() && !set.AutoContinue {
+	if at := BackSoon(cur, room, set.StayWithin, now); !at.IsZero() && !(set.AutoContinue && Wakes(st, usage[target], now)) {
 		return Decision{StayUntil: at}
 	}
 	curPct, _ := maxPct(cur, now)

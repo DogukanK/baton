@@ -622,6 +622,36 @@ func TestDecideStaysWhenTheResetIsNear(t *testing.T) {
 	}
 }
 
+// Auto-continue is a reason to leave shortly before the reset only when it wakes every session that has stopped.
+func TestDecideStaysForASessionNobodyWakes(t *testing.T) {
+	own := set
+	own.AutoContinue = true
+	waits := func(until time.Duration, model string) state.StoppedSession {
+		return state.StoppedSession{WakesUntil: now.Add(until), Model: model}
+	}
+	b := use(10, 10, later)
+	b.Models = []state.Model{{Name: "Fable", Window: state.Window{Pct: 100, ResetsAt: later}}}
+	for _, c := range []struct {
+		name    string
+		stopped map[string]state.StoppedSession
+		leaves  bool
+	}{
+		{"none has stopped", nil, true},
+		{"its hook waits", map[string]state.StoppedSession{"1": waits(time.Second, "")}, true},
+		{"its hook has given up", map[string]state.StoppedSession{"1": waits(0, "")}, false},
+		{"that of one of two has", map[string]state.StoppedSession{"1": waits(time.Minute, ""), "2": waits(-time.Minute, "")}, false},
+		{"B has no room for its model", map[string]state.StoppedSession{"1": waits(time.Minute, "Fable")}, false},
+		{"B has", map[string]state.StoppedSession{"1": waits(time.Minute, "Opus")}, true},
+	} {
+		st := active()
+		st.StoppedSessions = c.stopped
+		d := Decide(now, st, own, accs, map[state.AccountKey]state.Usage{kA: {FiveHour: &state.Window{Pct: 100, ResetsAt: now.Add(4 * time.Minute)}}, kB: b})
+		if d.Switch != c.leaves || d.StayUntil.IsZero() != c.leaves {
+			t.Errorf("%s: %+v, leaves %v", c.name, d, c.leaves)
+		}
+	}
+}
+
 // "You've hit your Fable limit": every other model still works on the account, so only one with room for Fable helps.
 func TestDecideAtOneModelsLimit(t *testing.T) {
 	fable := func(u state.Usage, pct float64) state.Usage {

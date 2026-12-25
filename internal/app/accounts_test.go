@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/DogukanK/baton/internal/desktop"
+	"github.com/DogukanK/baton/internal/doctor"
 	"github.com/DogukanK/baton/internal/keychain"
 	"github.com/DogukanK/baton/internal/oauth"
 	"github.com/DogukanK/baton/internal/paths"
@@ -48,6 +49,7 @@ func newEnv(t *testing.T) *env {
 	// keep the installed Claude Desktop's version out of the tests: an unreadable plist holds nothing back
 	t.Setenv("BATON_DESKTOP_PLIST", filepath.Join(e.dir, "Claude.app", "Contents", "Info.plist"))
 	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "") // set when the tests run inside a Claude session
+	t.Setenv(doctor.AccountDialogEnv, "")
 	t.Setenv("USER", "tester")
 	os.MkdirAll(filepath.Join(e.dir, ".claude"), 0o700)
 	os.MkdirAll(paths.DesktopDir(), 0o700)

@@ -82,6 +82,12 @@ type Switching struct {
 	Auto bool       `json:"auto,omitempty"`
 }
 
+// StoppedSession is a Claude Code session that a limit stopped, as its `baton hook --resume` sees it.
+type StoppedSession struct {
+	WakesUntil time.Time `json:"wakesUntil"`      // a switch before then makes it go on: the hook waits for one. Later it needs the user
+	Model      string    `json:"model,omitempty"` // the one it needs room for, when that one's limit stopped it
+}
+
 // LoginCheck waits to hear from Desktop's log whether the login a switch gave Desktop works.
 type LoginCheck struct {
 	To        AccountKey `json:"to"`
@@ -94,40 +100,40 @@ type LoginCheck struct {
 }
 
 type State struct {
-	ActiveCode            *AccountKey `json:"activeCode,omitempty"`
-	Switching             *Switching  `json:"switching,omitempty"` // still there later: baton died mid-switch, or a switch that failed half-way
-	ActiveDesktop         *AccountKey `json:"activeDesktop,omitempty"`
-	PendingDesktop        *AccountKey `json:"pendingDesktop,omitempty"`
-	PendingReason         string      `json:"pendingReason,omitempty"`
-	PendingSince          time.Time   `json:"pendingSince"`                  // since when Desktop is meant to leave its account, whichever way
-	PostponedUntil        time.Time   `json:"postponedUntil"`                // the user postponed the pending Desktop switch until then
-	PendingManual         bool        `json:"pendingManual,omitempty"`       // the user asked for the pending switch: Desktop needn't wait for its account to run out
-	PendingAsked          bool        `json:"pendingAsked,omitempty"`        // they asked for it now (Switch Desktop now): it goes on whatever the desktop setting is
-	NoticeSince           time.Time   `json:"noticeSince"`                   // when the user was told Desktop would restart: the notice runs from here
-	NoticeAsks            bool        `json:"noticeAsks,omitempty"`          // that was a question, which says nothing about when
-	EarlyTold             int         `json:"earlyTold,omitempty"`           // how often they were told of a restart at a quiet moment that then passed
-	RelaunchDesktop       bool        `json:"relaunchDesktop,omitempty"`     // baton quit Desktop for a switch and owes it a relaunch
-	DesktopHalfRestored   bool        `json:"desktopHalfRestored,omitempty"` // a restore of Desktop's login began and didn't finish: never start Desktop on it
-	LoginCheck            *LoginCheck `json:"loginCheck,omitempty"`
-	LastSwitch            time.Time   `json:"lastSwitch"`
-	ResumeGaveUp          time.Time   `json:"resumeGaveUp"` // when a `baton hook --resume` last gave up waiting for a switch: its session needs a message now
-	DesktopBackoffUntil   time.Time   `json:"desktopBackoffUntil"`
-	QuitUnfinished        bool        `json:"quitUnfinished,omitempty"` // baton gave up waiting for Desktop to quit: that backoff ends once it has
-	AutoSwitch            bool        `json:"autoSwitch"`
-	AutoSwitchChosen      bool        `json:"autoSwitchChosen,omitempty"` // by the user: adding the first account doesn't turn it on
-	NotifiedAllExhausted  bool        `json:"notifiedAllExhausted"`
-	DesktopDisabled       bool        `json:"desktopDisabled"`
-	DesktopDisabledReason string      `json:"desktopDisabledReason,omitempty"`
-	WarnedAccount         *AccountKey `json:"warnedAccount,omitempty"`       // the active account baton last warned was nearly full
-	UpdateCheckedAt       time.Time   `json:"updateCheckedAt"`               // last check for a baton update
-	UpdateCheckFailed     bool        `json:"updateCheckFailed,omitempty"`   // that one got no answer
-	UpdateVersion         string      `json:"updateVersion,omitempty"`       // newer release that check found, like "1.2.3"
-	UpdateNotes           string      `json:"updateNotes,omitempty"`         // one line about UpdateVersion: its release name or first note
-	UpdateFailedVersion   string      `json:"updateFailedVersion,omitempty"` // a version auto-update failed to install: told once, retried daily
-	UpdateFailedAt        time.Time   `json:"updateFailedAt"`                // when auto-update last failed to install UpdateFailedVersion
-	SessionsKept          bool        `json:"sessionsKept,omitempty"`        // baton turned Claude Code's account question off: undone by uninstall
-	SessionsAsked         bool        `json:"sessionsAsked,omitempty"`       // the user chose whether open sessions go on after a switch: don't ask again
-	RanVersion            string      `json:"ranVersion,omitempty"`          // the version the daemon last started as, to tell the user it was updated
+	ActiveCode            *AccountKey               `json:"activeCode,omitempty"`
+	Switching             *Switching                `json:"switching,omitempty"` // still there later: baton died mid-switch, or a switch that failed half-way
+	ActiveDesktop         *AccountKey               `json:"activeDesktop,omitempty"`
+	PendingDesktop        *AccountKey               `json:"pendingDesktop,omitempty"`
+	PendingReason         string                    `json:"pendingReason,omitempty"`
+	PendingSince          time.Time                 `json:"pendingSince"`                  // since when Desktop is meant to leave its account, whichever way
+	PostponedUntil        time.Time                 `json:"postponedUntil"`                // the user postponed the pending Desktop switch until then
+	PendingManual         bool                      `json:"pendingManual,omitempty"`       // the user asked for the pending switch: Desktop needn't wait for its account to run out
+	PendingAsked          bool                      `json:"pendingAsked,omitempty"`        // they asked for it now (Switch Desktop now): it goes on whatever the desktop setting is
+	NoticeSince           time.Time                 `json:"noticeSince"`                   // when the user was told Desktop would restart: the notice runs from here
+	NoticeAsks            bool                      `json:"noticeAsks,omitempty"`          // that was a question, which says nothing about when
+	EarlyTold             int                       `json:"earlyTold,omitempty"`           // how often they were told of a restart at a quiet moment that then passed
+	RelaunchDesktop       bool                      `json:"relaunchDesktop,omitempty"`     // baton quit Desktop for a switch and owes it a relaunch
+	DesktopHalfRestored   bool                      `json:"desktopHalfRestored,omitempty"` // a restore of Desktop's login began and didn't finish: never start Desktop on it
+	LoginCheck            *LoginCheck               `json:"loginCheck,omitempty"`
+	LastSwitch            time.Time                 `json:"lastSwitch"`
+	StoppedSessions       map[string]StoppedSession `json:"stoppedSessions,omitempty"` // of Claude Code, by id: what `baton hook --resume` says about each
+	DesktopBackoffUntil   time.Time                 `json:"desktopBackoffUntil"`
+	QuitUnfinished        bool                      `json:"quitUnfinished,omitempty"` // baton gave up waiting for Desktop to quit: that backoff ends once it has
+	AutoSwitch            bool                      `json:"autoSwitch"`
+	AutoSwitchChosen      bool                      `json:"autoSwitchChosen,omitempty"` // by the user: adding the first account doesn't turn it on
+	NotifiedAllExhausted  bool                      `json:"notifiedAllExhausted"`
+	DesktopDisabled       bool                      `json:"desktopDisabled"`
+	DesktopDisabledReason string                    `json:"desktopDisabledReason,omitempty"`
+	WarnedAccount         *AccountKey               `json:"warnedAccount,omitempty"`       // the active account baton last warned was nearly full
+	UpdateCheckedAt       time.Time                 `json:"updateCheckedAt"`               // last check for a baton update
+	UpdateCheckFailed     bool                      `json:"updateCheckFailed,omitempty"`   // that one got no answer
+	UpdateVersion         string                    `json:"updateVersion,omitempty"`       // newer release that check found, like "1.2.3"
+	UpdateNotes           string                    `json:"updateNotes,omitempty"`         // one line about UpdateVersion: its release name or first note
+	UpdateFailedVersion   string                    `json:"updateFailedVersion,omitempty"` // a version auto-update failed to install: told once, retried daily
+	UpdateFailedAt        time.Time                 `json:"updateFailedAt"`                // when auto-update last failed to install UpdateFailedVersion
+	SessionsKept          bool                      `json:"sessionsKept,omitempty"`        // baton turned Claude Code's account question off: undone by uninstall
+	SessionsAsked         bool                      `json:"sessionsAsked,omitempty"`       // the user chose whether open sessions go on after a switch: don't ask again
+	RanVersion            string                    `json:"ranVersion,omitempty"`          // the version the daemon last started as, to tell the user it was updated
 	// Warned: a limit of WarnedAccount, by its name in engine.Window -> when the window ends that the user was warned of
 	Warned map[string]time.Time `json:"warned,omitempty"`
 	// Resumed: Claude Code session id -> the LastSwitch `baton hook --resume` woke it for, so it wakes once per switch

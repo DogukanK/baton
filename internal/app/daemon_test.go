@@ -1661,14 +1661,75 @@ func (e *switchEnv) resumeHooks(t *testing.T) {
 // With auto-continue baton leaves an account also shortly before its reset, because the hook wakes the session after the
 // switch. Where nothing would wake it, that only ends Claude's own wait, and what baton says has to be true.
 func TestAutoContinueCountsOnlyWhenItWakesTheSession(t *testing.T) {
-	const wakes, message = "goes on by itself", "goes on when you send it a message"
-	gaveUp := func(t *testing.T, e *switchEnv) {
-		shortResume(t)
-		resumeWait = 20 * time.Millisecond
-		if msg, err := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); msg != "" || err != nil {
-			t.Fatalf("%q %v", msg, err)
+	const wakes, message, model = "goes on by itself", "goes on when you send it a message", "needs another model: home is out of Fable too"
+	waits := func(name, model string, wait time.Duration) func(t *testing.T, e *switchEnv) {
+		return func(t *testing.T, e *switchEnv) {
+			e.a.updateState(func(s *state.State) {
+				if s.StoppedSessions == nil {
+					s.StoppedSessions = map[string]state.StoppedSession{}
+				}
+				s.StoppedSessions[name] = state.StoppedSession{WakesUntil: time.Now().Add(wait), Model: model}
+			})
 		}
 	}
+	itsHookWaits, itHasGivenUp := waits("s1", "", time.Minute), waits("s1", "", -time.Minute)
+	for name, c := range map[string]struct {
+		change []func(t *testing.T, e *switchEnv)
+		goesOn string
+	}{
+		"its hook waits": {[]func(t *testing.T, e *switchEnv){itsHookWaits}, wakes},
+		// that hook runs, whatever baton makes of Claude Code's settings
+		"found no other way":         {[]func(t *testing.T, e *switchEnv){itsHookWaits, func(t *testing.T, e *switchEnv) { claudeSettings(t, "{}") }}, wakes},
+		"auto-continue is off":       {[]func(t *testing.T, e *switchEnv){itsHookWaits, func(t *testing.T, e *switchEnv) { e.set(t, "autocontinue", "off") }}, message},
+		"its hook has given up":      {[]func(t *testing.T, e *switchEnv){itHasGivenUp}, message},
+		"it has stopped again since": {[]func(t *testing.T, e *switchEnv){itHasGivenUp, itsHookWaits}, wakes},
+		"that of one of two has":     {[]func(t *testing.T, e *switchEnv){itsHookWaits, waits("s2", "", -time.Minute)}, message},
+		"it has no hook":             {nil, message}, // open since before the hook was set up, say
+		"it needs Fable": {[]func(t *testing.T, e *switchEnv){waits("s1", "Fable", time.Minute), func(t *testing.T, e *switchEnv) {
+			us := e.usage(t)
+			a, b := us[keyA], us[keyB]
+			a.HitUntil, a.HitModel = time.Now().Add(time.Hour), "Fable"
+			b.Models = []state.Model{{Name: "Fable", Window: state.Window{Pct: 100, ResetsAt: time.Now().Add(50 * time.Hour)}}}
+			e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: a, keyB: b})
+		}}, model},
+	} {
+		for _, near := range []bool{true, false} { // the reset
+			for _, mode := range []string{"all", "important"} {
+				e := newSwitchEnv(t)
+				e.autoSwitch(t)
+				e.resumeHooks(t)
+				e.set(t, "notifications", mode)
+				reset := time.Now().Add(4 * time.Hour)
+				if near {
+					reset = time.Now().Add(10 * time.Minute)
+				}
+				e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{
+					keyA: {FetchedAt: time.Now(), FiveHour: &state.Window{Pct: 100, ResetsAt: reset}},
+					keyB: {FetchedAt: time.Now(), FiveHour: &state.Window{Pct: 10, ResetsAt: reset}}})
+				for _, f := range c.change {
+					f(t, e)
+				}
+				e.notes = nil
+				for range 2 { // it holds for the next look too
+					if err := e.a.autoSwitch(context.Background()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				want, on, news := "Switched Claude Code from work to home. A session stopped by the limit "+c.goesOn+".", keyB, c.goesOn == wakes
+				if near && c.goesOn != wakes {
+					want, on, news = "work has room again at "+reset.Format("15:04")+", so baton stays on it. A session stopped by the limit goes on by itself then.", keyA, true
+				}
+				told := slices.Contains(e.notes, want)
+				if *e.state(t).ActiveCode != on || told != (mode == "all" || !news) {
+					t.Errorf("%s, near %v, notifications %s: Claude Code on %v, notes %q, want %q", name, near, mode, *e.state(t).ActiveCode, e.notes, want)
+				}
+			}
+		}
+	}
+}
+
+// Before anything has stopped, baton can only go by whether auto-continue is set up.
+func TestAutoContinueBeforeAnythingHasStopped(t *testing.T) {
 	for name, c := range map[string]struct {
 		change func(t *testing.T, e *switchEnv)
 		wakes  bool
@@ -1676,55 +1737,59 @@ func TestAutoContinueCountsOnlyWhenItWakesTheSession(t *testing.T) {
 		"all is set up":        {func(t *testing.T, e *switchEnv) {}, true},
 		"auto-continue is off": {func(t *testing.T, e *switchEnv) { e.set(t, "autocontinue", "off") }, false},
 		"there is no hook":     {func(t *testing.T, e *switchEnv) { claudeSettings(t, `{"env":{"`+doctor.AccountDialogEnv+`":"1"}}`) }, false},
+		"hooks are turned off": {func(t *testing.T, e *switchEnv) {
+			claudeSettings(t, strings.Replace(claudeSettings(t), `{`, `{"disableAllHooks":true,`, 1))
+		}, false},
 		"Claude Code asks first": {func(t *testing.T, e *switchEnv) {
-			e.set(t, "sessions", "on")
 			claudeSettings(t, strings.Replace(claudeSettings(t), `"1"`, `"0"`, 1))
 		}, false},
-		"the hook has given up": {gaveUp, false},
-		"it was for an older stop": {func(t *testing.T, e *switchEnv) {
-			gaveUp(t, e)
-			e.a.updateState(func(s *state.State) {
-				s.LastSwitch, s.ResumeGaveUp = time.Now().Add(-time.Hour), time.Now().Add(-2*time.Hour)
-			})
-		}, true},
-		"it has had room since": {func(t *testing.T, e *switchEnv) {
-			gaveUp(t, e)
-			us := e.usage(t)
-			e.setPct(keyA, 10)
-			if err := e.a.autoSwitch(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			e.a.Store.SaveUsage(us)
-		}, true},
 	} {
 		for _, near := range []bool{true, false} { // the reset
 			e := newSwitchEnv(t)
 			e.autoSwitch(t)
 			e.resumeHooks(t)
+			c.change(t, e)
 			reset := time.Now().Add(4 * time.Hour)
 			if near {
 				reset = time.Now().Add(10 * time.Minute)
 			}
 			e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{
-				keyA: {FetchedAt: time.Now(), FiveHour: &state.Window{Pct: 100, ResetsAt: reset}},
+				keyA: {FetchedAt: time.Now(), FiveHour: &state.Window{Pct: 97, ResetsAt: reset}},
 				keyB: {FetchedAt: time.Now(), FiveHour: &state.Window{Pct: 10, ResetsAt: reset}}})
-			c.change(t, e)
 			e.notes = nil
-			for range 2 { // it holds for the next look too
-				if err := e.a.autoSwitch(context.Background()); err != nil {
-					t.Fatal(err)
-				}
+			if err := e.a.autoSwitch(context.Background()); err != nil {
+				t.Fatal(err)
 			}
-			want, on := "Switched Claude Code from work to home. A session stopped by the limit "+message+".", keyB
-			switch {
-			case c.wakes:
-				want = strings.Replace(want, message, wakes, 1)
-			case near:
-				want, on = "work has room again at "+reset.Format("15:04")+", so baton stays on it. A session stopped by the limit goes on by itself then.", keyA
-			}
-			if *e.state(t).ActiveCode != on || len(e.notes) == 0 || e.notes[0] != want {
-				t.Errorf("%s, near %v: Claude Code on %v, notes %q, want %q", name, near, *e.state(t).ActiveCode, e.notes, want)
+			byItself := slices.ContainsFunc(e.notes, func(n string) bool {
+				return strings.HasPrefix(n, "Switched") && strings.HasSuffix(n, "goes on by itself.")
+			})
+			if left := *e.state(t).ActiveCode == keyB; left != (c.wakes || !near) || byItself != c.wakes {
+				t.Errorf("%s, near %v: left %v, notes %q", name, near, left, e.notes)
 			}
 		}
 	}
+}
+
+// What a hook said is about a stop. Once there is room again its session may have gone on, unless the hook still waits.
+func TestStoppedSessionsAreForgotten(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.autoSwitch(t)
+	stopped := map[string]state.StoppedSession{"waits": {WakesUntil: time.Now().Add(time.Minute)}, "gave up": {WakesUntil: time.Now().Add(-time.Minute)}}
+	e.a.updateState(func(s *state.State) { s.StoppedSessions = stopped })
+	for _, c := range []struct {
+		pct  float64
+		left int
+	}{{100, 2}, {10, 1}} {
+		e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: at5h(c.pct, 4*time.Hour), keyB: at5h(100, 4*time.Hour)})
+		if err := e.a.autoSwitch(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if left := e.state(t).StoppedSessions; len(left) != c.left || left["waits"].WakesUntil.IsZero() {
+			t.Errorf("at %v%%: %+v", c.pct, left)
+		}
+	}
+}
+
+func at5h(pct float64, resets time.Duration) state.Usage {
+	return state.Usage{FetchedAt: time.Now(), FiveHour: &state.Window{Pct: pct, ResetsAt: time.Now().Add(resets)}}
 }

@@ -292,7 +292,7 @@ baton config autocontinue on
 { "type": "command", "command": "baton hook --resume", "asyncRewake": true, "timeout": 300 }
 ```
 
-The `--resume` hook waits in the background, up to 4 minutes, for the switch. When baton has moved Claude Code to an account with room, it gives Claude Code about 35 seconds to pick up the new account, then wakes the stopped session and tells it to continue the task. It wakes a session once per switch, so a second limit right after can't loop, and does nothing when no account has room. If the switch comes only after those 4 minutes, send the session a message: baton's notification says which it is.
+The `--resume` hook waits in the background, up to 4 minutes, for the switch. When baton has moved Claude Code to an account with room, it gives Claude Code about 35 seconds to pick up the new account, then wakes the stopped session and tells it to continue the task. It wakes a session once per switch, so a second limit right after can't loop, and does nothing when no account has room. If the switch comes only after those 4 minutes, send the session a message: baton's notification says which it is. At a limit that resets more than a day later Claude Code opens a menu; the session goes on once you press Enter there.
 
 Without auto-continue baton still moves Desktop's own list, so the chats on it go on when the old account's limit would have reset. A message you typed while a chat was stopped stays with the account you typed it on. `baton config autocontinue off`, or **Settings > Chats and sessions > Continue after a switch**, turns it off again; the hook then does nothing.
 

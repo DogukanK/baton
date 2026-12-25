@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"encoding/json"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"time"
 
 	"github.com/DogukanK/baton/internal/desktop"
+	"github.com/DogukanK/baton/internal/doctor"
 	"github.com/DogukanK/baton/internal/engine"
 	"github.com/DogukanK/baton/internal/paths"
 	"github.com/DogukanK/baton/internal/sessions"
@@ -170,52 +172,82 @@ var resumeWait, resumePoll = 4 * time.Minute, 2 * time.Second
 // for up to 30 s; woken sooner, a session could go on with the old account and stop again, with no second wake.
 var resumeSettle = 35 * time.Second
 
+// limitMenu: at a limit that resets later than this from now Claude Code opens a menu instead of waiting, and a session that
+// is woken goes on only once the user has pressed Enter there (2.1.353).
+const limitMenu = 24 * time.Hour
+
 // ResumeAfterSwitch serves `baton hook --resume`, an asyncRewake StopFailure hook. After a rate_limit stop it waits
 // until baton has switched Claude Code to an account with room and resumeSettle has passed, then returns the message
 // that wakes the session (the caller prints it to stderr and exits 2). It returns "" to leave the session alone:
 // another event, a session in Desktop's Code tab (it doesn't move with Claude Code, and would only stop again and hold
 // Desktop's own switch back), the autocontinue setting off, no switch within resumeWait, or this session already woken for this
-// switch. The last two leave a note for the daemon: the next switch wakes nobody.
-func (a *App) ResumeAfterSwitch(r io.Reader) (string, error) {
+// switch. For the daemon it keeps state.json's StoppedSessions up to date meanwhile: whether a switch makes this one go on.
+func (a *App) ResumeAfterSwitch(r io.Reader) (msg string, err error) {
 	ev, ok := readStop(r)
 	if !ok || ev.Session == "" || inDesktop(ev.Session) {
 		return "", nil
 	}
-	l, _ := ev.limit() // a session stopped at one model's limit needs room for that model
+	l, stopped := ev.limit()
 	// a switch just before the stop counts too: the turn may have failed on the old account (see limitHitGrace)
-	since := time.Now().Add(-limitHitGrace)
-	for deadline := time.Now().Add(resumeWait); ; time.Sleep(resumePoll) {
-		// read each poll: turning auto-continue off also stops a hook that is already waiting
-		if set, err := a.Store.Settings(); err != nil || !set.AutoContinue {
-			return "", err
+	since, deadline := time.Now().Add(-limitHitGrace), time.Now().Add(resumeWait)
+	note := func(until time.Time) {
+		if stopped { // else the server was only busy
+			a.noteStopped(ev.Session, state.StoppedSession{WakesUntil: until, Model: l.Model})
 		}
-		st, err := a.Store.State()
-		if err != nil {
-			return "", err
-		}
+	}
+	if questionOff(os.Getenv(doctor.AccountDialogEnv)) && time.Until(l.Resets) <= limitMenu {
+		note(deadline)
+	} else { // woken or not, it waits for the user
+		note(time.Now())
+	}
+	for ; ; time.Sleep(resumePoll) {
 		settling := false
-		// a session already woken for this switch waits for the next one
-		if st.ActiveCode != nil && st.LastSwitch.After(since) && !st.Resumed[ev.Session].Equal(st.LastSwitch) {
-			us, err := a.Store.Usage()
-			if err != nil {
-				return "", err
-			}
-			switch {
-			case !engine.HasRoom(us[*st.ActiveCode], l.Model, time.Now()):
-			case time.Since(st.LastSwitch) < resumeSettle:
-				settling = st.LastSwitch.Before(deadline) // a switch in time gets its full delay, past the deadline too
-			default:
-				if msg, err := a.resumeOnce(ev.Session, *st.ActiveCode); msg != "" || err != nil {
-					return msg, err
-				}
-			}
-		}
-		if !settling && time.Now().After(deadline) {
-			if err := a.updateState(func(s *state.State) { s.ResumeGaveUp = time.Now() }); err != nil {
-				a.logf("baton hook --resume gave up, but couldn't save that: %v", err)
-			}
+		set, err := a.Store.Settings()
+		switch {
+		case err != nil: // a mistake may be gone in a moment
+		case !set.AutoContinue: // read each time: turning it off also stops a hook that is already waiting
+			note(time.Now())
 			return "", nil
+		default:
+			msg, settling, err = a.wake(ev.Session, l.Model, since, deadline)
 		}
+		if msg != "" || !settling && time.Now().After(deadline) {
+			return msg, err
+		}
+	}
+}
+
+// wake returns the message that wakes session, or "" as long as there is no reason to: Claude Code has to have been switched
+// after since, to an account with room for model, and that resumeSettle ago. settling: a switch made before deadline isn't
+// that old yet.
+func (a *App) wake(session, model string, since, deadline time.Time) (msg string, settling bool, err error) {
+	st, err := a.Store.State()
+	// a session already woken for this switch waits for the next one
+	if err != nil || st.ActiveCode == nil || !st.LastSwitch.After(since) || st.Resumed[session].Equal(st.LastSwitch) {
+		return "", false, err
+	}
+	us, err := a.Store.Usage()
+	if err != nil || !engine.HasRoom(us[*st.ActiveCode], model, time.Now()) {
+		return "", false, err
+	}
+	if time.Since(st.LastSwitch) < resumeSettle {
+		return "", st.LastSwitch.Before(deadline), nil // a switch in time gets its full delay, past the deadline too
+	}
+	msg, err = a.resumeOnce(session, *st.ActiveCode)
+	return msg, false, err
+}
+
+// noteStopped saves what a switch does for session, and drops what is a day old.
+func (a *App) noteStopped(session string, stopped state.StoppedSession) {
+	err := a.updateState(func(st *state.State) {
+		maps.DeleteFunc(st.StoppedSessions, func(_ string, s state.StoppedSession) bool { return time.Since(s.WakesUntil) > 24*time.Hour })
+		if st.StoppedSessions == nil {
+			st.StoppedSessions = map[string]state.StoppedSession{}
+		}
+		st.StoppedSessions[session] = stopped
+	})
+	if err != nil {
+		a.logf("baton hook --resume couldn't save what a switch does: %v", err)
 	}
 }
 
@@ -235,6 +267,7 @@ func (a *App) resumeOnce(session string, to state.AccountKey) (msg string, err e
 			st.Resumed = map[string]time.Time{}
 		}
 		st.Resumed[session] = st.LastSwitch
+		delete(st.StoppedSessions, session)
 		msg = "baton switched Claude Code to " + a.displayName(to) + ". Continue the task you were doing before the usage limit."
 	})
 	if err != nil {
