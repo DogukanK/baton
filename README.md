@@ -322,7 +322,7 @@ baton uninstall --purge     # stop at login, delete ~/.baton and baton's Keychai
 rm -rf /Applications/baton.app   # or wherever you put it
 ```
 
-`baton uninstall` also removes the `baton` command and the Claude Code setting it added. Claude Code and Desktop stay logged in to whichever account was active. Leave out `--purge` to keep your saved accounts.
+`baton uninstall` also removes the `baton` command and the Claude Code setting it added. The status line and the hooks you added to `~/.claude/settings.json` are yours to take out. Claude Code and Desktop stay logged in to whichever account was active. Leave out `--purge` to keep your saved accounts.
 
 <a name="build-from-source"></a>
 <details>
