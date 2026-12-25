@@ -362,6 +362,7 @@ func shellWords(cmd string) (words []string) {
 	var quote byte // the one that is open
 	started := false
 	add := func(s string) { word, started = append(word, s...), true }
+	cmd = strings.Trim(cmd, "\n")
 	for i := 0; i < len(cmd); i++ {
 		c := cmd[i]
 		next := cmd[i+1:]

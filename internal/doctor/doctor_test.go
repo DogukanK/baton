@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -409,6 +410,11 @@ func TestClaudeHooksReadLikeTheShell(t *testing.T) {
 		}
 		if out, _ := exec.Command("/bin/sh", "-c", "command -v "+prog).Output(); strings.HasPrefix(string(out), home+"/") != runs {
 			t.Errorf("%s: the shell finds %q", prog, out)
+		}
+	}
+	for cmd, want := range map[string][]string{"baton hook\n": {"baton", "hook"}, "baton hook\r\n": {"baton", "hook\r"}} {
+		if w := shellWords(cmd); !slices.Equal(w, want) {
+			t.Errorf("%q: %q, want %q", cmd, w, want)
 		}
 	}
 	// more than one program, or a mistake: baton doesn't guess what comes of it
