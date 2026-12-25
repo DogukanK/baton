@@ -2,10 +2,12 @@ package doctor
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -334,6 +336,26 @@ func TestClaudeHooks(t *testing.T) {
 		os.Remove(filepath.Join(env.ClaudeHome, "settings.local.json"))
 		if c := ClaudeHooks(env); !c.OK {
 			t.Errorf("%s: %+v", prog, c)
+		}
+	}
+	// and what quotes do
+	for prog, runs := range map[string]bool{
+		`"$HOME"/baton`: true, `"${HOME}/baton"`: true, `$HOME/"my bin"/baton`: true, `$HOME/'my bin/baton'`: true, `$HOME/my\ bin/baton`: true, `"$HOME/my bin"/baton`: true, ` $HOME/baton `: true, `$HOME/'söz'/baton`: true, `$HOME/söz/baton`: true,
+		`'$HOME/baton'`: false, `"~/baton"`: false, `$HOME/my bin/baton`: false, `"$HOME/my\ bin/baton"`: false, `"$HOME/baton`: false,
+		`$HOMES/baton`: false, `$OTHER/baton`: false, `true; $HOME/baton`: false, `$(which baton)`: false, "`which baton`": false,
+	} {
+		for _, dir := range []string{"my bin", "söz"} {
+			os.MkdirAll(filepath.Join(filepath.Dir(other), dir), 0o700)
+			os.Symlink(env.Exe, filepath.Join(filepath.Dir(other), dir, "baton"))
+		}
+		hook, _ := json.Marshal(prog + " hook")
+		resume, _ := json.Marshal(prog + " hook --resume")
+		write(`{"type":"command","command":` + string(hook) + `},{"type":"command","command":` + string(resume) + `,"asyncRewake":true}`)
+		if c := ClaudeHooks(env); c.OK != runs {
+			t.Errorf("%s: %+v", prog, c)
+		}
+		if out, err := exec.Command("/bin/sh", "-c", "command -v "+prog).Output(); (err == nil && strings.HasPrefix(string(out), "/")) != runs && !strings.Contains(prog, "which") && !strings.Contains(prog, ";") {
+			t.Errorf("%s: the shell finds %q, %v", prog, out, err)
 		}
 	}
 	// Claude Code runs none of them then. What stands in settings.local.json counts for more
