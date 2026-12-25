@@ -232,17 +232,17 @@ func (a *App) Uninstall(purge bool) error {
 		a.logf("uninstall: keep open sessions going: %v", err)
 	}
 	var stays error
-	if b, _ := os.ReadFile(filepath.Join(paths.ClaudeHome(), "settings.json")); bytes.Contains(b, []byte(doctor.AccountDialogEnv)) {
-		st, serr := a.Store.State()
-		if serr == nil { // State makes up for a file that is gone
-			_, serr = os.Stat(filepath.Join(paths.Home(), "state.json"))
-		}
-		switch {
-		case serr != nil:
-			stays = fmt.Errorf("%w: baton can't tell whether it put that there (%w).", ErrSettingStays, serr)
-		case err != nil && st.SessionsKept:
-			stays = fmt.Errorf("%w: %w.", ErrSettingStays, err)
-		}
+	b, rerr := os.ReadFile(filepath.Join(paths.ClaudeHome(), "settings.json"))
+	there := bytes.Contains(b, []byte(doctor.AccountDialogEnv))
+	st, serr := a.Store.State()
+	if serr == nil { // State makes up for a file that is gone
+		_, serr = os.Stat(filepath.Join(paths.Home(), "state.json"))
+	}
+	switch {
+	case there && serr != nil:
+		stays = fmt.Errorf("%w: baton can't tell whether it put that there (%w).", ErrSettingStays, serr)
+	case err != nil && st.SessionsKept && (there || rerr != nil):
+		stays = fmt.Errorf("%w: %w.", ErrSettingStays, err)
 	}
 	if !purge {
 		return stays

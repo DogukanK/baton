@@ -238,6 +238,22 @@ func TestUninstallWithoutItsState(t *testing.T) {
 	}
 }
 
+// Claude Code's settings can't be read, so baton's line is still in there. Where it never put one, there is nothing to say.
+func TestUninstallCantReadClaudeCodesSettings(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		e := newEnv(t)
+		recordRuns(e.a, true)
+		claudeSettings(t, `{}`)
+		e.set(t, "sessions", map[bool]string{true: "on", false: "off"}[on])
+		p := filepath.Join(paths.ClaudeHome(), "settings.json")
+		os.Chmod(p, 0)
+		if err := e.a.Uninstall(true); errors.Is(err, ErrSettingStays) != on || err != nil && !on {
+			t.Errorf("on %v: %v", on, err)
+		}
+		os.Chmod(p, 0o600)
+	}
+}
+
 // A comma too many, and nobody can say what is in Claude Code's settings. baton's line may well be, and counts again once
 // the file is right, so baton doesn't say that it's gone.
 func TestSessionsOffNeedsAReadableFile(t *testing.T) {
