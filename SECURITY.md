@@ -43,6 +43,8 @@ What's in scope, so you know where to look:
 | Chat handoff text | `~/.baton/handoff/<chat>.md`, mode 0600, deleted after 30 days, or `keep`, and the clipboard | your user and any app that reads the clipboard |
 | Log | `~/.baton/baton.log` | your user. It holds ids and error texts, never tokens, cookies, emails or chat text |
 
+A switch puts a saved login where the app keeps its own. For Claude Code that is the Keychain item `Claude Code-credentials` and the account in `~/.claude.json`. For Desktop it is the login in `config.json`, and `Cookies`, `Local Storage`, `Session Storage`, `IndexedDB` and `WebStorage`, in Desktop's folder.
+
 Files of the Claude apps that baton changes besides the logins: the Code tab's session entries in `claude-code-sessions/`, copied between your accounts, and Desktop's list of chats that go on after a limit, in `ccd-limit-auto-resume.json` and `claude_desktop_config.json`. It writes them only while Desktop is quit. It reads the last lines of session transcripts to see which limit stopped them, and Desktop's log to see whether a switch left it signed in. Of these it keeps the limit, its reset time and whether Desktop is signed in, never what a chat says. If you let it keep open sessions going, it sets `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG` in `~/.claude/settings.json`.
 
 To start at login it adds `~/Library/LaunchAgents/dev.baton.plist`, and for the `baton` command a link in `/usr/local/bin`, `/opt/homebrew/bin` or `~/.local/bin`.
