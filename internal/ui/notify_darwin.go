@@ -18,9 +18,11 @@ extern void batonNoticeButton(char *button, char *info); // button_darwin.go: a 
 // a new one replaces the old. notify.go has the names too.
 static NSString *const desktopNotice = @"desktop-switch";
 static NSString *const signInNotice = @"sign-in";
+static NSString *const switchedNotice = @"switched";
 static NSString *const nowButton = @"now";
 static NSString *const laterButton = @"later";
 static NSString *const signInButton = @"sign-in";
+static NSString *const backButton = @"back";
 
 @interface BatonNotifyDelegate : NSObject <UNUserNotificationCenterDelegate>
 @end
@@ -32,7 +34,7 @@ static NSString *const signInButton = @"sign-in";
 }
 - (void)userNotificationCenter:(UNUserNotificationCenter *)c didReceiveNotificationResponse:(UNNotificationResponse *)r
          withCompletionHandler:(void (^)(void))done {
-	if ([@[ nowButton, laterButton, signInButton ] containsObject:r.actionIdentifier]) { // not a click on the notice itself
+	if ([@[ nowButton, laterButton, signInButton, backButton ] containsObject:r.actionIdentifier]) { // not a click on the notice itself
 		NSString *info = r.notification.request.content.userInfo[@"info"] ?: @"";
 		batonNoticeButton((char *)r.actionIdentifier.UTF8String, (char *)info.UTF8String);
 	}
@@ -62,7 +64,8 @@ static void baton_buttons(const char *later) {
 		};
 		[[UNUserNotificationCenter currentNotificationCenter] setNotificationCategories:[NSSet setWithObjects:
 			notice(desktopNotice, @[ button(nowButton, @"Switch Now"), button(laterButton, [NSString stringWithUTF8String:later] ?: @"Wait") ]),
-			notice(signInNotice, @[ button(signInButton, @"Sign In Again") ]), nil]];
+			notice(signInNotice, @[ button(signInButton, @"Sign In Again") ]),
+			notice(switchedNotice, @[ button(backButton, @"Switch Back") ]), nil]];
 	}
 }
 

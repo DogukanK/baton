@@ -86,6 +86,8 @@ func (a *App) SwitchNow(ctx context.Context, to state.AccountKey) error {
 type autoFrom struct {
 	code       state.AccountKey
 	lastSwitch time.Time
+	limit      string // the limit it leaves for, and how much of that is used
+	pct        float64
 }
 
 // errOvertaken: after auto-switch read the state, the user switched Claude Code or turned auto-switch off.
@@ -196,6 +198,9 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 		*from = st.ActiveCode
 		st.ActiveCode, st.LastSwitch, st.Switching = &to, time.Now(), nil
 		st.NotifiedAllExhausted = false
+		if st.Stay != nil && st.Stay.On != to {
+			st.Stay = nil
+		}
 	}
 	desktopFollows(&st, accts, target, auto != nil)
 	if now && st.PendingDesktop != nil {
@@ -203,7 +208,26 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 			st.NoticeSince = time.Time{}
 		}
 	}
-	return a.Store.SaveState(st)
+	if err := a.Store.SaveState(st); err != nil || *from == nil {
+		return err
+	}
+	x := state.Switched{From: **from, To: to, Why: state.WhyAsked}
+	if auto != nil {
+		x.Why, x.Limit, x.Pct = state.WhyLimit, auto.limit, auto.pct
+	}
+	a.remember(x)
+	return nil
+}
+
+// followed is the switch that follow found on st: a cut-off one of baton's, or a login of the user's.
+func followed(st state.State, to state.AccountKey) state.Switched {
+	x := state.Switched{From: *st.ActiveCode, To: to, Why: state.WhyLogin}
+	if sw := st.Switching; sw != nil && sw.To == to {
+		if x.Why = state.WhyAsked; sw.Auto {
+			x.Why = state.WhyLimit
+		}
+	}
+	return x
 }
 
 // follow makes st name k as the account Claude Code is on, and reports whether that changed st. When k is where a
@@ -329,8 +353,12 @@ func (a *App) adoptCodeLogin(st *state.State, accts []state.Account) error {
 		}
 		return fmt.Errorf("%w that isn't saved in baton. Run baton add to save it, then switch again.", codeauth.ErrForeignLogin)
 	}
-	if was := *st.ActiveCode; follow(st, accts, live.Key) && was != live.Key {
+	if x := followed(*st, live.Key); follow(st, accts, live.Key) && x.From != live.Key {
 		a.logf("Claude Code is on account %s: baton follows it", live.Key.AccountUUID)
+		if err := a.Store.SaveState(*st); err != nil { // now: a switch that is refused later would find it again
+			return err
+		}
+		a.remember(x)
 	}
 	return nil
 }
@@ -754,7 +782,7 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	shareErr := a.shareSessions(accts)
 	chats, goErr := a.goOn(prev, target, nil)
 	half = false
-	err = errors.Join(shareErr, goErr, a.commitDesktop(target, cur, works, chats), relaunch())
+	err = errors.Join(shareErr, goErr, a.commitDesktop(prev, target, cur, works, chats), relaunch())
 	if prev != nil && *prev != target && desktop.HasSnapshot(prev.AccountUUID) {
 		a.OfferHandoff(*prev)
 	}
@@ -1175,7 +1203,7 @@ func pruneBackups(now time.Time, keep time.Duration) error {
 
 // commitDesktop records Desktop on target, with the chats that go on there. works is whether the login just saved for the
 // account savedUUID does. Whether the new one works shows once Desktop runs: see checkLogin.
-func (a *App) commitDesktop(target state.AccountKey, savedUUID string, works bool, chats map[string]time.Time) error {
+func (a *App) commitDesktop(from *state.AccountKey, target state.AccountKey, savedUUID string, works bool, chats map[string]time.Time) error {
 	unlock, err := a.Store.Lock()
 	if err != nil {
 		return err
@@ -1193,6 +1221,13 @@ func (a *App) commitDesktop(target state.AccountKey, savedUUID string, works boo
 	a.logf("switched Claude Desktop to %s", target.AccountUUID)
 	st.ActiveDesktop, st.DesktopBackoffUntil, st.QuitUnfinished, st.DesktopHalfRestored = &target, time.Time{}, false, false
 	st.LoginCheck = newLoginCheck(target, chats)
+	if from != nil && *from != target {
+		x := state.Switched{From: *from, To: target, Desktop: true}
+		if st.PendingManual {
+			x.Why = state.WhyAsked
+		}
+		a.remember(x)
+	}
 	if st.PendingDesktop != nil && *st.PendingDesktop == target {
 		st.ClearPending()
 	}

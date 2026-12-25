@@ -439,6 +439,10 @@ func (a *App) followLogin(daemon bool) {
 		return
 	}
 	was, k := st.ActiveCode, live.Key
+	var x state.Switched
+	if was != nil {
+		x = followed(st, k)
+	}
 	if !follow(&st, accts, k) {
 		return
 	}
@@ -448,6 +452,9 @@ func (a *App) followLogin(daemon bool) {
 	}
 	if was == nil || *was != k { // else only a failed switch was dropped
 		a.logf("Claude Code is on account %s: baton follows it", k.AccountUUID)
+		if was != nil {
+			a.remember(x)
+		}
 	}
 }
 
@@ -1020,7 +1027,8 @@ func (a *App) autoSwitch(ctx context.Context) error {
 	case d.Switch:
 		from := *st.ActiveCode
 		a.logf("auto-switch: %s", d.Reason)
-		err := a.switchCode(ctx, d.Target, &autoFrom{from, st.LastSwitch}, false)
+		limit, pct := whyLimit(us[from], engine.SwitchPoint(set), now)
+		err := a.switchCode(ctx, d.Target, &autoFrom{from, st.LastSwitch, limit, pct}, false)
 		if errors.Is(err, errOvertaken) { // the user's word stands
 			a.logf("auto-switch skipped: %v", err)
 			break
@@ -1037,7 +1045,11 @@ func (a *App) autoSwitch(ctx context.Context) error {
 		}
 		stopped, needed := a.afterSwitch(st, set, us, from, d.Target, now)
 		if needed || set.Notifications != state.NotifyImportant {
-			a.tell(fmt.Sprintf("Switched Claude Code from %s to %s.%s", a.displayName(from), a.displayName(d.Target), stopped))
+			text := fmt.Sprintf("Switched Claude Code from %s to %s.%s", a.displayName(from), a.displayName(d.Target), stopped)
+			// no way back to an account that is used up
+			if a.NotifySwitched == nil || engine.Stopped(us[from], now) || !a.NotifySwitched(text, from, d.Target) {
+				a.tell(text)
+			}
 		}
 	case d.NotifyAllExhausted:
 		a.logf("all accounts are near their limit")

@@ -304,10 +304,19 @@ func Wakes(st state.State, to state.Usage, now time.Time) bool {
 	return true
 }
 
+// stayMax is the longest a limit takes to reset. A Stay that ends later was saved while the Mac's clock was wrong.
+const stayMax = 8 * 24 * time.Hour
+
+// stays reports whether the user went back to the active account to use it up.
+func stays(st state.State, now time.Time) bool {
+	return st.Stay != nil && st.Stay.On == *st.ActiveCode && now.Before(st.Stay.Until) && st.Stay.Until.Sub(now) <= stayMax
+}
+
 // Decide picks a switch target for Claude Code with the strategy in set. An account that is out leaves for any with
 // room, unless it has room again soon (BackSoon) and staying is what makes the sessions that have stopped go on: those not
 // Wakes, or all with auto-continue off in set, as the caller has it too when no hook would wake one. An account that is only
-// out of a single model (StoppedModel) leaves just for one with room for that model.
+// out of a single model (StoppedModel) leaves just for one with room for that model. One the user went back to (Stay) is
+// left only once work on it has stopped.
 func Decide(now time.Time, st state.State, set state.Settings, accts []state.Account, usage map[state.AccountKey]state.Usage) Decision {
 	if !st.AutoSwitch || st.ActiveCode == nil {
 		return Decision{}
@@ -315,6 +324,9 @@ func Decide(now time.Time, st state.State, set state.Settings, accts []state.Acc
 	cur := usage[*st.ActiveCode]
 	out, model := Exhausted(cur, set, now), StoppedModel(cur, now)
 	if !out && model == "" {
+		return Decision{}
+	}
+	if stays(st, now) && !Stopped(cur, now) {
 		return Decision{}
 	}
 	pause := set.Cooldown

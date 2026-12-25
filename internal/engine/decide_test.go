@@ -75,6 +75,33 @@ func TestDecideCooldown(t *testing.T) {
 	}
 }
 
+// The user went back to an account that auto-switch had left: it stays until work there stops or the limit resets.
+func TestDecideStays(t *testing.T) {
+	near, out := use(97, 0, later), use(100, 0, later)
+	model := near
+	model.HitUntil, model.HitModel = now.Add(time.Minute), "Opus"
+	for _, c := range []struct {
+		name string
+		cur  state.Usage
+		stay *state.Stay
+		want bool // it switches
+	}{
+		{"no stay", near, nil, true},
+		{"nearly full", near, &state.Stay{On: kA, Until: later}, false},
+		{"full", out, &state.Stay{On: kA, Until: later}, true},
+		{"a model's limit", model, &state.Stay{On: kA, Until: later}, true},
+		{"over", near, &state.Stay{On: kA, Until: now}, true},
+		{"for another account", near, &state.Stay{On: kB, Until: later}, true},
+		{"saved with a wrong clock", near, &state.Stay{On: kA, Until: now.Add(9 * 24 * time.Hour)}, true},
+	} {
+		st := active()
+		st.Stay = c.stay
+		if d := Decide(now, st, set, accs, map[state.AccountKey]state.Usage{kA: c.cur, kB: use(10, 0, later)}); d.Switch != c.want {
+			t.Errorf("%s: %+v", c.name, d)
+		}
+	}
+}
+
 // The user can set a long pause. Once a limit has stopped the work it isn't kept: nothing would happen for all that time,
 // and the hook that is to wake the session waits 4 minutes.
 func TestDecidePauseWhenWorkHasStopped(t *testing.T) {

@@ -116,6 +116,11 @@ func (a *App) Add(ctx context.Context) (state.Account, error) {
 	// Claude Code is on this account now, whatever baton thought: an inactive account's token gets refreshed,
 	// and refreshing this one would rotate the refresh token Claude Code holds.
 	k := live.Key
+	var x *state.Switched
+	if st.ActiveCode != nil && *st.ActiveCode != k {
+		went := followed(st, k)
+		x = &went
+	}
 	st.ActiveCode, st.Switching = &k, nil
 	if first && !st.AutoSwitchChosen {
 		st.AutoSwitch = true // on by default (README)
@@ -128,6 +133,9 @@ func (a *App) Add(ctx context.Context) (state.Account, error) {
 	}
 	if err := a.Store.SaveState(st); err != nil {
 		return state.Account{}, err
+	}
+	if x != nil {
+		a.remember(*x)
 	}
 	return *acct, nil
 }

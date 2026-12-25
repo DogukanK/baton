@@ -256,7 +256,7 @@ func run(args []string, jsonOut bool) error {
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		a.Notify, a.NotifyDesktop, a.NotifySignIn = ui.Notify, ui.NotifyDesktop, ui.NotifySignIn
+		a.Notify, a.NotifyDesktop, a.NotifySignIn, a.NotifySwitched = ui.Notify, ui.NotifyDesktop, ui.NotifySignIn, ui.NotifySwitched
 		a.AskKeepSessions = ui.AskKeepSessions
 		err := a.RunDaemon(ctx, ui.NewMenu(a))
 		if errors.Is(err, app.ErrDaemonRunning) {

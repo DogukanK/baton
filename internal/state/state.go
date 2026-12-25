@@ -82,6 +82,12 @@ type Switching struct {
 	Auto bool       `json:"auto,omitempty"`
 }
 
+// Stay is an account the user went back to after auto-switch had left it: they want to use it up.
+type Stay struct {
+	On    AccountKey `json:"on"`
+	Until time.Time  `json:"until"` // its limits reset then
+}
+
 // StoppedSession is a Claude Code session that a limit stopped, as noted by its `baton hook --resume`.
 type StoppedSession struct {
 	Hook  int       `json:"hook,omitempty"` // the process of that hook, which wakes the session after a switch; 0 once it has ended
@@ -104,6 +110,7 @@ type LoginCheck struct {
 type State struct {
 	ActiveCode            *AccountKey               `json:"activeCode,omitempty"`
 	Switching             *Switching                `json:"switching,omitempty"` // still there later: baton died mid-switch, or a switch that failed half-way
+	Stay                  *Stay                     `json:"stay,omitempty"`
 	ActiveDesktop         *AccountKey               `json:"activeDesktop,omitempty"`
 	PendingDesktop        *AccountKey               `json:"pendingDesktop,omitempty"`
 	PendingReason         string                    `json:"pendingReason,omitempty"`

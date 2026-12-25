@@ -29,7 +29,10 @@ type App struct {
 	// NotifySignIn shows a notice about an account that needs a new login, with a button for that. Nil, or false from it:
 	// like NotifyDesktop.
 	NotifySignIn func(text string, k state.AccountKey) bool
-	Desktop      desktop.Process
+	// NotifySwitched shows a notice about an automatic switch, with a button that calls SwitchBack. Nil, or false from it:
+	// like NotifyDesktop.
+	NotifySwitched func(text string, from, to state.AccountKey) bool
+	Desktop        desktop.Process
 	// AskKeepSessions asks KeepSessionsQuestion and waits for the answer; ok is false without one. Nil: never ask.
 	AskKeepSessions func(ctx context.Context) (on, ok bool)
 
