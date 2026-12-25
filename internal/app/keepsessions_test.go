@@ -194,20 +194,45 @@ func TestUninstallTakesTheSettingOut(t *testing.T) {
 }
 
 // Without its own state.json baton can't tell whether the line is its own. It leaves it, and says so: after a purge nothing
-// else would.
+// else would. It says that only when the line is there.
 func TestUninstallWithoutItsState(t *testing.T) {
-	for _, there := range []bool{true, false} {
-		for _, purge := range []bool{false, true} {
-			e := newEnv(t)
-			recordRuns(e.a, true)
-			e.set(t, "sessions", map[bool]string{true: "on", false: "off"}[there])
-			os.WriteFile(filepath.Join(paths.Home(), "state.json"), []byte(`{"autoSwitch": tru`), 0o600)
-			err := e.a.Uninstall(purge)
-			if errors.Is(err, ErrSettingStays) != there || err != nil && !there || strings.Contains(claudeSettings(t), doctor.AccountDialogEnv) != there {
-				t.Errorf("there %v, purge %v: err %v, Claude Code's settings %s", there, purge, err, claudeSettings(t))
-			}
-			if _, err := os.Stat(paths.Home()); (err == nil) == purge {
-				t.Errorf("there %v, purge %v: ~/.baton: %v", there, purge, err)
+	broken := func(e *env, file string) { os.WriteFile(file, []byte(`{"autoSwitch": tru`), 0o600) }
+	for name, c := range map[string]struct {
+		damage func(e *env, file string)
+		stays  bool // the line
+	}{
+		"it is broken": {broken, true},
+		"it is gone":   {func(e *env, file string) { os.Remove(file) }, true},
+		"Claude Code's is broken too": {func(e *env, file string) {
+			broken(e, file)
+			claudeSettings(t, strings.Replace(claudeSettings(t), "}", "},", 1))
+		}, true},
+		"it can't be written": {func(e *env, file string) {
+			ro := filepath.Join(e.dir, "elsewhere")
+			os.MkdirAll(ro, 0o700)
+			os.Rename(file, filepath.Join(ro, "state.json"))
+			os.Symlink(filepath.Join(ro, "state.json"), file)
+			os.Chmod(ro, 0o500)
+			t.Cleanup(func() { os.Chmod(ro, 0o700) })
+		}, false},
+	} {
+		for _, on := range []bool{true, false} {
+			for _, purge := range []bool{false, true} {
+				if purge && name == "it is gone" { // nothing says that it is baton's folder
+					continue
+				}
+				e := newEnv(t)
+				recordRuns(e.a, true)
+				e.set(t, "sessions", map[bool]string{true: "on", false: "off"}[on])
+				c.damage(e, filepath.Join(paths.Home(), "state.json"))
+				err := e.a.Uninstall(purge)
+				there := strings.Contains(claudeSettings(t), doctor.AccountDialogEnv)
+				if errors.Is(err, ErrSettingStays) != there || err != nil && !there || there != (on && c.stays) {
+					t.Errorf("%s, on %v, purge %v: err %v, Claude Code's settings %s", name, on, purge, err, claudeSettings(t))
+				}
+				if _, err := os.Stat(paths.Home()); (err == nil) == purge {
+					t.Errorf("%s, on %v, purge %v: ~/.baton: %v", name, on, purge, err)
+				}
 			}
 		}
 	}

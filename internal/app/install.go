@@ -227,13 +227,20 @@ func (a *App) Uninstall(purge bool) error {
 	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	var stays error
-	if err := a.undoKeepSessions(true); err != nil { // no reason to stop here: the setting works without baton too
+	err := a.undoKeepSessions(true)
+	if err != nil { // no reason to stop here: the setting works without baton too
 		a.logf("uninstall: keep open sessions going: %v", err)
-		switch st, serr := a.Store.State(); {
-		case serr != nil && sessionsGoOn():
+	}
+	var stays error
+	if b, _ := os.ReadFile(filepath.Join(paths.ClaudeHome(), "settings.json")); bytes.Contains(b, []byte(doctor.AccountDialogEnv)) {
+		st, serr := a.Store.State()
+		if serr == nil { // State makes up for a file that is gone
+			_, serr = os.Stat(filepath.Join(paths.Home(), "state.json"))
+		}
+		switch {
+		case serr != nil:
 			stays = fmt.Errorf("%w: baton can't tell whether it put that there (%w).", ErrSettingStays, serr)
-		case serr == nil && st.SessionsKept:
+		case err != nil && st.SessionsKept:
 			stays = fmt.Errorf("%w: %w.", ErrSettingStays, err)
 		}
 	}
