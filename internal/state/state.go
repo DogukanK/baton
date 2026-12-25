@@ -84,9 +84,10 @@ type Switching struct {
 
 // StoppedSession is a Claude Code session that a limit stopped, as noted by its `baton hook --resume`.
 type StoppedSession struct {
-	Hook  int    `json:"hook,omitempty"`  // the process of that hook, which wakes the session after a switch; 0 once it has ended
-	Asks  bool   `json:"asks,omitempty"`  // Claude Code asks the user something before the session goes on
-	Model string `json:"model,omitempty"` // the one model whose limit it was; "" for one of the whole account
+	Hook  int       `json:"hook,omitempty"` // the process of that hook, which wakes the session after a switch; 0 once it has ended
+	Since time.Time `json:"since"`
+	Asks  bool      `json:"asks,omitempty"`  // Claude Code asks the user something before the session goes on
+	Model string    `json:"model,omitempty"` // the one model whose limit it was; "" for one of the whole account
 }
 
 // LoginCheck waits to hear from Desktop's log whether the login a switch gave Desktop works.

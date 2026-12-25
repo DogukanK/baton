@@ -1660,6 +1660,20 @@ func (e *switchEnv) resumeHooks(t *testing.T) {
 	e.set(t, "autocontinue", "on")
 }
 
+// stopped is what state.json says about the sessions that have stopped, apart from since when.
+func (e *env) stopped(t *testing.T) map[string]state.StoppedSession {
+	t.Helper()
+	m := e.state(t).StoppedSessions
+	for id, s := range m {
+		if time.Since(s.Since) > time.Minute {
+			t.Errorf("%s stopped %v ago", id, time.Since(s.Since))
+		}
+		s.Since = time.Time{}
+		m[id] = s
+	}
+	return m
+}
+
 // endedHook is the id of a process that has ended.
 func endedHook(t *testing.T) int {
 	t.Helper()
@@ -1680,6 +1694,9 @@ func TestAutoContinueCountsOnlyWhenItWakesTheSession(t *testing.T) {
 			e.a.updateState(func(st *state.State) {
 				if st.StoppedSessions == nil {
 					st.StoppedSessions = map[string]state.StoppedSession{}
+				}
+				if s.Since.IsZero() {
+					s.Since = time.Now()
 				}
 				st.StoppedSessions[name] = s
 			})
@@ -1708,7 +1725,8 @@ func TestAutoContinueCountsOnlyWhenItWakesTheSession(t *testing.T) {
 		"it has stopped again since":    {changes{itHasGivenUp, itsHookWaits}, wakes},
 		"that of one of two has":        {changes{itsHookWaits, stop("s2", state.StoppedSession{Hook: ended})}, message},
 		"Claude Code asks first":        {changes{stop("s1", state.StoppedSession{Hook: me, Asks: true})}, message},
-		"nothing has stopped":           {nil, ""}, // in a terminal, that is: the limit is of the whole account
+		"it stopped days ago":           {changes{stop("s1", state.StoppedSession{Hook: me, Since: time.Now().Add(-25 * time.Hour)})}, message}, // another process has that number by now
+		"nothing has stopped":           {nil, ""},                                                                                              // in a terminal, that is: the limit is of the whole account
 		"nothing has that is open":      {changes{itHasGivenUp, func(t *testing.T, e *switchEnv) { e.terminals(t, "s2") }}, ""},
 		"it is open, its hook gave up":  {changes{itHasGivenUp, func(t *testing.T, e *switchEnv) { e.terminals(t, "s1", "s2") }}, message},
 		"it leaves no record":           {changes{itsHookWaits, func(t *testing.T, e *switchEnv) { e.terminals(t, "s2") }}, wakes},
@@ -1783,7 +1801,7 @@ func TestHookThatEndsDuringTheSwitch(t *testing.T) {
 	e.a.KC = endingKC{e.kc, hook}
 	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: at5h(100, 4*time.Hour), keyB: at5h(10, 4*time.Hour)})
 	e.a.updateState(func(s *state.State) {
-		s.StoppedSessions = map[string]state.StoppedSession{"s1": {Hook: hook.Process.Pid}}
+		s.StoppedSessions = map[string]state.StoppedSession{"s1": {Hook: hook.Process.Pid, Since: time.Now()}}
 	})
 	if err := e.a.autoSwitch(context.Background()); err != nil {
 		t.Fatal(err)
@@ -1845,7 +1863,8 @@ func TestStoppedSessionsAreForgotten(t *testing.T) {
 	e.autoSwitch(t)
 	ended := endedHook(t)
 	e.a.updateState(func(s *state.State) {
-		s.StoppedSessions = map[string]state.StoppedSession{"waits": {Hook: os.Getpid()}, "gave up": {Hook: ended, Model: "Fable"}, "is closed": {Hook: ended}}
+		now := time.Now()
+		s.StoppedSessions = map[string]state.StoppedSession{"waits": {Hook: os.Getpid(), Since: now}, "gave up": {Hook: ended, Since: now, Model: "Fable"}, "is closed": {Hook: ended, Since: now}}
 	})
 	e.terminals(t, "waits", "gave up")
 	for _, c := range []struct {
@@ -1859,7 +1878,7 @@ func TestStoppedSessionsAreForgotten(t *testing.T) {
 		if err := e.a.autoSwitch(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		if left := e.state(t).StoppedSessions; !maps.Equal(left, c.left) {
+		if left := e.stopped(t); !maps.Equal(left, c.left) {
 			t.Errorf("at %v%%: %+v, want %+v", c.pct, left, c.left)
 		}
 	}

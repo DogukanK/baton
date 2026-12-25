@@ -34,7 +34,7 @@ func TestImportantNotificationsOnly(t *testing.T) {
 			usage(e, 100, 10, later)
 			e.set(t, "autocontinue", "on")
 			e.a.updateState(func(s *state.State) {
-				s.StoppedSessions = map[string]state.StoppedSession{"s1": {Hook: os.Getpid()}} // its hook waits
+				s.StoppedSessions = map[string]state.StoppedSession{"s1": {Hook: os.Getpid(), Since: time.Now()}} // its hook waits
 			})
 		}, append([]string{switched}, desktop...), nil},
 		"a switch that fails": {func(e *switchEnv) {

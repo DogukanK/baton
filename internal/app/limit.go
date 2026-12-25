@@ -205,7 +205,7 @@ func (a *App) resumeAfterSwitch(r io.Reader, hook int) (msg string, err error) {
 	if limited {
 		// Its menu is open? Without Claude Code's record nobody knows how far away the end of a week is.
 		menu := time.Until(l.Resets) > limitMenu || l.Resets.IsZero() && (l.Kind == sessions.SevenDay || l.Model != "")
-		w.stopped = &state.StoppedSession{Hook: hook, Asks: menu || !questionOff(os.Getenv(doctor.AccountDialogEnv)), Model: l.Model}
+		w.stopped = &state.StoppedSession{Hook: hook, Since: time.Now(), Asks: menu || !questionOff(os.Getenv(doctor.AccountDialogEnv)), Model: l.Model}
 	}
 	for {
 		msg, wait, err := a.look(&w)
@@ -266,12 +266,17 @@ func (a *App) look(w *waiter) (msg string, wait bool, err error) {
 		return "", wait, err
 	}
 	if time.Since(st.LastSwitch) < resumeSettle {
-		// a switch while it still waited gets its full delay, past the deadline too
-		return "", wait || !st.LastSwitch.After(w.deadline.Add(resumePoll)), nil
+		// A switch while it still waited gets its full delay, past the deadline too. Both are taken by their age, since the
+		// deadline moves on while the Mac sleeps.
+		return "", wait || time.Since(w.deadline)-time.Since(st.LastSwitch) <= resumePoll, nil
 	}
 	msg, err = a.resumeOnce(w.session, *st.ActiveCode)
 	return msg, wait && msg == "", err
 }
+
+// hookLife is how long the process id of a hook counts. A hook waits for minutes, or longer while the Mac sleeps. Later, or
+// after a restart, another process can have its number, one that never ends.
+const hookLife = 24 * time.Hour
 
 // checkStopped goes through the sessions st says have stopped: one without its hook needs the user now, unless it is closed.
 // It reports whether anything has changed.
@@ -281,13 +286,13 @@ func checkStopped(st *state.State) (changed bool) {
 	}
 	live, _ := sessions.Live(paths.ClaudeHome(), sessions.PidAlive)
 	for id, s := range st.StoppedSessions {
-		if s.Hook != 0 && sessions.PidAlive(s.Hook) {
+		if s.Hook != 0 && time.Since(s.Since).Abs() < hookLife && sessions.PidAlive(s.Hook) {
 			continue // that one looks after its session
 		}
 		if open, known := sessions.IsOpen(live, id); known && !open {
 			delete(st.StoppedSessions, id)
 			changed = true
-		} else if s.Hook != 0 { // another process can get its number
+		} else if s.Hook != 0 {
 			s.Hook, changed = 0, true
 			st.StoppedSessions[id] = s
 		}

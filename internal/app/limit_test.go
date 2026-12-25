@@ -362,10 +362,10 @@ func TestResumeNotesItsSession(t *testing.T) {
 			back <- fmt.Sprint(msg, err)
 		}()
 		time.Sleep(resumeWait / 2)
-		if got := e.state(t).StoppedSessions; !maps.Equal(got, want) {
+		if got := e.stopped(t); !maps.Equal(got, want) {
 			t.Errorf("%s: %+v, want %+v", name, got, want)
 		}
-		if msg := <-back; msg != "<nil>" || !maps.Equal(e.state(t).StoppedSessions, want) {
+		if msg := <-back; msg != "<nil>" || !maps.Equal(e.stopped(t), want) {
 			t.Errorf("%s: %s, then %+v", name, msg, e.state(t).StoppedSessions)
 		}
 	}
