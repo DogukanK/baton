@@ -51,16 +51,22 @@ func TestDesktopIsLeftAlone(t *testing.T) {
 	// also when a switch was waiting already: the menu, which is built anew after the click, shows none any more
 	e.dt.running = true
 	e.set(t, "notice", "5m")
-	for _, asked := range []bool{false, true} { // asked: by name, and Desktop is still to quit
+	for _, asked := range []bool{false, true} { // asked: by name, and Desktop is still to quit. This is the later word
 		e.set(t, "desktop", "auto")
 		e.pendingB(t)
 		e.wantTry(t, "switching at ")
 		e.a.updateState(func(s *state.State) { s.PendingAsked = asked })
-		if e.set(t, "desktop", "off"); (e.state(t).PendingDesktop != nil) != asked {
+		if e.set(t, "desktop", "off"); e.state(t).PendingDesktop != nil {
 			t.Fatalf("asked %v: state %+v", asked, e.state(t))
 		}
-		e.a.updateState(func(s *state.State) { s.ClearPending() })
 	}
+	e.pendingB(t)
+	e.a.updateState(func(s *state.State) { s.PendingAsked = true }) // asked for after that, it isn't up to the other settings
+	e.set(t, "notice", "4m")
+	if e.wantTry(t, "switching at "); !e.state(t).PendingAsked {
+		t.Fatalf("state %+v", e.state(t))
+	}
+	e.a.updateState(func(s *state.State) { s.ClearPending() })
 	if err := os.WriteFile(filepath.Join(paths.Home(), "settings.json"), []byte(`{"desktop": "auto", "desktopNotice": "5m"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -76,6 +82,71 @@ func TestDesktopIsLeftAlone(t *testing.T) {
 		t.Fatalf("--now: %v %q %v", switched, reason, err)
 	}
 	e.wantDesktopOn(t, keyB, 1)
+}
+
+// Auto-switch off means that nothing is switched by itself, also what was waiting already. The user's own switch goes on.
+func TestAutoSwitchOffDropsItsDesktopSwitch(t *testing.T) {
+	for _, running := range []bool{true, false} {
+		e := newSwitchEnv(t)
+		e.set(t, "notice", "2m")
+		e.autoPendingB(t)
+		e.wantTry(t, "switching at ")
+		if e.set(t, "autoswitch", "off"); e.state(t).PendingDesktop != nil {
+			t.Fatalf("state %+v", e.state(t))
+		}
+		if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+			t.Fatal(err)
+		}
+		e.autoPendingB(t)
+		e.a.updateState(func(s *state.State) { s.AutoSwitch, s.NoticeSince = false, time.Now().Add(-time.Hour) }) // a switch that was under way queued it just after
+		e.dt.running = running
+		before := desktopFiles(t)
+		if e.wantTry(t, ""); e.state(t).PendingDesktop != nil || e.dt.quits != 0 || desktopFiles(t) != before {
+			t.Fatalf("running %v: quits %d, state %+v", running, e.dt.quits, e.state(t))
+		}
+		for _, asked := range []bool{false, true} {
+			if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+				t.Fatal(err)
+			}
+			e.pendingB(t)
+			e.a.updateState(func(s *state.State) { s.PendingAsked = asked })
+			e.set(t, "autoswitch", "off")
+			if e.dt.running = true; e.state(t).PendingDesktop == nil {
+				t.Fatal("the user's own switch is gone")
+			}
+			e.wantTry(t, "switching at ")
+		}
+	}
+	e := newSwitchEnv(t)
+	e.halfRestored(t)()
+	e.endBackoff()
+	e.a.updateState(func(s *state.State) { s.PendingManual = false })
+	e.set(t, "autoswitch", "off")
+	if switched, reason := e.try(t); !switched {
+		t.Fatalf("still on half a login: %q", reason)
+	}
+}
+
+// Switch Now, a dialog in Desktop keeps it open, and then Wait: the last word counts. Set to ask, baton asks again.
+func TestPostponeTakesTheYesBack(t *testing.T) {
+	for mode, want := range map[string]string{"auto": "switching at ", "ask": waitingForOK, "off": "switching at "} { // off: this one was asked for by name
+		e := newSwitchEnv(t)
+		e.set(t, "desktop", mode)
+		e.set(t, "notice", "2m")
+		e.pendingB(t)
+		e.dt.quitErr = desktop.ErrQuitRefused
+		if _, reason, err := e.a.TryDesktop(context.Background(), true); err != nil || !strings.HasPrefix(reason, "retrying at ") {
+			t.Fatalf("%s: %q %v", mode, reason, err)
+		}
+		if err := e.a.PostponeDesktop(); err != nil {
+			t.Fatal(err)
+		}
+		e.endBackoff()
+		e.dt.quitErr = nil
+		e.wantTry(t, "postponed until ")
+		e.a.updateState(func(s *state.State) { s.PostponedUntil = time.Now().Add(-time.Second) })
+		e.wantTry(t, want)
+	}
 }
 
 // A pause of something baton doesn't do is no news.

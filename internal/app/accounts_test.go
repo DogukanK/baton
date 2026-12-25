@@ -582,6 +582,34 @@ func TestFirstAddTurnsAutoSwitchOn(t *testing.T) {
 	}
 }
 
+// What the user sets before there is an account counts too, and until then the setting shows what the first one brings.
+func TestAutoSwitchChosenBeforeTheFirstAccount(t *testing.T) {
+	for _, c := range []struct {
+		before string // setting=value, or reset
+		on     bool
+	}{{"", true}, {"threshold=80", true}, {"autoswitch=off", false}, {"autoswitch=off autoswitch=on", true}, {"autoswitch=off threshold=80", false}, {"autoswitch=off reset", true}} {
+		e := newEnv(t)
+		for _, set := range strings.Fields(c.before) {
+			name, value, _ := strings.Cut(set, "=")
+			if name == "reset" {
+				if err := e.a.ResetConfig(); err != nil {
+					t.Fatal(err)
+				}
+				continue
+			}
+			e.set(t, name, value)
+		}
+		before := e.config(t).AutoSwitch
+		e.login(t, acctA, orgA, hour())
+		if _, err := e.a.Add(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if s, err := e.a.Status(); err != nil || before != c.on || s.AutoSwitch != c.on || e.config(t).AutoSwitch != c.on {
+			t.Errorf("%q: before %v, after %v, err %v, want %v", c.before, before, s.AutoSwitch, err, c.on)
+		}
+	}
+}
+
 // A window whose reset has passed shows 0%, as the switching logic counts it; labels round down; a row whose reads
 // keep failing says how old its numbers are.
 func TestListShowsResetWindowsAndStaleReads(t *testing.T) {

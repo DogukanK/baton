@@ -133,8 +133,8 @@ func (a *App) Add(ctx context.Context) (state.Account, error) {
 	// and refreshing this one would rotate the refresh token Claude Code holds.
 	k := live.Key
 	st.ActiveCode, st.Switching = &k, nil
-	if first {
-		st.AutoSwitch = true // on by default (README); a later toggle in the menu or `baton config` sticks
+	if first && !st.AutoSwitchChosen {
+		st.AutoSwitch = true // on by default (README)
 	}
 	if captured {
 		st.ActiveDesktop = &k

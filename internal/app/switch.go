@@ -347,15 +347,23 @@ func (a *App) leavesDesktop() bool {
 	return err == nil && set.Desktop == state.DesktopOff
 }
 
-// staysOff reports whether the pending Desktop switch goes away when baton is to leave Desktop alone. One the user asked for
-// by name doesn't, nor one that puts back a login.
-func staysOff(st state.State) bool { return !st.PendingAsked && !st.DesktopHalfRestored }
+// upToSettings reports whether the settings decide about the pending Desktop switch: not about one the user asked for by
+// name, nor about one that puts back a login.
+func upToSettings(st state.State) bool {
+	return st.PendingDesktop != nil && !st.PendingAsked && !st.DesktopHalfRestored
+}
+
+// ruledOut reports whether the pending Desktop switch may not happen any more: Desktop is to be left alone, or auto-switch
+// is off and the switch is its own.
+func ruledOut(st state.State, set state.Settings) bool {
+	return upToSettings(st) && (set.Desktop == state.DesktopOff || !st.AutoSwitch && !st.PendingManual)
+}
 
 // TryDesktop moves Claude Desktop to the pending account if the restart rule allows it now (force skips the rule,
 // the backoff, the notice, a postpone and the version gate). Desktop's files are only touched while it is quit,
 // and it is never relaunched half-restored. While a doctor check pauses Desktop switching, the reason says so
-// (and forced, so does the error). When Desktop is to be left alone the switch is dropped, unless the user asked for it
-// with force, now or in an earlier try.
+// (and forced, so does the error). A switch that the settings rule out is dropped, unless the user asked for it with force,
+// now or in an earlier try.
 func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason string, err error) {
 	if err := a.checkDesktop(); err != nil {
 		return false, "", err
@@ -400,14 +408,14 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 	if st, err = a.checkHalfRestored(st); err != nil {
 		return false, "", err
 	}
-	if !force && st.PendingDesktop != nil && staysOff(st) {
+	if !force && upToSettings(st) {
 		set, err := a.Store.Settings()
 		if err != nil { // it may say to leave Desktop alone
 			return false, "", err
 		}
-		if set.Desktop == state.DesktopOff {
+		if ruledOut(st, set) {
 			if err := a.updateState(func(s *state.State) {
-				if staysOff(*s) { // still
+				if ruledOut(*s, set) { // still
 					s.ClearPending()
 				}
 				st = *s
@@ -1170,6 +1178,9 @@ func (a *App) PostponeDesktop() error {
 			return
 		}
 		s.PostponedUntil, s.NoticeSince = time.Now().Add(set.Postpone), time.Time{}
+		if set.Desktop == state.DesktopAsk { // a yes they gave is over: they are asked again
+			s.PendingAsked = false
+		}
 		s.PendingReason = "postponed until " + s.PostponedUntil.Local().Format("15:04")
 	})
 	if err == nil && none {

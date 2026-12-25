@@ -880,9 +880,10 @@ func TestSignedOutDesktopIsNotFollowed(t *testing.T) {
 	e.wantDesktopOn(t, keyB, 1)
 }
 
-// autoPendingB is pendingB done by auto-switch rather than the user.
+// autoPendingB is pendingB done by auto-switch, which it turns on, rather than the user.
 func (e *switchEnv) autoPendingB(t *testing.T) {
 	t.Helper()
+	e.autoSwitch(t)
 	if err := e.a.switchCode(context.Background(), keyB, &autoFrom{keyA, e.state(t).LastSwitch}, false); err != nil {
 		t.Fatal(err)
 	}
@@ -1433,7 +1434,7 @@ func TestDesktopSwitchesBeforeTheLimitAtAQuietMoment(t *testing.T) {
 		"baton can't tell if a command runs":  {func(e *switchEnv) { e.dt.cmdErr = errors.New("ps failed") }, "waiting for a quiet moment"},
 		"a chat is busy":                      {func(e *switchEnv) { e.chat(t, "2", "busy", time.Hour) }, "session busy"},
 		"the other account is filling up too": {func(e *switchEnv) { e.setPct(keyB, 88) }, "account still has room"},
-		"auto-switch was turned off since":    {func(e *switchEnv) { e.a.Configure("autoswitch", "off") }, "account still has room"},
+		"auto-switch was turned off since":    {func(e *switchEnv) { e.a.Configure("autoswitch", "off") }, ""},
 	} {
 		e := newSwitchEnv(t)
 		e.nearLimit(t)

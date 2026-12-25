@@ -153,7 +153,7 @@ Rest the pointer on a setting in the menu to read what it does. Where the menu o
 
 | In the menu | `baton config` | Default |
 |---|---|---|
-| **Auto-switch**, in the menu itself. Switching by hand always works | `autoswitch` | on |
+| **Auto-switch**, in the menu itself. Off, nothing is switched by itself, also no Desktop switch that was waiting. Switching by hand always works | `autoswitch` | on |
 | **Switch at**: how full an account gets first | `threshold` | 95% |
 | **Weekly limit**: the 7-day limit's own switch point. `same` follows **Switch at** | `weekly` | same |
 | **Next account**: `best` is the one with the most room, `order` the next one in [your order](#accounts) | `strategy` | best |

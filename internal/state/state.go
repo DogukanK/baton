@@ -112,6 +112,7 @@ type State struct {
 	DesktopBackoffUntil   time.Time   `json:"desktopBackoffUntil"`
 	QuitUnfinished        bool        `json:"quitUnfinished,omitempty"` // baton gave up waiting for Desktop to quit: that backoff ends once it has
 	AutoSwitch            bool        `json:"autoSwitch"`
+	AutoSwitchChosen      bool        `json:"autoSwitchChosen,omitempty"` // by the user: adding the first account doesn't turn it on
 	NotifiedAllExhausted  bool        `json:"notifiedAllExhausted"`
 	DesktopDisabled       bool        `json:"desktopDisabled"`
 	DesktopDisabledReason string      `json:"desktopDisabledReason,omitempty"`

@@ -16,7 +16,8 @@ import (
 func (a *App) Config() (state.Config, error) {
 	set, err := a.Store.Settings()
 	st, serr := a.Store.State()
-	return state.Config{Settings: set, AutoSwitch: st.AutoSwitch, KeepSessions: sessionsGoOn()}, cmp.Or(err, serr)
+	auto := st.AutoSwitch || st.ActiveCode == nil && !st.AutoSwitchChosen // the first account turns it on
+	return state.Config{Settings: set, AutoSwitch: auto, KeepSessions: sessionsGoOn()}, cmp.Or(err, serr)
 }
 
 // tellMistake tells the user, once for each, what baton can't read in settings.json. With err, the one from Settings, it
@@ -69,23 +70,24 @@ func (a *App) Configure(name, value string) error {
 	if err := x.Set(&c, value); err != nil {
 		return err
 	}
+	st, err := a.Store.State()
+	if err != nil {
+		return err
+	}
 	if c.Settings != was {
 		if err := a.Store.SaveSettings(c.Settings); err != nil {
 			return err
 		}
 	}
-	return a.saveAutoSwitch(c)
-}
-
-// saveAutoSwitch saves what is in state.json of c, and drops a waiting Desktop switch that c rules out. The caller holds the
-// store lock.
-func (a *App) saveAutoSwitch(c state.Config) error {
-	st, err := a.Store.State()
-	if err != nil {
-		return err
+	switch x.Name {
+	case "autoswitch":
+		st.AutoSwitch, st.AutoSwitchChosen = c.AutoSwitch, true
+	case "desktop":
+		if c.Desktop == state.DesktopOff {
+			st.PendingAsked = false // their last word, also about a switch they had asked for
+		}
 	}
-	st.AutoSwitch = c.AutoSwitch
-	if c.Desktop == state.DesktopOff && staysOff(st) { // now, not with the next tick: the menu would still offer it
+	if ruledOut(st, c.Settings) { // now, not with the next tick: the menu would still offer it
 		st.ClearPending()
 	}
 	return a.Store.SaveState(st)
@@ -98,11 +100,11 @@ func (a *App) ResetConfig() error {
 	if err != nil {
 		return err
 	}
-	c := state.DefaultConfig()
-	if err = a.Store.SaveSettings(c.Settings); err == nil {
-		err = a.saveAutoSwitch(c)
-	}
+	err = a.Store.SaveSettings(state.DefaultConfig().Settings)
 	unlock()
+	if err == nil {
+		err = a.updateState(func(s *state.State) { s.AutoSwitch, s.AutoSwitchChosen = true, false })
+	}
 	if err != nil {
 		return err
 	}
