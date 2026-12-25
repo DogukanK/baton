@@ -417,6 +417,21 @@ func TestClaudeHooksReadLikeTheShell(t *testing.T) {
 			t.Errorf("%q: %q, want %q", cmd, w, want)
 		}
 	}
+	for cmd, runs := range map[string]bool{`"$HOME/baton" hook --resume`: true, `"$HOME/baton" 'hook --resume'`: false} { // one argument, which baton doesn't know
+		b, _ := json.Marshal(cmd)
+		os.WriteFile(filepath.Join(env.ClaudeHome, "settings.json"), []byte(`{"hooks":{"StopFailure":[{"hooks":[{"command":"\"$HOME/baton\" hook"},{"command":`+string(b)+`,"asyncRewake":true}]}]}}`), 0o600)
+		env.AutoContinue = true
+		if c := ClaudeHooks(env); c.OK != runs {
+			t.Errorf("%s: %+v", cmd, c)
+		}
+	}
+	// the shell splits what it fills in without quotes
+	t.Setenv("HOME", filepath.Join(home, "my bin"))
+	for cmd, want := range map[string][]string{`$HOME/baton hook`: nil, `"$HOME/baton" hook`: {home + "/my bin/baton", "hook"}, `~/baton hook`: {home + "/my bin/baton", "hook"}} {
+		if w := shellWords(cmd); !slices.Equal(w, want) {
+			t.Errorf("%q: %q, want %q", cmd, w, want)
+		}
+	}
 	// more than one program, or a mistake: baton doesn't guess what comes of it
 	for _, cmd := range []string{`true; $HOME/baton hook`, `$(which baton) hook`, "`which baton` hook", `$HOME/baton hook &`, `$HOME/baton hook | cat`, `$HOME/baton "hook`} {
 		if w := shellWords(cmd); w != nil {

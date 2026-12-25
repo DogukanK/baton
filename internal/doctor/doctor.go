@@ -318,10 +318,10 @@ func ClaudeHooks(env Env) Check {
 				if len(words) == 0 || filepath.Base(words[0]) != "baton" {
 					continue
 				}
-				switch strings.Join(words[1:], " ") {
-				case "hook":
+				switch args := words[1:]; {
+				case slices.Equal(args, []string{"hook"}):
 					hook = words[0]
-				case "hook --resume":
+				case slices.Equal(args, []string{"hook", "--resume"}):
 					resume, rewake = words[0], h.AsyncRewake
 				}
 			}
@@ -384,7 +384,7 @@ func shellWords(cmd string) (words []string) {
 			i++
 		case c == '$':
 			v := homeVar.FindString(cmd[i:])
-			if v == "" {
+			if v == "" || quote == 0 && strings.ContainsAny(home, " \t\n") { // it would be split there
 				return nil
 			}
 			add(home)
