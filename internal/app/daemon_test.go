@@ -1759,6 +1759,40 @@ func TestAutoContinueCountsOnlyWhenItWakesTheSession(t *testing.T) {
 	}
 }
 
+// endingKC ends a process when something is written to the Keychain.
+type endingKC struct {
+	*keychain.Fake
+	hook *exec.Cmd
+}
+
+func (k endingKC) Set(service, account string, data []byte) error {
+	k.hook.Process.Kill()
+	k.hook.Wait()
+	return k.Fake.Set(service, account, data)
+}
+
+// A hook can give up while baton is switching. Its session needs the user then.
+func TestHookThatEndsDuringTheSwitch(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.autoSwitch(t)
+	e.resumeHooks(t)
+	hook := exec.Command("sleep", "60")
+	if err := hook.Start(); err != nil {
+		t.Fatal(err)
+	}
+	e.a.KC = endingKC{e.kc, hook}
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: at5h(100, 4*time.Hour), keyB: at5h(10, 4*time.Hour)})
+	e.a.updateState(func(s *state.State) {
+		s.StoppedSessions = map[string]state.StoppedSession{"s1": {Hook: hook.Process.Pid}}
+	})
+	if err := e.a.autoSwitch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if want := "Switched Claude Code from work to home. A session stopped by the limit goes on when you send it a message."; !slices.Contains(e.notes, want) {
+		t.Fatalf("notes %q, want %q", e.notes, want)
+	}
+}
+
 // Before anything has stopped, baton can only go by whether auto-continue is set up.
 func TestAutoContinueBeforeAnythingHasStopped(t *testing.T) {
 	for name, c := range map[string]struct {
