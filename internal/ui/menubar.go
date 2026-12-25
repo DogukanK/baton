@@ -93,6 +93,8 @@ func (m *Menu) Refresh() {
 		m.addQuit()
 		return
 	}
+	m.tabs = m.a.SettingsTabs(rows, cfg, st, mistake)
+	updateSettings(m.tabs) // first: rebuilding the menu can take half a second
 	src, hasSrc := m.a.HandoffSource()
 	var convs []chats.Conversation
 	var chatErr error
@@ -214,8 +216,6 @@ func (m *Menu) Refresh() {
 	} else {
 		auto.Disable()
 	}
-	m.tabs = m.a.SettingsTabs(rows, cfg, st, mistake)
-	updateSettings(m.tabs)
 	m.on(systray.AddMenuItem("Settings…", ""), "settings", func() error { showSettings(); return nil })
 	systray.AddSeparator()
 	m.addQuit()
