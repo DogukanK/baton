@@ -11,6 +11,7 @@ import (
 
 	"github.com/DogukanK/baton/internal/chats"
 	"github.com/DogukanK/baton/internal/desktop"
+	"github.com/DogukanK/baton/internal/engine"
 	"github.com/DogukanK/baton/internal/paths"
 	"github.com/DogukanK/baton/internal/state"
 )
@@ -137,11 +138,11 @@ func (a *App) AddedText(x state.Account) string {
 
 // MenuBar is the menu bar item: its text by the menubar setting, whether the icon stands before it, and what pointing at
 // it tells. update is the version that waits to be installed, or "".
-func MenuBar(rows []Row, show, update string) (title, tooltip string, icon bool) {
+func MenuBar(rows []Row, show, update string, now time.Time) (title, tooltip string, icon bool) {
 	title, tooltip = MenuTitle(rows, show), "baton"
 	icon = title == "" || show == state.BarUsage // a bare number says too little
 	if i := slices.IndexFunc(rows, func(r Row) bool { return r.Active }); i >= 0 {
-		tooltip += ": " + strings.TrimSpace(strings.TrimPrefix(RowLabel(Row{Active: true, Name: RowName(rows[i]), Usage: rows[i].Usage}), "✓"))
+		tooltip += ": " + strings.TrimSpace(strings.TrimPrefix(RowLabel(Row{Active: true, Name: RowName(rows[i]), Usage: rows[i].Usage}, now), "✓"))
 	}
 	if update != "" {
 		if tooltip == "baton" {
@@ -209,31 +210,69 @@ func StatusLine(rows []Row) string {
 	return ""
 }
 
-// RowLabel renders an account row: `✓ work  5h 2% · 7d 2%`. Inactive rows get an em space for the mark.
-func RowLabel(r Row) string {
+// nearlyOut is the usage from which on a row says when the limit resets. It is about the label only.
+const nearlyOut = 80
+
+// RowLabel renders an account row: `✓ work  5h 92% (resets 14:30) · 7d 2%`. Inactive rows get an em space for the mark.
+func RowLabel(r Row, now time.Time) string {
 	mark := " "
 	if r.Active {
 		mark = "✓"
 	}
 	line := mark + " " + RowName(r)
 	if ws := windowLabels(r.Usage, func(name string, w *state.Window) string {
-		return name + " " + pctLabel(w.Pct)
+		s := name + " " + pctLabel(w.Pct)
+		if w.Pct >= nearlyOut && w.ResetsAt.After(now) {
+			s += " (resets " + clockLabel(w.ResetsAt, now) + ")"
+		}
+		return s
 	}); ws != "" {
 		line += "  " + ws
 	}
-	var flags []string
-	if r.Disabled {
-		flags = append(flags, "auto-switch off")
-	}
-	if r.Unhealthy {
-		flags = append(flags, "needs sign-in")
-	} else if r.Stale != "" {
-		flags = append(flags, r.Stale)
-	}
-	if len(flags) > 0 {
-		line += "  " + strings.Join(flags, " · ")
+	if fs := flags(r); len(fs) > 0 {
+		line += "  " + strings.Join(fs, " · ")
 	}
 	return line
+}
+
+// RowTip is what pointing at an account row tells: whose it is, when its limits reset, and what a click does.
+func RowTip(r Row, now time.Time) string {
+	tip := r.Email
+	if s := ResetsLabel(r.Usage, now); s != "" {
+		tip += "\n" + s
+	}
+	switch {
+	case r.Unhealthy:
+		tip += "\nClick to sign in again"
+	case r.Active:
+		tip += "\nClaude Code is on this account"
+	default:
+		tip += "\nClick to switch to it"
+	}
+	return tip
+}
+
+// AllFullLabel is the menu's line for when no account is under the switch point, else "": which one resets first, and when.
+func AllFullLabel(rows []Row, set state.Settings, now time.Time) string {
+	accts, us := []state.Account{}, map[state.AccountKey]state.Usage{}
+	for _, r := range rows {
+		if r.Unhealthy || r.Disabled && !r.Active { // baton doesn't go there
+			continue
+		}
+		if r.Usage == nil || !engine.Exhausted(*r.Usage, set, now) {
+			return ""
+		}
+		accts, us[r.Key] = append(accts, state.Account{Key: r.Key}), *r.Usage
+	}
+	if len(accts) < 2 {
+		return "" // the row says it
+	}
+	k, at := earliestReset(accts, us, engine.SwitchPoint(set), now)
+	if at.IsZero() {
+		return "All accounts are nearly full"
+	}
+	i := slices.IndexFunc(rows, func(r Row) bool { return r.Key == k })
+	return "All accounts are nearly full. First reset: " + RowName(rows[i]) + " at " + clockLabel(at, now)
 }
 
 // ResetsLabel renders `Resets: 5h in 4h 45m · 7d in 6d 18h`, or "" when no reset time is known.

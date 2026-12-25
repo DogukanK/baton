@@ -22,7 +22,7 @@ func TestLabelsWithoutAFiveHourWindow(t *testing.T) {
 	} {
 		u := shown(c.u, now)
 		rows := []Row{{Alias: "me", Active: true, Usage: &u}}
-		if a, b, d := MenuTitle(rows, "account"), StatusLine(rows), RowLabel(rows[0]); a != c.title || b != c.status || d != c.row {
+		if a, b, d := MenuTitle(rows, "account"), StatusLine(rows), RowLabel(rows[0], time.Now()); a != c.title || b != c.status || d != c.row {
 			t.Errorf("%q %q %q, want %+v", a, b, d, c)
 		}
 	}

@@ -120,7 +120,7 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 	}
 	target := accts[i]
 	if target.Unhealthy {
-		return peopleErr{a.displayName(to) + " needs to sign in again. Log in to Claude Code with it, then run baton add.",
+		return peopleErr{a.needsSignIn(to),
 			"account " + to.AccountUUID + " needs to sign in again"}
 	}
 	st, err := a.Store.State()
@@ -137,6 +137,9 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 		if err := a.adoptCodeLogin(&st, accts); err != nil {
 			return err
 		}
+	}
+	if _, err := a.readLive(); *st.ActiveCode == to && errors.Is(err, codeauth.ErrEmptied) { // else this would do nothing, silently
+		return peopleErr{a.needsSignIn(to), "account " + to.AccountUUID + " needs to sign in again"}
 	}
 	if *st.ActiveCode != to {
 		if err := a.runHook("pre-switch", *st.ActiveCode, to); err != nil {
@@ -316,11 +319,12 @@ func (a *App) adoptCodeLogin(st *state.State, accts []state.Account) error {
 			return fmt.Errorf("%w. Run baton add after that, then switch again.", err)
 		}
 	}
-	if err != nil {
+	emptied := errors.Is(err, codeauth.ErrEmptied)
+	if err != nil && !emptied {
 		return nil
 	}
 	if !slices.ContainsFunc(accts, func(x state.Account) bool { return x.Key == live.Key && x.HasCode }) {
-		if live.Key == *st.ActiveCode {
+		if live.Key == *st.ActiveCode || emptied { // nothing to lose
 			return nil
 		}
 		return fmt.Errorf("%w that isn't saved in baton. Run baton add to save it, then switch again.", codeauth.ErrForeignLogin)

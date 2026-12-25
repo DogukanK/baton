@@ -768,3 +768,33 @@ func TestRecoverTrustsTheCredentialsOwnIDs(t *testing.T) {
 		})
 	}
 }
+
+// The server refused the login in use and Claude Code emptied it: a swap cut off just before or after that.
+func TestRecoverWithAnEmptiedLogin(t *testing.T) {
+	emptied := func(k state.AccountKey) string {
+		return `{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":0,"accountUuid":"` + k.AccountUUID + `","organizationUuid":"` + k.OrgUUID + `"}}`
+	}
+	for name, c := range map[string]struct {
+		blob string
+		want state.AccountKey // in ~/.claude.json
+	}{
+		"nothing installed yet": {emptied(keyA), keyA},
+		"installed":             {emptied(keyB), keyB},
+		"no ids":                {`{"claudeAiOauth":{"accessToken":"","refreshToken":""}}`, keyA},
+	} {
+		t.Run(name, func(t *testing.T) {
+			kc := setup(t, keyA)
+			kc.Set(codeServices[0], "tester", []byte(c.blob))
+			writeJournal(journal{From: keyA, To: keyB, ToAccount: oauthAccount(keyB, "b@x.com"), StartedAt: time.Now()})
+			if err := Recover(kc); err != nil {
+				t.Fatal(err)
+			}
+			if k, _ := ConfigKey(); k != c.want {
+				t.Errorf("~/.claude.json names %v", k)
+			}
+			if _, unfinished := SwapTarget(); unfinished {
+				t.Error("the journal is still there")
+			}
+		})
+	}
+}

@@ -31,9 +31,9 @@ func TestMenuLabels(t *testing.T) {
 		{StatusLine([]Row{home}), ""},
 		{StatusLine(nil), ""},
 		{StatusLine([]Row{{Email: "jane@y.com", Active: true}}), "baton: jane"},
-		{RowLabel(work), "✓ work  5h 2% · 7d 2%"},
-		{RowLabel(home), "  jane.doe"},
-		{RowLabel(Row{Email: "a@b", Disabled: true, Unhealthy: true}), "  a  auto-switch off · needs sign-in"},
+		{RowLabel(work, now), "✓ work  5h 2% · 7d 2%"},
+		{RowLabel(home, now), "  jane.doe"},
+		{RowLabel(Row{Email: "a@b", Disabled: true, Unhealthy: true}, now), "  a  auto-switch off · needs sign-in"},
 		{DesktopPausedLabel(state.State{DesktopDisabled: true, DesktopDisabledReason: "Desktop config"}, ""), "Desktop switching paused: the Desktop config check failed. Run doctor."},
 		{ResetsLabel(u, now), "Resets: 5h in 4h 45m · 7d in 6d 18h"},
 		{ResetsLabel(nil, now), ""},
@@ -79,7 +79,7 @@ func TestMenuBarShowsWhatTheUserPicked(t *testing.T) {
 		if c.row != nil {
 			rows = []Row{home, *c.row}
 		}
-		if title, tooltip, icon := MenuBar(rows, c.show, c.update); title != c.title || tooltip != c.tooltip || icon != c.icon {
+		if title, tooltip, icon := MenuBar(rows, c.show, c.update, time.Now()); title != c.title || tooltip != c.tooltip || icon != c.icon {
 			t.Errorf("%+v, %s, update %q: %q, %q, icon %v; want %q, %q, icon %v", rows, c.show, c.update, title, tooltip, icon, c.title, c.tooltip, c.icon)
 		}
 	}

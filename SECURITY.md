@@ -47,6 +47,8 @@ A switch puts a saved login where the app keeps its own. For Claude Code that is
 
 Files of the Claude apps that baton changes besides the logins: the Code tab's session entries in `claude-code-sessions/`, copied between your accounts, and Desktop's list of chats that go on after a limit, in `ccd-limit-auto-resume.json` and `claude_desktop_config.json`. It writes them only while Desktop is quit. It reads the last lines of session transcripts to see which limit stopped them, and Desktop's log to see whether a switch left it signed in. Of these it keeps the limit, its reset time and whether Desktop is signed in, never what a chat says. If you let it keep open sessions going, it sets `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG` in `~/.claude/settings.json`.
 
+`baton login`, also behind **Sign In Again**, runs Claude Code's own `claude auth login`, which opens your browser. baton sees neither your password nor the code, only the login Claude Code saves at the end. Claude Code runs with an empty config folder of its own for that, so the login in use isn't touched, except when it is the same account's: Claude Code then gets the new one. baton moves the new login to its own Keychain item and deletes that folder and the Keychain item Claude Code made for it.
+
 To start at login it adds `~/Library/LaunchAgents/dev.baton.plist`, and for the `baton` command a link in `/usr/local/bin`, `/opt/homebrew/bin` or `~/.local/bin`.
 
 `baton uninstall` takes out the setting, the LaunchAgent and the link. With `--purge` it also deletes `~/.baton`, the saved logins and the `backup:<time>` items in the Keychain.

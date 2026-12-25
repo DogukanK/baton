@@ -12,12 +12,15 @@ static int baton_has_bundle(void) {
 	return b.bundleIdentifier != nil && [b.bundlePath hasSuffix:@".app"];
 }
 
-extern void batonDesktopButton(int now); // button_darwin.go: a file with exports can't hold the code below
+extern void batonNoticeButton(char *button, char *info); // button_darwin.go: a file with exports can't hold the code below
 
-// The notice about a Desktop switch has buttons. Its category is its identifier too, so a new one replaces the old.
+// Some notices have buttons, by their category. What they are about, their info, goes along. Both are the identifier, so
+// a new one replaces the old. notify.go has the names too.
 static NSString *const desktopNotice = @"desktop-switch";
+static NSString *const signInNotice = @"sign-in";
 static NSString *const nowButton = @"now";
 static NSString *const laterButton = @"later";
+static NSString *const signInButton = @"sign-in";
 
 @interface BatonNotifyDelegate : NSObject <UNUserNotificationCenterDelegate>
 @end
@@ -29,10 +32,9 @@ static NSString *const laterButton = @"later";
 }
 - (void)userNotificationCenter:(UNUserNotificationCenter *)c didReceiveNotificationResponse:(UNNotificationResponse *)r
          withCompletionHandler:(void (^)(void))done {
-	if ([r.actionIdentifier isEqualToString:nowButton]) {
-		batonDesktopButton(1);
-	} else if ([r.actionIdentifier isEqualToString:laterButton]) {
-		batonDesktopButton(0);
+	if ([@[ nowButton, laterButton, signInButton ] containsObject:r.actionIdentifier]) { // not a click on the notice itself
+		NSString *info = r.notification.request.content.userInfo[@"info"] ?: @"";
+		batonNoticeButton((char *)r.actionIdentifier.UTF8String, (char *)info.UTF8String);
 	}
 	done();
 }
@@ -47,18 +49,20 @@ static void baton_watch_buttons(void) {
 	});
 }
 
-// baton_buttons gives the notices about a Desktop switch their buttons, the second one titled later.
+// baton_buttons gives the notices their buttons, the one that postpones a Desktop switch titled later.
 static void baton_buttons(const char *later) {
 	@autoreleasepool {
 		baton_watch_buttons();
-		NSArray *buttons = @[
-			[UNNotificationAction actionWithIdentifier:nowButton title:@"Switch Now" options:UNNotificationActionOptionNone],
-			[UNNotificationAction actionWithIdentifier:laterButton title:([NSString stringWithUTF8String:later] ?: @"Wait")
-			                                    options:UNNotificationActionOptionNone],
-		];
-		[[UNUserNotificationCenter currentNotificationCenter] setNotificationCategories:[NSSet setWithObject:
-			[UNNotificationCategory categoryWithIdentifier:desktopNotice actions:buttons intentIdentifiers:@[]
-			                                       options:UNNotificationCategoryOptionNone]]];
+		UNNotificationAction *(^button)(NSString *, NSString *) = ^(NSString *name, NSString *title) {
+			return [UNNotificationAction actionWithIdentifier:name title:title options:UNNotificationActionOptionNone];
+		};
+		UNNotificationCategory *(^notice)(NSString *, NSArray *) = ^(NSString *name, NSArray *buttons) {
+			return [UNNotificationCategory categoryWithIdentifier:name actions:buttons intentIdentifiers:@[]
+			                                              options:UNNotificationCategoryOptionNone];
+		};
+		[[UNUserNotificationCenter currentNotificationCenter] setNotificationCategories:[NSSet setWithObjects:
+			notice(desktopNotice, @[ button(nowButton, @"Switch Now"), button(laterButton, [NSString stringWithUTF8String:later] ?: @"Wait") ]),
+			notice(signInNotice, @[ button(signInButton, @"Sign In Again") ]), nil]];
 	}
 }
 
@@ -79,7 +83,7 @@ static NSObject *queueLock;
 static NSMutableArray<UNNotificationRequest *> *queued;
 static BOOL authorized; // the answer arrived (granted or not)
 
-static void baton_notify(const char *title, const char *body, int desktop) {
+static void baton_notify(const char *title, const char *body, const char *category, const char *info) {
 	@autoreleasepool {
 		baton_watch_buttons();
 		static dispatch_once_t once;
@@ -103,10 +107,13 @@ static void baton_notify(const char *title, const char *body, int desktop) {
 		UNMutableNotificationContent *content = [UNMutableNotificationContent new];
 		content.title = [NSString stringWithUTF8String:title] ?: @"";
 		content.body = [NSString stringWithUTF8String:body] ?: @""; // nil for invalid UTF-8
-		if (desktop) {
-			content.categoryIdentifier = desktopNotice;
+		NSString *identifier = [NSUUID UUID].UUIDString;
+		if (category[0] != 0) {
+			content.categoryIdentifier = @(category);
+			content.userInfo = @{@"info" : @(info)};
+			identifier = [@(category) stringByAppendingString:@(info)];
 		}
-		UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:desktop ? desktopNotice : [NSUUID UUID].UUIDString
+		UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:identifier
 		                                                                  content:content
 		                                                                  trigger:nil];
 		@synchronized (queueLock) {
@@ -128,21 +135,17 @@ import (
 
 var hasBundle = sync.OnceValue(func() bool { return C.baton_has_bundle() != 0 })
 
-// nativeNotify shows a notification; with later given it has the buttons for a Desktop switch, that one being the title
-// of the button to postpone it.
-func nativeNotify(title, body, later string) {
-	ct, cb := C.CString(title), C.CString(body)
-	defer C.free(unsafe.Pointer(ct))
-	defer C.free(unsafe.Pointer(cb))
-	buttons := C.int(0)
-	if later != "" {
-		watchButtons(later)
-		buttons = 1
+// nativeNotify shows a notification, with the buttons of its category if that isn't "". Those give info to noticeButton.
+func nativeNotify(title, body, category, info string) {
+	var c [4]*C.char
+	for i, s := range []string{title, body, category, info} {
+		c[i] = C.CString(s)
+		defer C.free(unsafe.Pointer(c[i]))
 	}
-	C.baton_notify(ct, cb, buttons)
+	C.baton_notify(c[0], c[1], c[2], c[3])
 }
 
-// watchButtons makes the buttons of notifications call desktopButton, also those of a notice that an earlier baton
+// watchButtons makes the buttons of notifications call noticeButton, also those of a notice that an earlier baton
 // showed. It needs the bundle.
 func watchButtons(later string) {
 	cl := C.CString(later)

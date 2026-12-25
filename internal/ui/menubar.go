@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,17 +46,12 @@ func (m *Menu) Run(ctx context.Context) {
 	systray.Run(func() {
 		watchMenu()
 		go m.savePicks()
-		act := m.settingsAct
+		act, check := m.settingsAct, m.a.CheckTyped
 		settingsAct.Store(&act)
+		settingsCheck.Store(&check)
 		if hasBundle() {
-			buttons := func(now bool) {
-				if now {
-					m.do("switch Desktop now", m.desktopNow)
-				} else {
-					m.do("postpone", m.desktopLater)
-				}
-			}
-			desktopButton.Store(&buttons)
+			buttons := m.noticeButton
+			noticeButton.Store(&buttons)
 			watchButtons(m.a.LaterButton())
 		}
 		systray.SetTooltip("baton")
@@ -104,12 +100,13 @@ func (m *Menu) Refresh() {
 	}
 
 	systray.ResetMenu()
+	now := time.Now()
 	update := m.a.UpdateAvailable(st)
 	if update != "" {
 		m.on(systray.AddMenuItem("Update baton to "+update, ""), "install update", func() error { return m.a.InstallUpdate(m.ctx) })
 		systray.AddSeparator()
 	}
-	title, tooltip, icon := app.MenuBar(rows, cfg.MenuBar, update)
+	title, tooltip, icon := app.MenuBar(rows, cfg.MenuBar, update, now)
 	if icon {
 		systray.SetTemplateIcon(assets.IconTemplate, assets.IconTemplate)
 	} else {
@@ -127,35 +124,21 @@ func (m *Menu) Refresh() {
 		}
 	}
 
-	now := time.Now()
 	srcName := ""
 	for _, r := range rows {
 		if r.Key == src {
 			srcName = app.RowName(r)
 		}
-		row := systray.AddMenuItem(app.RowLabel(r), r.Email)
-		sw := row.AddSubMenuItem("Switch to this account", "")
-		if r.Active {
-			sw.Disable()
+		row := systray.AddMenuItem(app.RowLabel(r, now), app.RowTip(r, now))
+		switch {
+		case r.Unhealthy:
+			m.on(row, "sign in", func() error { return m.signIn(r.Key) })
+		case !r.Active:
+			m.on(row, "switch", func() error { return m.switchTo(ctx, r.Key) })
 		}
-		m.on(sw, "switch", func() error { return m.switchTo(ctx, r.Key) })
-		if s := app.ResetsLabel(r.Usage, now); s != "" {
-			row.AddSubMenuItem(s, "").Disable()
-		}
-		toggle := "Disable from auto-switch"
-		if r.Disabled {
-			toggle = "Enable for auto-switch"
-		}
-		m.on(row.AddSubMenuItem(toggle, ""), "toggle account", func() error {
-			return m.a.SetDisabledKey(r.Key, !r.Disabled)
-		})
-		m.on(row.AddSubMenuItem("Rename…", ""), "rename", func() error {
-			name, ok := askText("Name for "+r.Email+" in the menu. Leave it empty to show the part of the email before the @.", r.Alias)
-			if !ok {
-				return nil
-			}
-			return m.a.SetAliasKey(r.Key, name)
-		})
+	}
+	if s := app.AllFullLabel(rows, cfg.Settings, now); s != "" {
+		systray.AddMenuItem(s, "").Disable()
 	}
 
 	if len(rows) == 1 { // from two on it is in the Settings window
@@ -224,6 +207,14 @@ func (m *Menu) Refresh() {
 
 // settingsAct is what the user did in the Settings window: a button there, or a new value for the setting called name.
 func (m *Menu) settingsAct(name, value string) {
+	if act, k, ok := app.CutAccountAct(name); ok {
+		f := func() error { return m.a.AccountAct(act, k, value) }
+		if act == app.ActSignIn {
+			f = func() error { return m.signIn(k) }
+		}
+		go m.do(act, f)
+		return
+	}
 	var f func() error
 	switch name {
 	default:
@@ -234,7 +225,7 @@ func (m *Menu) settingsAct(name, value string) {
 	case app.ActCheckUpdate:
 		f = func() error { return m.a.CheckUpdate(m.ctx, true) }
 	case app.ActDoctor:
-		f = runDoctor
+		f = func() error { return runInTerminal("doctor") }
 	case app.ActOpenLog:
 		f = func() error { return exec.Command("/usr/bin/open", app.LogPath()).Run() }
 	case app.ActOpenSettings:
@@ -255,6 +246,30 @@ func (m *Menu) savePicks() {
 			m.Refresh()
 		}
 	}
+}
+
+// noticeButton is what the user clicked in a notification; info is what the notification was about.
+func (m *Menu) noticeButton(button, info string) {
+	switch button {
+	case nowButton:
+		m.do("switch Desktop now", m.desktopNow)
+	case laterButton:
+		m.do("postpone", m.desktopLater)
+	case signInButton:
+		var k state.AccountKey
+		if k.UnmarshalText([]byte(info)) == nil {
+			m.do("sign in", func() error { return m.signIn(k) })
+		}
+	}
+}
+
+// signIn opens Terminal, where the user gets account k a new login.
+func (m *Menu) signIn(k state.AccountKey) error {
+	n, err := m.a.Slot(k)
+	if err != nil {
+		return err
+	}
+	return runInTerminal("login", strconv.Itoa(n))
 }
 
 // addAccount saves the account Claude Code is logged in to.
@@ -335,26 +350,13 @@ func (m *Menu) switchTo(ctx context.Context, k state.AccountKey) error {
 	})
 }
 
-// runDoctor opens Terminal on `<this binary> doctor`. The command reaches AppleScript as an argument.
-func runDoctor() error {
+// runInTerminal opens Terminal on `<this binary> <args>`. The command reaches AppleScript as an argument.
+func runInTerminal(args ...string) error {
 	self, err := os.Executable()
 	if err != nil {
 		return errors.New("couldn't find the baton binary")
 	}
-	cmd := "'" + strings.ReplaceAll(self, "'", `'\''`) + "' doctor"
+	cmd := "'" + strings.ReplaceAll(self, "'", `'\''`) + "' " + strings.Join(args, " ") // the words are baton's own
 	return exec.Command("/usr/bin/osascript", "-e", "on run argv", "-e", `tell application "Terminal"`,
 		"-e", "activate", "-e", "do script (item 1 of argv)", "-e", "end tell", "-e", "end run", "--", cmd).Run()
-}
-
-// askText shows a small macOS dialog with a text field. ok is false when it is cancelled.
-func askText(prompt, def string) (string, bool) {
-	// Cancel makes display dialog fail, so osascript exits non-zero
-	out, err := exec.Command("/usr/bin/osascript",
-		"-e", "on run argv",
-		"-e", `return text returned of (display dialog (item 1 of argv) default answer (item 2 of argv) with title "baton" buttons {"Cancel", "Save"} default button "Save")`,
-		"-e", "end run", prompt, def).Output()
-	if err != nil {
-		return "", false
-	}
-	return strings.TrimSpace(string(out)), true
 }

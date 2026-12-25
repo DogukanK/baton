@@ -190,7 +190,7 @@ func TestTickMarksUnhealthyAfterThreeDeadRefreshes(t *testing.T) {
 			t.Fatalf("failures=%d unhealthy=%v, want %d %v", b.RefreshFailures, b.Unhealthy, wantFailures, wantUnhealthy)
 		}
 	}
-	const msg = "home needs to sign in again. Run baton add after logging in."
+	const msg = "home needs to sign in again. Run baton login 2."
 	saveB("B", time.Now().Add(-time.Minute))
 
 	tick(1, false)
@@ -666,20 +666,20 @@ func TestEarliestReset(t *testing.T) {
 		keyB:               {FiveHour: &state.Window{Pct: 99, ResetsAt: at(3)}, SevenDay: &state.Window{Pct: 10, ResetsAt: at(2)}},
 		{AccountUUID: "c"}: {FiveHour: &state.Window{Pct: 99, ResetsAt: at(0)}},
 	}
-	if got := earliestReset(accts, us, engine.Point{FiveHour: 85, SevenDay: 85}, now0); !got.Equal(at(3)) {
+	if _, got := earliestReset(accts, us, engine.Point{FiveHour: 85, SevenDay: 85}, now0); !got.Equal(at(3)) {
 		t.Fatalf("got %v", got)
 	}
 	// a rate-limited account is still blocked only by its windows over the limit, not by a low one
 	us[keyB] = state.Usage{Limited: true, FiveHour: &state.Window{Pct: 100, ResetsAt: at(4)}, SevenDay: &state.Window{Pct: 10, ResetsAt: at(9)}}
-	if got := earliestReset(accts, us, engine.Point{FiveHour: 85, SevenDay: 85}, now0); !got.Equal(at(4)) {
+	if _, got := earliestReset(accts, us, engine.Point{FiveHour: 85, SevenDay: 85}, now0); !got.Equal(at(4)) {
 		t.Fatalf("limited: got %v", got)
 	}
-	if got := earliestReset(accts, nil, engine.Point{FiveHour: 85, SevenDay: 85}, now0); !got.IsZero() {
+	if _, got := earliestReset(accts, nil, engine.Point{FiveHour: 85, SevenDay: 85}, now0); !got.IsZero() {
 		t.Fatalf("no readings: %v", got)
 	}
 	// a reset that has already passed is no answer: B's 5h window reset an hour ago, so A's 7d one is next
 	us[keyB] = state.Usage{FiveHour: &state.Window{Pct: 100, ResetsAt: at(-1)}}
-	if got := earliestReset(accts, us, engine.Point{FiveHour: 85, SevenDay: 85}, now0); !got.Equal(at(50)) {
+	if _, got := earliestReset(accts, us, engine.Point{FiveHour: 85, SevenDay: 85}, now0); !got.Equal(at(50)) {
 		t.Fatalf("past reset: got %v", got)
 	}
 }
@@ -744,7 +744,7 @@ func TestReportLogsUUIDNotName(t *testing.T) {
 	e.a.logger = log.New(&buf, "", 0)
 
 	err := e.a.SwitchCode(context.Background(), keyB)
-	if err == nil || err.Error() != "home needs to sign in again. Log in to Claude Code with it, then run baton add." {
+	if err == nil || err.Error() != "home needs to sign in again. Run baton login 2." {
 		t.Fatalf("SwitchCode = %v", err)
 	}
 	if st := e.state(t); *st.ActiveCode != keyA {

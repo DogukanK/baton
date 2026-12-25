@@ -134,6 +134,7 @@ func (a *App) pruneOld() {
 		return
 	}
 	a.prunedAt = now
+	a.dropSignIns(signInMax)
 	if err := pruneBackups(now, set.KeepCopies); err != nil {
 		a.logf("prune old backups: %v", err)
 	}
@@ -265,7 +266,8 @@ func (a *App) Tick(ctx context.Context) error {
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			results[i] = a.poll(ctx, x.Key, active, x.Unhealthy)
+			results[i] = a.poll(ctx, x.Key, active, x.Unhealthy && (active || !a.diedLive(x.Key)))
+			a.setDiedLive(x.Key, results[i], active)
 		})
 	}
 	wg.Wait()
@@ -279,7 +281,9 @@ func (a *App) Tick(ctx context.Context) error {
 	}
 	for _, k := range sick {
 		a.logf("account %s needs to sign in again", k.AccountUUID)
-		a.notify(a.displayName(k) + " needs to sign in again. Run baton add after logging in.")
+		if a.NotifySignIn == nil || !a.NotifySignIn(a.displayName(k)+" needs to sign in again.", k) {
+			a.notify(a.needsSignIn(k))
+		}
 	}
 	return a.autoSwitch(ctx)
 }
@@ -423,7 +427,7 @@ func (a *App) followLogin(daemon bool) {
 	} else {
 		a.loginSeen, a.lastLoginErr = loginPair{}, ""
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, codeauth.ErrEmptied) {
 		return // logged out or unreadable: poll reports it
 	}
 	st, err := a.Store.State()
@@ -468,6 +472,8 @@ func (a *App) CheckCode(k state.AccountKey) error {
 	switch on, err := a.liveCode(); {
 	case errors.Is(err, keychain.ErrNotFound):
 		return errLoggedOut
+	case errors.Is(err, codeauth.ErrEmptied):
+		return errors.New(a.needsSignIn(k))
 	case err != nil:
 		return fmt.Errorf("baton couldn't check which account Claude Code is on: %w", err)
 	case on != k:
@@ -625,6 +631,28 @@ func (a *App) refused(k state.AccountKey, now time.Time) string {
 	return ""
 }
 
+// diedLive reports whether k is unhealthy only because the login Claude Code had for it stopped working. baton's own copy
+// can be another one, so it gets one try once Claude Code is elsewhere.
+func (a *App) diedLive(k state.AccountKey) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.deadLive[k]
+}
+
+// setDiedLive notes what a poll of k says about that.
+func (a *App) setDiedLive(k state.AccountKey, r pollResult, active bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if r.healthy || r.dead && !active {
+		delete(a.deadLive, k)
+	} else if r.dead {
+		if a.deadLive == nil {
+			a.deadLive = map[state.AccountKey]bool{}
+		}
+		a.deadLive[k] = true
+	}
+}
+
 // poll reads one account's usage. The active account's live token belongs to Claude Code and is never
 // refreshed here (that would rotate the refresh token Claude Code holds); an expired one keeps the last reading.
 // An unhealthy account is not refreshed again: its token only comes back through baton add.
@@ -634,7 +662,7 @@ func (a *App) poll(ctx context.Context, k state.AccountKey, active, unhealthy bo
 	if active {
 		live, err := a.readLive()
 		if err != nil {
-			r.err = err
+			r.err, r.dead = err, errors.Is(err, codeauth.ErrEmptied) && (live.Key == k || live.Key == (state.AccountKey{}))
 			return r
 		}
 		if live.Key != k || live.Creds.ExpiresAt <= a.clock().UnixMilli() {
@@ -747,9 +775,9 @@ func (a *App) refreshToken(ctx context.Context, k state.AccountKey, mayRefresh, 
 		return rt != "" && (rt == cr.RefreshToken || slices.ContainsFunc(spares, func(c oauth.Creds) bool { return c.RefreshToken == rt }))
 	}
 	// Safety net for a stale ActiveCode: Claude Code live on k holds k's refresh token, so never rotate it.
-	// Logged out (no credential) is safe to refresh; any other read failure is not.
+	// Logged out (no credential, or an emptied one) is safe to refresh; any other read failure is not.
 	switch live, err := codeauth.ReadLive(a.KC); {
-	case errors.Is(err, keychain.ErrNotFound):
+	case errors.Is(err, keychain.ErrNotFound), errors.Is(err, codeauth.ErrEmptied):
 	case live.Key == k, a.owner(live.Creds) == k, held(live.Creds.RefreshToken):
 		// The second test catches a switch cut off between the Keychain write and ~/.claude.json: the Keychain
 		// already holds k's token while ~/.claude.json still names the old account (ErrForeignLogin). The one before
@@ -1014,7 +1042,7 @@ func (a *App) autoSwitch(ctx context.Context) error {
 	case d.NotifyAllExhausted:
 		a.logf("all accounts are near their limit")
 		msg := "All accounts are near their limit. Staying on " + a.displayName(*st.ActiveCode) + "."
-		if at := earliestReset(accts, us, engine.SwitchPoint(set), now); !at.IsZero() {
+		if _, at := earliestReset(accts, us, engine.SwitchPoint(set), now); !at.IsZero() {
 			msg += " Earliest reset: " + clockLabel(at, now) + "."
 		}
 		a.notify(msg)
@@ -1140,8 +1168,7 @@ func (a *App) warnNearing(accts []state.Account, st state.State, us map[state.Ac
 
 // earliestReset is when the first account gets room again: per account, the last reset among its limits that are full by
 // p at now. Zero when no reset time is known.
-func earliestReset(accts []state.Account, us map[state.AccountKey]state.Usage, p engine.Point, now time.Time) time.Time {
-	var first time.Time
+func earliestReset(accts []state.Account, us map[state.AccountKey]state.Usage, p engine.Point, now time.Time) (k state.AccountKey, first time.Time) {
 	for _, x := range accts {
 		if x.Disabled || x.Unhealthy {
 			continue
@@ -1153,10 +1180,10 @@ func earliestReset(accts []state.Account, us map[state.AccountKey]state.Usage, p
 			}
 		}
 		if !at.IsZero() && (first.IsZero() || at.Before(first)) {
-			first = at
+			k, first = x.Key, at
 		}
 	}
-	return first
+	return k, first
 }
 
 // clockLabel is t as local "15:04" when it is today, else "Dec 8 20:00".

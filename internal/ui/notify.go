@@ -8,12 +8,13 @@ import (
 	"sync/atomic"
 
 	"github.com/DogukanK/baton/internal/app"
+	"github.com/DogukanK/baton/internal/state"
 )
 
 // Notify shows a notification titled "baton": native when running from the .app bundle, else through osascript.
 func Notify(text string) {
 	if hasBundle() {
-		nativeNotify("baton", text, "")
+		nativeNotify("baton", text, "", "")
 		return
 	}
 	// The text travels as an argument ("--" ends osascript's options), never as AppleScript or shell source.
@@ -21,8 +22,18 @@ func Notify(text string) {
 		"-e", "end run", "--", text).Run()
 }
 
-// desktopButton runs when the user clicks a button of the notice about a Desktop switch: switch now, or else later.
-var desktopButton atomic.Pointer[func(now bool)]
+// noticeButton runs when the user clicks a button of a notification: which one, and the info the notification had.
+var noticeButton atomic.Pointer[func(button, info string)]
+
+// The buttons, and what kind of notification has them. notify_darwin.go has them too.
+const (
+	nowButton    = "now"
+	laterButton  = "later"
+	signInButton = "sign-in"
+
+	desktopNotice = "desktop-switch"
+	signInNotice  = "sign-in"
+)
 
 // NotifyDesktop is Notify with buttons for what the menu offers while a Desktop switch waits: to do it now, and one
 // titled later. Only the .app bundle can have them; without it nothing is shown and it returns false.
@@ -30,7 +41,18 @@ func NotifyDesktop(text, later string) bool {
 	if !hasBundle() {
 		return false
 	}
-	nativeNotify("baton", text, later)
+	watchButtons(later)
+	nativeNotify("baton", text, desktopNotice, "")
+	return true
+}
+
+// NotifySignIn is Notify with a button to give account k a new login. It returns false like NotifyDesktop.
+func NotifySignIn(text string, k state.AccountKey) bool {
+	if !hasBundle() {
+		return false
+	}
+	key, _ := k.MarshalText() // never fails
+	nativeNotify("baton", text, signInNotice, string(key))
 	return true
 }
 
