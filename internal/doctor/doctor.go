@@ -299,6 +299,7 @@ func ClaudeHooks(env Env) Check {
 				} `json:"hooks"`
 			} `json:"StopFailure"`
 		} `json:"hooks"`
+		DisableAll bool `json:"disableAllHooks"`
 	}
 	// settings.local.json too: Claude Code merges the hooks of both
 	for _, name := range []string{"settings.json", "settings.local.json"} {
@@ -322,6 +323,8 @@ func ClaudeHooks(env Env) Check {
 		set.Hooks.StopFailure = nil
 	}
 	switch {
+	case set.DisableAll:
+		c.Detail = "disableAllHooks in Claude Code's settings turns baton's hooks off too, so it learns of a limit only from the usage numbers"
 	case hook == "":
 		c.Detail = "no `baton hook` StopFailure hook, so baton learns of a limit only from the usage numbers; see the README"
 	case resume == "" && env.AutoContinue:
@@ -343,10 +346,17 @@ func ClaudeHooks(env Env) Check {
 	return c
 }
 
-// batonProg returns the program of a hook command "<prog><args>" whose program is a baton binary, quotes trimmed.
+// batonProg returns the program of a hook command "<prog><args>" whose program is a baton binary, as the shell that runs
+// the hook reads it: quotes trimmed, and home filled in.
 func batonProg(cmd, args string) (string, bool) {
 	prog, ok := strings.CutSuffix(strings.TrimSpace(cmd), args)
-	prog = strings.Trim(strings.TrimSpace(prog), `"'`)
+	prog = strings.TrimSpace(prog)
+	if in, home := strings.CutPrefix(prog, "~/"); home {
+		prog = "$HOME/" + in
+	}
+	home, _ := os.UserHomeDir()
+	prog = strings.NewReplacer("$HOME/", home+"/", "${HOME}/", home+"/").Replace(prog)
+	prog = strings.Trim(prog, `"'`)
 	return prog, ok && filepath.Base(prog) == "baton"
 }
 

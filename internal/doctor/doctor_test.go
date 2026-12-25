@@ -327,6 +327,25 @@ func TestClaudeHooks(t *testing.T) {
 	if c := ClaudeHooks(env); !c.OK {
 		t.Fatalf("quoted path in settings.local.json: %+v", c)
 	}
+	// the shell that runs the hooks knows where home is
+	t.Setenv("HOME", filepath.Dir(other))
+	for _, prog := range []string{"~/baton", "$HOME/baton", `\"$HOME/baton\"`, "${HOME}/baton"} {
+		write(`{"type":"command","command":"` + prog + ` hook"},{"type":"command","command":"` + prog + ` hook --resume","asyncRewake":true}`)
+		os.Remove(filepath.Join(env.ClaudeHome, "settings.local.json"))
+		if c := ClaudeHooks(env); !c.OK {
+			t.Errorf("%s: %+v", prog, c)
+		}
+	}
+	// Claude Code runs none of them then. What stands in settings.local.json counts for more
+	for local, ok := range map[string]bool{`{}`: false, `{"disableAllHooks":false}`: true} {
+		b, _ := os.ReadFile(filepath.Join(env.ClaudeHome, "settings.json"))
+		os.WriteFile(filepath.Join(env.ClaudeHome, "settings.json"), []byte(strings.Replace(string(b), `{`, `{"disableAllHooks":true,`, 1)), 0o600)
+		os.WriteFile(filepath.Join(env.ClaudeHome, "settings.local.json"), []byte(local), 0o600)
+		if c := ClaudeHooks(env); c.OK != ok || c.Warn == ok || !ok && !strings.Contains(c.Detail, "disableAllHooks") {
+			t.Errorf("local %s: %+v", local, c)
+		}
+		os.WriteFile(filepath.Join(env.ClaudeHome, "settings.json"), b, 0o600)
+	}
 }
 
 func TestPlaintextLogin(t *testing.T) {
