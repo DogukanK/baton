@@ -70,43 +70,34 @@ func TestImportantNotificationsOnly(t *testing.T) {
 	}
 }
 
-// Used up, the account is left for one that is over a low switch point as well. That is still everything near its limit,
-// which the user has heard.
-func TestEverythingFullIsToldOnce(t *testing.T) {
-	const full, switched = "All accounts are near their limit.", "Switched Claude Code from work to home."
-	for _, byHand := range []bool{false, true} {
-		e := newSwitchEnv(t)
-		e.autoSwitch(t)
-		e.set(t, "threshold", "50")
-		e.set(t, "cooldown", "off")
-		look := func(a, b float64, want ...string) {
-			t.Helper()
-			e.notes, e.a.notified = nil, nil
-			e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: at5h(a, 3*time.Hour), keyB: at5h(b, 3*time.Hour)})
-			if err := e.a.autoSwitch(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			about := slices.DeleteFunc(e.notes, func(n string) bool { // Claude Code
-				return !strings.HasPrefix(n, "All") && !strings.HasPrefix(n, "Switched") && !strings.Contains(n, "has room again")
-			})
-			if !slices.EqualFunc(about, want, strings.HasPrefix) {
-				t.Fatalf("by hand %v, at %v and %v: %q, want %q", byHand, a, b, about, want)
-			}
+// Used up, the account is left for one that is over a low switch point as well. The user hears about that one too: it is
+// where Claude Code is now, and may be used up next.
+func TestEverythingFullIsToldOfEachAccount(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.autoSwitch(t)
+	e.set(t, "desktop", "off")
+	e.set(t, "threshold", "50")
+	e.set(t, "cooldown", "off")
+	for i, c := range []struct {
+		work, home float64
+		want       string
+	}{
+		{51, 55, "All accounts are near their limit. Staying on work."},
+		{51, 55, ""}, // once
+		{100, 55, "Switched Claude Code from work to home."},
+		{100, 56, "All accounts are near their limit. Staying on home."},
+		{100, 100, ""},
+		{100, 5, "home has room again."},
+		{100, 5, ""},
+	} {
+		e.notes, e.a.notified = nil, nil
+		e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: at5h(c.work, 3*time.Hour), keyB: at5h(c.home, 3*time.Hour)})
+		if err := e.a.autoSwitch(context.Background()); err != nil {
+			t.Fatal(err)
 		}
-		look(51, 55, full)
-		if byHand {
-			if err := e.a.SwitchCode(context.Background(), keyB); err != nil {
-				t.Fatal(err)
-			}
-			look(99, 55)
-		} else {
-			look(100, 55, switched)
+		if got := strings.Join(e.notes, "\n"); !strings.HasPrefix(got, c.want) || (got == "") != (c.want == "") {
+			t.Fatalf("look %d, at %v and %v: %q, want %q", i+1, c.work, c.home, got, c.want)
 		}
-		look(100, 56)
-		look(100, 5, "home has room again.")
-		look(100, 56, full) // the next time is told again
-		look(5, 56, "Switched Claude Code from home to work.")
-		look(5, 56) // that says it all
 	}
 }
 

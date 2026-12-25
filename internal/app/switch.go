@@ -192,7 +192,7 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 		a.logf("switched Claude Code from %s to %s", st.ActiveCode.AccountUUID, to.AccountUUID)
 		*from = st.ActiveCode
 		st.ActiveCode, st.LastSwitch, st.Switching = &to, time.Now(), nil
-		st.NotifiedAllExhausted = st.NotifiedAllExhausted && a.nearLimit(to) // else it is news again next time
+		st.NotifiedAllExhausted = false
 	}
 	desktopFollows(&st, accts, target, auto != nil)
 	if now && st.PendingDesktop != nil {
@@ -201,13 +201,6 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 		}
 	}
 	return a.Store.SaveState(st)
-}
-
-// nearLimit reports whether k was at the switch point when its usage was last read.
-func (a *App) nearLimit(k state.AccountKey) bool {
-	set, err := a.Store.Settings()
-	us, uerr := a.Store.Usage()
-	return err == nil && uerr == nil && engine.Exhausted(us[k], set, a.clock())
 }
 
 // follow makes st name k as the account Claude Code is on, and reports whether that changed st. When k is where a
