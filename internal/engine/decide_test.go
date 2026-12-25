@@ -606,18 +606,22 @@ func TestDecideStaysWhenTheResetIsNear(t *testing.T) {
 	if d.Switch || !d.NotifyAllExhausted || !d.StayUntil.IsZero() {
 		t.Errorf("all full: %+v", d)
 	}
-	// Over a low switch point for the week, the account is no worse after the reset than one that is over it as well
+	// Over a low switch point in its other window, the account is no worse after the reset than one that is over it as well
 	low := set
 	low.ThresholdPct = 80
-	cur := state.Usage{FiveHour: win(100, 4*time.Minute), SevenDay: win(85, 48*time.Hour)}
-	for _, c := range []struct {
-		name  string
-		b     state.Usage
-		stays bool
-	}{{"B is over it too", use(90, 40, later), true}, {"B is under it", use(70, 40, later), false}} {
-		d := Decide(now, active(), low, accs, map[state.AccountKey]state.Usage{kA: cur, kB: c.b})
-		if d.Switch == c.stays || d.StayUntil.Equal(now.Add(4*time.Minute)) != c.stays {
-			t.Errorf("%s: %+v, stays %v", c.name, d, c.stays)
+	for name, cur := range map[string]state.Usage{
+		"the week":   {FiveHour: win(100, 4*time.Minute), SevenDay: win(85, 48*time.Hour)},
+		"five hours": {FiveHour: win(85, 3*time.Hour), SevenDay: win(100, 4*time.Minute)},
+	} {
+		for _, c := range []struct {
+			name  string
+			b     state.Usage
+			stays bool
+		}{{"B is over it too", use(90, 40, later), true}, {"B is under it", use(70, 40, later), false}} {
+			d := Decide(now, active(), low, accs, map[state.AccountKey]state.Usage{kA: cur, kB: c.b})
+			if d.Switch == c.stays || d.StayUntil.Equal(now.Add(4*time.Minute)) != c.stays {
+				t.Errorf("%s, %s: %+v, stays %v", name, c.name, d, c.stays)
+			}
 		}
 	}
 }

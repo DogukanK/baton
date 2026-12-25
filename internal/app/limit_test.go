@@ -432,6 +432,7 @@ func TestResumeForgetsTheSessionItWakes(t *testing.T) {
 	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{})
 	try("switched", true)
 	try("woken for that switch already", false)
+	e.a.updateState(func(s *state.State) { s.LastSwitch = time.Now().Add(-time.Hour) })
 	for _, in := range []string{
 		`{"hook_event_name":"StopFailure","error":"server_error","session_id":"s2"}`,
 		`{"hook_event_name":"StopFailure","error":"rate_limit","session_id":"s2","last_assistant_message":"This is not your usage limit"}`, // a busy server

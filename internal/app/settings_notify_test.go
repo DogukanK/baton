@@ -104,6 +104,8 @@ func TestEverythingFullIsToldOnce(t *testing.T) {
 		look(100, 56)
 		look(100, 5, "home has room again.")
 		look(100, 56, full) // the next time is told again
+		look(5, 56, "Switched Claude Code from home to work.")
+		look(5, 56) // that says it all
 	}
 }
 

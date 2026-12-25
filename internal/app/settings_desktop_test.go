@@ -677,6 +677,7 @@ func TestCalledOffWhileDesktopQuits(t *testing.T) {
 	if st := e.state(t); st.PendingDesktop != nil || st.QuitUnfinished || !st.RelaunchDesktop {
 		t.Fatalf("state = %+v", st)
 	}
+	e.wantTry(t, "")
 	e.dt.running = false // now it has
 	if e.wantTry(t, ""); !e.dt.running {
 		t.Fatal("Desktop stays closed")

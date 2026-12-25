@@ -1673,6 +1673,15 @@ func TestAutoContinueCountsOnlyWhenItWakesTheSession(t *testing.T) {
 		}
 	}
 	itsHookWaits, itHasGivenUp := waits("s1", "", time.Minute), waits("s1", "", -time.Minute)
+	fable := func(home float64) func(t *testing.T, e *switchEnv) { // stopped the session, and home has used that much of its own
+		return func(t *testing.T, e *switchEnv) {
+			us := e.usage(t)
+			a, b := us[keyA], us[keyB]
+			a.HitUntil, a.HitModel = time.Now().Add(time.Hour), "Fable"
+			b.Models = []state.Model{{Name: "Fable", Window: state.Window{Pct: home, ResetsAt: time.Now().Add(50 * time.Hour)}}}
+			e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: a, keyB: b})
+		}
+	}
 	for name, c := range map[string]struct {
 		change []func(t *testing.T, e *switchEnv)
 		goesOn string
@@ -1685,13 +1694,9 @@ func TestAutoContinueCountsOnlyWhenItWakesTheSession(t *testing.T) {
 		"it has stopped again since": {[]func(t *testing.T, e *switchEnv){itHasGivenUp, itsHookWaits}, wakes},
 		"that of one of two has":     {[]func(t *testing.T, e *switchEnv){itsHookWaits, waits("s2", "", -time.Minute)}, message},
 		"it has no hook":             {nil, message}, // open since before the hook was set up, say
-		"it needs Fable": {[]func(t *testing.T, e *switchEnv){waits("s1", "Fable", time.Minute), func(t *testing.T, e *switchEnv) {
-			us := e.usage(t)
-			a, b := us[keyA], us[keyB]
-			a.HitUntil, a.HitModel = time.Now().Add(time.Hour), "Fable"
-			b.Models = []state.Model{{Name: "Fable", Window: state.Window{Pct: 100, ResetsAt: time.Now().Add(50 * time.Hour)}}}
-			e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: a, keyB: b})
-		}}, model},
+		"it needs Fable":             {[]func(t *testing.T, e *switchEnv){waits("s1", "Fable", time.Minute), fable(100)}, model},
+		"home has Fable":             {[]func(t *testing.T, e *switchEnv){waits("s1", "Fable", time.Minute), fable(10)}, wakes},
+		"home has, its hook gave up": {[]func(t *testing.T, e *switchEnv){waits("s1", "Fable", -time.Minute), fable(10)}, message},
 	} {
 		for _, near := range []bool{true, false} { // the reset
 			for _, mode := range []string{"all", "important"} {
