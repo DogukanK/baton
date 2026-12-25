@@ -98,7 +98,7 @@ The switch points and waits below are the defaults. [You can change them](#setti
 
 **When it switches.** Every 3 minutes baton reads each account's 5-hour and 7-day usage. When the active account reaches the switch point (95% by default), it moves to the account with the most room. If Claude Code hits a limit first, its [`StopFailure` hook](#claude-code-integration) tells baton at once which limit that was and when it resets. Accounts where a single model's weekly limit (like Fable's) is used up come last. Its number alone doesn't make baton leave an account, since your other models still work there. When a session stops at it, baton moves to an account that has room for that model, if there is one.
 
-**When it stays.** Claude waits at a limit and goes on by itself after the reset, and a switch would end that wait. So baton doesn't leave an account that has room again within 15 minutes. It tells you when that is. With [auto-continue](#auto-continue-optional) set up it switches anyway, because it wakes the session itself.
+**When it stays.** Claude waits at a limit and goes on by itself after the reset, and a switch would end that wait. So baton doesn't leave an account that has room again within 15 minutes. It tells you when that is. With [auto-continue](#auto-continue-optional) set up it switches anyway when it can wake the stopped sessions itself.
 
 **Before it switches,** at 10 points under the switch point, baton tells you where it will go. **When everything is full,** it tells you once, with the earliest reset time, and again when an account has room. After a switch, a Claude Code session that had stopped at the limit goes on when you send it any message, or by itself with [auto-continue](#auto-continue-optional).
 
