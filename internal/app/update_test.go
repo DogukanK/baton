@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -369,23 +368,29 @@ func TestFailedUpdateCheckIsTriedAgainSoon(t *testing.T) {
 }
 
 // What the user wants to know about updates is in one place: whether baton looks, when it last did, and how to look now.
-func TestUpdatesMenu(t *testing.T) {
+func TestUpdatesTab(t *testing.T) {
 	e := newUpdateEnv(t)
 	now := time.Date(2026, 12, 25, 12, 22, 0, 0, time.Local)
 	e.a.now = func() time.Time { return now }
-	menu := func() map[string]MenuItem { return leaves(e.a.SettingsMenu(e.config(t), e.state(t), nil), "") }
-	if it, ok := menu()["Updates > Not checked yet"]; !ok || it.Click != nil {
-		t.Fatalf("%v", slices.Sorted(maps.Keys(menu())))
+	lastCheck := func() string {
+		tab, row := e.row(t, ActCheckUpdate)
+		if tab != "Updates" {
+			t.Errorf("on %s", tab)
+		}
+		return row.Help
 	}
-	if err := menu()["Updates > Check now"].Click(""); err != nil || !slices.Equal(e.notes, []string{"baton 1.3.0 is available."}) {
+	if got := lastCheck(); got != "Not checked yet." {
+		t.Errorf("%q", got)
+	}
+	if err := e.a.CheckUpdate(e.ctx, true); err != nil || !slices.Equal(e.notes, []string{"baton 1.3.0 is available."}) {
 		t.Fatalf("notes %q, err %v", e.notes, err)
 	}
-	if it, ok := menu()["Updates > Last check: 12:22"]; !ok || it.Click != nil {
-		t.Fatalf("%v", slices.Sorted(maps.Keys(menu())))
+	if got := lastCheck(); got != "Last check: 12:22." {
+		t.Errorf("%q", got)
 	}
 	now = now.Add(24 * time.Hour)
-	if _, ok := menu()["Updates > Last check: Dec 25 12:22"]; !ok {
-		t.Fatalf("%v", slices.Sorted(maps.Keys(menu())))
+	if got := lastCheck(); got != "Last check: Dec 25 12:22." {
+		t.Errorf("%q", got)
 	}
 }
 

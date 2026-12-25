@@ -35,7 +35,7 @@
 - **Claude Desktop follows** when it's safe, without stealing focus, and the Code tab chats the limit stopped [can go on there](#auto-continue-optional) by themselves.
 - **Sessions follow you** across accounts, in the terminal and in Desktop's Code tab.
 - **Menu bar and CLI**, signed and notarized, with one-click or automatic updates.
-- **Set it your way.** Every switch point, wait and notification is [a setting](#settings), in the menu and in Terminal, with a default that works.
+- **Set it your way.** Every switch point, wait and notification is [a setting](#settings), in a window and in Terminal, with a default that works.
 
 <p align="center"><img src="docs/images/demo.gif" width="760" alt="Claude Code hits the usage limit on one account; baton switches it to the other account and the session continues after one message"></p>
 
@@ -63,7 +63,7 @@ Needs macOS 13 or later. baton tells you about new versions and installs them fr
 
 ### Updates
 
-baton checks GitHub for a new release once a day, or [as often as you say](#settings). **Settings > Updates** has **Check now** and shows when the last check was.
+baton checks GitHub for a new release once a day, or [as often as you say](#settings). **Settings > Updates** has **Check Now** and shows when the last check was.
 
 - **A new version waits:** an arrow (↑) appears next to baton in the menu bar, and **Update baton to x.y.z** sits at the top of the menu. `baton status` shows it too.
 - **Automatic updates** are off by default. Turn them on with **Settings > Updates > Install automatically** or `baton config autoupdate on`. baton keeps polling and switching while it downloads, and restarts into the new version only when no switch is running. A Desktop switch that is waiting carries on after the restart.
@@ -78,7 +78,7 @@ Every update gets the same checks as a download: signed by baton's Developer ID 
 
 1. Log in to Claude Code (`claude`, then `/login`) and Claude Desktop with your first account.
 2. baton menu > **Add the account Claude Code is logged in to**, or `baton add`.
-3. Log in to both with your second account and add it the same way.
+3. Log in to both with your second account and add it the same way. From then on **Add** is in **Settings > General**.
 
 Used claude-swap before? Pick **Import from claude-swap**, or quit baton from its menu and run `baton import --disable-others`.
 
@@ -140,7 +140,7 @@ Desktop's Chat tab history lives on Anthropic's servers, per account. Turn on **
 
 ## Settings
 
-The defaults suit most people. Everything can be changed, in **Settings** in the menu or in Terminal:
+The defaults suit most people. Everything can be changed, in baton menu > **Settings…** or in Terminal:
 
 ```sh
 baton config                      # every setting, its value and what it does
@@ -149,11 +149,11 @@ baton config threshold default    # put it back
 baton config reset                # put them all back
 ```
 
-Rest the pointer on a setting in the menu to read what it does. Where the menu offers a few numbers or times, **Custom…** takes any other.
+The window says below each setting what it does, and a change counts right away. Where it offers a few numbers or times, **Custom…** takes any other.
 
-| In the menu | `baton config` | Default |
+| In the window | `baton config` | Default |
 |---|---|---|
-| **Auto-switch**, in the menu itself. With it off nothing is switched by itself, not even a Desktop that was waiting for it. Switching by hand always works | `autoswitch` | on |
+| **Auto-switch**, also in the menu itself. With it off nothing is switched by itself, not even a Desktop that was waiting for it. Switching by hand always works | `autoswitch` | on |
 | **Switch at**: how full an account gets first | `threshold` | 95% |
 | **Weekly limit**: the 7-day limit's own switch point. `same` follows **Switch at** | `weekly` | same |
 | **Next account**: `best` is the one with the most room, `order` the next one in [your order](#accounts) | `strategy` | best |
@@ -162,7 +162,7 @@ Rest the pointer on a setting in the menu to read what it does. Where the menu o
 <details>
 <summary><b>Switching</b></summary>
 
-| In the menu | `baton config` | Default |
+| In the window | `baton config` | Default |
 |---|---|---|
 | **Room the next account needs**: how many points below the switch point it has to be, up to half of it, so baton doesn't bounce between two nearly full accounts | `margin` | 10 |
 | **Pause between switches**. An account that is used up is left after 5 minutes at the latest | `cooldown` | 5m |
@@ -174,7 +174,7 @@ Rest the pointer on a setting in the menu to read what it does. Where the menu o
 <details>
 <summary><b>Claude Desktop</b></summary>
 
-| In the menu | `baton config` | Default |
+| In the window | `baton config` | Default |
 |---|---|---|
 | **Switch it when it's safe** (`auto`), **Ask me before restarting it** (`ask`) or **Leave it alone** (`off`) | `desktop` | auto |
 | **Tell me before it restarts**: how long before | `notice` | 2m |
@@ -187,7 +187,7 @@ Rest the pointer on a setting in the menu to read what it does. Where the menu o
 <details>
 <summary><b>Notifications</b></summary>
 
-| In the menu | `baton config` | Default |
+| In the window | `baton config` | Default |
 |---|---|---|
 | **Tell me about every step** (`all`), or **Only what needs me or went wrong** (`important`) | `notifications` | all |
 | **Warn before the switch point**: how many points before, up to half of it | `warn` | 10 |
@@ -196,7 +196,7 @@ Rest the pointer on a setting in the menu to read what it does. Where the menu o
 <details>
 <summary><b>Chats and sessions</b></summary>
 
-| In the menu | `baton config` | Default |
+| In the window | `baton config` | Default |
 |---|---|---|
 | **Keep open sessions going**. [What it does](#keep-open-sessions-going) | `sessions` | off; baton asks once |
 | **Continue after a switch**. Terminal sessions also need a [second hook](#auto-continue-optional) | `autocontinue` | off |
@@ -208,7 +208,7 @@ Rest the pointer on a setting in the menu to read what it does. Where the menu o
 <details>
 <summary><b>Updates</b></summary>
 
-| In the menu | `baton config` | Default |
+| In the window | `baton config` | Default |
 |---|---|---|
 | **Check every**: how often baton looks for a new version, or `off` | `updatecheck` | 1d |
 | **Install automatically** | `autoupdate` | off |
@@ -310,10 +310,10 @@ osascript -e "display notification \"now on $BATON_TO\" with title \"baton\""
 
 ## Troubleshooting
 
-- **`baton doctor`** checks baton's settings, Desktop's login files and cookie format, the Keychain items, the Claude Code login and its open sessions, the usage endpoint, the LaunchAgent and other switchers still running.
+- **`baton doctor`** (or **Settings > Troubleshooting > Run Doctor**) checks baton's settings, Desktop's login files and cookie format, the Keychain items, the Claude Code login and its open sessions, the usage endpoint, the LaunchAgent and other switchers still running.
 - If a Desktop check fails, baton pauses Desktop switching entirely until `baton doctor` passes, and keeps switching Claude Code. The menu says which check failed.
 - If Desktop is newer than baton was tested with, baton still switches it automatically, but only while every `baton doctor` Desktop check passes outright; a warning holds the automatic switch. **Switch Desktop now** and `baton switch --now` still work.
-- The log is at `~/.baton/baton.log` (**Settings > Open log**). It never contains tokens, cookies, emails or chat text.
+- The log is at `~/.baton/baton.log` (**Settings > Troubleshooting > Open Log**). It never contains tokens, cookies, emails or chat text.
 
 ## Uninstall
 

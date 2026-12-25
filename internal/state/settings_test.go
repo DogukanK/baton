@@ -233,7 +233,7 @@ func TestEverySettingIsListed(t *testing.T) {
 	fields(reflect.ValueOf(&c).Elem())
 }
 
-// The README has every setting with its default, and the menu's name for it.
+// The README has every setting with its default, and the Settings window's name for it.
 func TestReadmeListsEverySetting(t *testing.T) {
 	b, err := os.ReadFile("../../README.md")
 	if err != nil {
@@ -246,7 +246,7 @@ func TestReadmeListsEverySetting(t *testing.T) {
 			continue
 		}
 		names := []string{x.Label}
-		if w, ok := x.values.(oneOf); ok && x.Group != "" { // the menu shows only what there is to pick from
+		if w, ok := x.values.(oneOf); ok && x.Group != "" { // the tab is called like it: the README has what there is to pick from
 			names = nil
 			for _, c := range w {
 				names = append(names, c.Label)
@@ -254,7 +254,7 @@ func TestReadmeListsEverySetting(t *testing.T) {
 		}
 		for _, n := range names {
 			if !strings.Contains(string(row[1]), "**"+n+"**") {
-				t.Errorf("the row for %s doesn't call it %q as the menu does: %s", x.Name, n, row[1])
+				t.Errorf("the row for %s doesn't call it %q as the window does: %s", x.Name, n, row[1])
 			}
 		}
 	}

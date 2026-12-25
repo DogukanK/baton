@@ -73,7 +73,7 @@ func (a *App) HandoffOffer() (state.AccountKey, bool) {
 	return *a.offer, true
 }
 
-var errHandoffOff = errors.New("Chat handoff is off. Turn it on in baton's Settings menu.")
+var errHandoffOff = errors.New("Chat handoff is off. Turn it on in baton's Settings.")
 
 // chatsFor builds a read-only claude.ai client from the cookies of the account's saved (or live) Desktop login.
 // It is the only way to claude.ai, so with chat handoff off no request is made.

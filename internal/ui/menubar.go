@@ -21,23 +21,32 @@ import (
 // noIcon is not an image, so the status item drops its icon (systray has no call to clear it).
 var noIcon = []byte{0}
 
-// Menu is the menu bar. It is rebuilt from scratch after every tick and every click, but not while it is open.
+// Menu is the menu bar. It is rebuilt from scratch after every tick and every click, but not while it is open. The
+// Settings window gets its values with it.
 type Menu struct {
 	a     *app.App
 	ctx   context.Context // Run's: ends when baton quits
 	mu    sync.Mutex      // one rebuild at a time
 	built bool            // a full menu is showing; guarded by mu
 	ready atomic.Bool
-	later atomic.Bool // a rebuild waits for the menu to close
+	later atomic.Bool       // a rebuild waits for the menu to close
+	tabs  []app.SettingsTab // the last ones the Settings window got; guarded by mu
+	picks chan pick         // what the user picks in the Settings window, saved one after the other
 }
 
-func NewMenu(a *app.App) *Menu { return &Menu{a: a} }
+// pick is a new value for the setting called name.
+type pick struct{ name, value string }
+
+func NewMenu(a *app.App) *Menu { return &Menu{a: a, picks: make(chan pick, 100)} }
 
 // Run owns the main thread until the user quits or ctx ends.
 func (m *Menu) Run(ctx context.Context) {
 	m.ctx = ctx
 	systray.Run(func() {
 		watchMenu()
+		go m.savePicks()
+		act := m.settingsAct
+		settingsAct.Store(&act)
 		if hasBundle() {
 			buttons := func(now bool) {
 				if now {
@@ -75,7 +84,8 @@ func (m *Menu) Refresh() {
 	cfg, mistake := m.a.Config()
 	if err != nil || serr != nil {
 		if m.built {
-			return // keep the last good menu rather than show made-up defaults
+			updateSettings(m.tabs) // a control there changes with the click, also when nothing could be saved
+			return                 // keep the last good menu rather than show made-up defaults
 		}
 		systray.ResetMenu()
 		systray.SetTitle("baton")
@@ -83,6 +93,8 @@ func (m *Menu) Refresh() {
 		m.addQuit()
 		return
 	}
+	m.tabs = m.a.SettingsTabs(rows, cfg, st, mistake)
+	updateSettings(m.tabs) // first: rebuilding the menu can take half a second
 	src, hasSrc := m.a.HandoffSource()
 	var convs []chats.Conversation
 	var chatErr error
@@ -105,18 +117,11 @@ func (m *Menu) Refresh() {
 	}
 	systray.SetTitle(title)
 	systray.SetTooltip(tooltip)
-	addItems := func() {
-		m.on(systray.AddMenuItem("Add the account Claude Code is logged in to", ""), "add", func() error {
-			var acct state.Account
-			err := m.a.Work(func() (err error) { acct, err = m.a.Add(ctx); return err })
-			if err == nil {
-				Notify(m.a.AddedText(acct))
-			}
-			return err
-		})
+	addItem := func() {
+		m.on(systray.AddMenuItem("Add the account Claude Code is logged in to", ""), "add", m.addAccount)
 	}
 	if len(rows) == 0 {
-		addItems()
+		addItem()
 		if m.a.CanImport() {
 			m.on(systray.AddMenuItem("Import from claude-swap", ""), "import", func() error { return m.a.ImportFromMenu(m.ctx) })
 		}
@@ -153,8 +158,8 @@ func (m *Menu) Refresh() {
 		})
 	}
 
-	if len(rows) > 0 {
-		addItems()
+	if len(rows) == 1 { // from two on it is in the Settings window
+		addItem()
 	}
 	if len(rows) > 1 {
 		systray.AddSeparator()
@@ -171,9 +176,9 @@ func (m *Menu) Refresh() {
 		if st.PendingReason != "" {
 			waiting += ": " + st.PendingReason
 		}
-		systray.AddMenuItem(waiting, "").Disable()
-		m.on(systray.AddMenuItem("Switch Desktop now", ""), "switch Desktop now", m.desktopNow)
-		m.on(systray.AddMenuItem("Postpone Desktop switch "+state.Words(cfg.Postpone), ""), "postpone", m.desktopLater)
+		w := systray.AddMenuItem(waiting, "")
+		m.on(w.AddSubMenuItem("Switch Desktop now", ""), "switch Desktop now", m.desktopNow)
+		m.on(w.AddSubMenuItem("Postpone "+state.Words(cfg.Postpone), ""), "postpone", m.desktopLater)
 	}
 	if s := m.a.DesktopPaused(st); s != "" {
 		systray.AddMenuItem(s, "").Disable()
@@ -204,56 +209,62 @@ func (m *Menu) Refresh() {
 	}
 
 	systray.AddSeparator()
-	auto := m.a.AutoSwitchItem(cfg, mistake)
-	m.click(systray.AddMenuItemCheckbox(auto.Label, auto.Tip, auto.Checked), auto)
-	settings := systray.AddMenuItem("Settings", "")
-	m.add(settings, m.a.SettingsMenu(cfg, st, mistake))
-	settings.AddSeparator()
-	m.on(settings.AddSubMenuItem("Open log", ""), "open log", func() error {
-		return exec.Command("/usr/bin/open", app.LogPath()).Run()
-	})
-	m.on(settings.AddSubMenuItem("Run doctor", ""), "run doctor", runDoctor)
-	m.on(settings.AddSubMenuItem("Reset all settings…", ""), "reset settings", func() error {
-		if !askYes("Put every setting back to its default? Your accounts stay as they are.", "Reset") {
-			return nil
-		}
-		return m.a.ResetConfig()
-	})
+	label, tip, on, click := app.AutoSwitchItem(cfg, mistake)
+	auto := systray.AddMenuItemCheckbox(label, tip, on)
+	if click {
+		m.on(auto, "autoswitch", func() error { return m.a.Configure("autoswitch", map[bool]string{true: "off", false: "on"}[on]) })
+	} else {
+		auto.Disable()
+	}
+	m.on(systray.AddMenuItem("Settings…", ""), "settings", func() error { showSettings(); return nil })
 	systray.AddSeparator()
 	m.addQuit()
 	m.built = true
 }
 
-// add puts items into the submenu of to.
-func (m *Menu) add(to *systray.MenuItem, items []app.MenuItem) {
-	for _, it := range items {
-		switch {
-		case it.Label == "":
-			to.AddSeparator()
-		case it.Sub != nil:
-			m.add(to.AddSubMenuItem(it.Label, it.Tip), it.Sub)
-		default:
-			m.click(to.AddSubMenuItemCheckbox(it.Label, it.Tip, it.Checked), it)
+// settingsAct is what the user did in the Settings window: a button there, or a new value for the setting called name.
+func (m *Menu) settingsAct(name, value string) {
+	var f func() error
+	switch name {
+	default:
+		m.picks <- pick{name, value}
+		return
+	case app.ActAdd:
+		f = m.addAccount
+	case app.ActCheckUpdate:
+		f = func() error { return m.a.CheckUpdate(m.ctx, true) }
+	case app.ActDoctor:
+		f = runDoctor
+	case app.ActOpenLog:
+		f = func() error { return exec.Command("/usr/bin/open", app.LogPath()).Run() }
+	case app.ActOpenSettings:
+		f = m.a.OpenSettingsFile
+	case app.ActReset:
+		f = m.a.ResetConfig
+	}
+	go m.do(name, f)
+}
+
+// savePicks saves the picks in the order they were made, so the last one counts. The window hears of it after the last.
+func (m *Menu) savePicks() {
+	for p := range m.picks {
+		if err := m.a.Configure(p.name, p.value); err != nil && m.ctx.Err() == nil {
+			m.a.Report(p.name, err)
+		}
+		if len(m.picks) == 0 {
+			m.Refresh()
 		}
 	}
 }
 
-// click makes item do what it says, after its question if it has one.
-func (m *Menu) click(item *systray.MenuItem, it app.MenuItem) {
-	if it.Click == nil {
-		item.Disable()
-		return
+// addAccount saves the account Claude Code is logged in to.
+func (m *Menu) addAccount() error {
+	var acct state.Account
+	err := m.a.Work(func() (err error) { acct, err = m.a.Add(context.Background()); return err })
+	if err == nil {
+		Notify(m.a.AddedText(acct))
 	}
-	m.on(item, it.Name, func() error {
-		answer := ""
-		if it.Ask != "" {
-			var ok bool
-			if answer, ok = askText(it.Ask, it.Answer); !ok {
-				return nil
-			}
-		}
-		return it.Click(answer)
-	})
+	return err
 }
 
 // refreshOnceClosed rebuilds the menu when the user has closed it: a rebuild removes every item, so it would close the
@@ -346,12 +357,4 @@ func askText(prompt, def string) (string, bool) {
 		return "", false
 	}
 	return strings.TrimSpace(string(out)), true
-}
-
-// askYes asks a question that button answers with yes; Cancel is the default.
-func askYes(question, button string) bool {
-	return exec.Command("/usr/bin/osascript",
-		"-e", "on run argv",
-		"-e", `display dialog (item 1 of argv) with title "baton" buttons {"Cancel", item 2 of argv} default button "Cancel"`,
-		"-e", "end run", question, button).Run() == nil // Cancel makes display dialog fail
 }

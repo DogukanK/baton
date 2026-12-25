@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"maps"
@@ -202,16 +203,22 @@ func TestAMistakeInTheSettingsIsTold(t *testing.T) {
 	if err == nil || c.Settings != state.DefaultConfig().Settings || !c.AutoSwitch {
 		t.Fatalf("%+v, err %v", c, err)
 	}
-	if it := e.a.AutoSwitchItem(c, err); it.Click != nil || it.Checked || it.Label != "Auto-switch is off: settings.json has a mistake" {
-		t.Errorf("%+v", it)
+	if label, _, on, click := AutoSwitchItem(c, err); on || click || label != "Auto-switch is off: settings.json has a mistake" {
+		t.Errorf("%q, on %v, click %v", label, on, click)
+	}
+	tabs := e.a.SettingsTabs(nil, c, e.state(t), err)
+	var there []string
+	for _, tab := range tabs {
+		for _, r := range tab.Rows {
+			there = append(there, r.Name)
+		}
+	}
+	if !slices.Equal(there, []string{"", ActOpenSettings, ActReset, ActAdd, ActDoctor, ActOpenLog}) || tabs[0].Rows[0].Help != "It does nothing by itself until this is fixed: cooldown: 5 is not a time from 10s to 1d, like 5m, or off." {
+		t.Fatalf("%+v", tabs)
 	}
 	var opened []string
 	e.a.run = func(name string, args ...string) ([]byte, error) { opened = append(args, name); return nil, nil }
-	menu := e.a.SettingsMenu(c, e.state(t), err)
-	if len(menu) != 2 || menu[0].Label != "cooldown: 5 is not a time from 10s to 1d, like 5m, or off" || menu[0].Click != nil || menu[1].Label != "Open settings.json" {
-		t.Fatalf("%+v", menu)
-	}
-	if err := menu[1].Click(""); err != nil || !slices.Equal(opened, []string{"-t", filepath.Join(paths.Home(), "settings.json"), "/usr/bin/open"}) {
+	if err := e.a.OpenSettingsFile(); err != nil || !slices.Equal(opened, []string{"-t", filepath.Join(paths.Home(), "settings.json"), "/usr/bin/open"}) {
 		t.Errorf("opened %q, err %v", opened, err)
 	}
 
@@ -304,126 +311,100 @@ func TestConfigForScripts(t *testing.T) {
 	}
 }
 
-// leaves are the items of a menu that aren't submenus, by the labels that lead there.
-func leaves(items []MenuItem, path string) map[string]MenuItem {
-	all := map[string]MenuItem{}
-	for _, it := range items {
-		if len(it.Sub) > 0 {
-			maps.Copy(all, leaves(it.Sub, path+it.Label+" > "))
-		} else if it.Label != "" {
-			all[path+it.Label] = it
+// row is name's line in the Settings window, and the tab it is on.
+func (e *env) row(t *testing.T, name string) (tab string, row SettingsRow) {
+	t.Helper()
+	for _, x := range e.a.SettingsTabs(nil, e.config(t), e.state(t), nil) {
+		for _, r := range x.Rows {
+			if r.Name != name {
+				continue
+			}
+			if tab != "" {
+				t.Errorf("%s is on %s and on %s", name, tab, x.Title)
+			}
+			tab, row = x.Title, r
 		}
 	}
-	return all
+	if tab == "" {
+		t.Fatalf("%s isn't in the window", name)
+	}
+	return tab, row
 }
 
-// Every value the menu offers can be clicked, and has the check mark from then on.
-func TestSettingsMenuSetsEverySetting(t *testing.T) {
+// Every value the window offers can be picked, and shows from then on.
+func TestSettingsTabsSetEverySetting(t *testing.T) {
 	e := newEnv(t)
-	e.set(t, "autoswitch", "on")
 	for _, x := range state.AllSettings {
-		if x.Name == "autoswitch" { // has its place in the main menu
-			continue
+		tab, row := e.row(t, x.Name)
+		if tab != cmp.Or(x.Group, "General") || row.Label != x.Label || row.Help != sentence(x.Help) {
+			t.Errorf("%s on %s: %+v", x.Name, tab, row)
 		}
-		values := x.Choices()
-		if len(values) == 0 {
-			values = []state.Choice{{Value: "on", Label: x.Label}, {Value: "off", Label: x.Label}}
-		}
-		for _, v := range values {
-			at := func() (path string, it MenuItem) {
-				for p, i := range leaves(e.a.SettingsMenu(e.config(t), e.state(t), nil), "") {
-					if i.Name == x.Name && i.Label == v.Label && i.Ask == "" {
-						if path != "" {
-							t.Errorf("%s: %q is there twice", x.Name, v.Label)
-						}
-						path, it = p, i
-					}
+		if row.Kind == RowSwitch {
+			for _, v := range []string{"on", "off"} {
+				e.set(t, x.Name, v)
+				if _, row := e.row(t, x.Name); row.On != (v == "on") {
+					t.Errorf("%s is %s and shows %v", x.Name, v, row.On)
 				}
-				return path, it
 			}
-			path, it := at()
-			if path == "" {
-				t.Fatalf("%s: %q isn't in the menu", x.Name, v.Label)
-			}
-			if err := it.Click(""); err != nil {
-				t.Fatalf("%s: %v", path, err)
-			}
-			if c := e.config(t); x.Text(c) != v.Value {
-				t.Errorf("%s: %s is %s, want %s", path, x.Name, x.Text(c), v.Value)
-			}
-			if _, it := at(); it.Checked == (len(x.Choices()) == 0 && v.Value == "off") {
-				t.Errorf("%s: %s shows a check mark: %v", path, v.Value, it.Checked)
-			}
-		}
-	}
-}
-
-// What there is to pick from isn't deeper in the menu than it has to be, and every setting says what it does.
-func TestSettingsMenuShape(t *testing.T) {
-	e := newEnv(t)
-	menu := e.a.SettingsMenu(e.config(t), e.state(t), nil)
-	all := leaves(menu, "")
-	for path, checked := range map[string]bool{
-		"Next account: The one with the most room > The next one in order": false, // without a group it needs its name
-		"Claude Desktop > Switch it when it's safe":                        true,  // the group is about it
-		"Claude Desktop > Leave it alone":                                  false,
-		"Notifications > Tell me about every step":                         true,
-		"Updates > Install automatically":                                  false,
-	} {
-		if it, ok := all[path]; !ok || it.Checked != checked {
-			t.Errorf("%s: there %v, checked %v", path, ok, it.Checked)
-		}
-	}
-	for _, g := range menu {
-		if g.Label != "Claude Desktop" {
 			continue
 		}
-		var labels []string
-		for _, it := range g.Sub {
-			labels = append(labels, it.Label)
+		if row.Kind != RowChoice || len(row.Choices) < 2 || (row.Type != "") != x.Open() {
+			t.Errorf("%s: %+v", x.Name, row)
 		}
-		if len(labels) < 5 || labels[3] != "" || !strings.HasPrefix(labels[4], "Tell me before it restarts") {
-			t.Errorf("no line below the first three: %q", labels)
-		}
-	}
-	tips := map[string]bool{}
-	var walk func([]MenuItem)
-	walk = func(items []MenuItem) {
-		for _, it := range items {
-			tips[it.Tip] = true
-			walk(it.Sub)
-		}
-	}
-	walk(append(menu, e.a.AutoSwitchItem(e.config(t), nil)))
-	for _, x := range state.AllSettings {
-		if !tips[strings.ToUpper(x.Help[:1])+x.Help[1:]+"."] {
-			t.Errorf("%s doesn't say what it does", x.Name)
+		for _, v := range row.Choices {
+			e.set(t, x.Name, v.Value)
+			if _, now := e.row(t, x.Name); now.Value != v.Value || len(now.Choices) != len(row.Choices) {
+				t.Errorf("%s is %s and shows %s of %v", x.Name, v.Value, now.Value, now.Choices)
+			}
 		}
 	}
 }
 
-func TestSettingsMenuCustomValue(t *testing.T) {
+// A value the user typed is one to pick from while it is set.
+func TestSettingsTabsTypedValue(t *testing.T) {
 	e := newEnv(t)
-	custom := func() (label string, it MenuItem) {
-		for path, it := range leaves(e.a.SettingsMenu(e.config(t), e.state(t), nil), "") {
-			if it.Name == "cooldown" && it.Ask != "" {
-				return path, it
+	_, row := e.row(t, "cooldown")
+	if n := len(row.Choices); row.Value != "5m" || row.Type != "Type a time from 10s to 1d, like 5m, or off." {
+		t.Errorf("%d choices, %+v", n, row)
+	}
+	n := len(row.Choices)
+	e.set(t, "cooldown", "40 min")
+	if _, row = e.row(t, "cooldown"); row.Value != "40m" || len(row.Choices) != n+1 || row.Choices[n] != (state.Choice{Value: "40m", Label: "40 minutes"}) {
+		t.Errorf("%+v", row)
+	}
+	e.set(t, "cooldown", "5m")
+	if _, row = e.row(t, "cooldown"); len(row.Choices) != n {
+		t.Errorf("%+v", row)
+	}
+	for value, want := range map[string]string{"40 min": "", "default": "", "forty": "Pick a time from 10s to 1d, like 5m, or off."} {
+		if got := CheckSetting("cooldown", value); got != want {
+			t.Errorf("%s: %q, want %q", value, got, want)
+		}
+	}
+}
+
+func TestSettingsTabsShape(t *testing.T) {
+	e := newEnv(t)
+	rows := []Row{{Name: "main"}, {Name: "backup"}}
+	var titles []string
+	for _, tab := range e.a.SettingsTabs(rows, e.config(t), e.state(t), nil) {
+		titles = append(titles, tab.Title)
+		if tab.Icon == "" {
+			t.Errorf("%s has no icon", tab.Title)
+		}
+		for _, r := range tab.Rows {
+			if _, setting := state.FindSetting(r.Name); setting == (r.Kind == RowButton) {
+				t.Errorf("%s is a setting: %v, and a %s", r.Name, setting, r.Kind)
+			}
+			if r.Label == "" || r.Help == "" || (r.Kind == RowButton) != (r.Button != "") || r.Name == ActReset && r.Confirm == "" {
+				t.Errorf("%s: %+v", tab.Title, r)
+			}
+			if r.Name == ActAdd && !strings.HasPrefix(r.Help, "main, backup. ") {
+				t.Errorf("accounts: %s", r.Help)
 			}
 		}
-		t.Fatal("no way to type a value")
-		return
 	}
-	path, it := custom()
-	if path != "Switching > Pause between switches: 5 minutes > Custom…" || it.Checked || it.Answer != "5m" || !strings.Contains(it.Ask, "a time from 10s to 1d, like 5m, or off") {
-		t.Errorf("%s: %+v", path, it)
-	}
-	if err := it.Click("40 min"); err != nil {
-		t.Fatal(err)
-	}
-	if path, it = custom(); path != "Switching > Pause between switches: 40 minutes > Custom (40 minutes)…" || !it.Checked || it.Answer != "40m" {
-		t.Errorf("%s: %+v", path, it)
-	}
-	if err := it.Click("forty"); err == nil || e.config(t).Cooldown.Minutes() != 40 {
-		t.Errorf("forty: %v", err)
+	if want := []string{"General", "Switching", "Claude Desktop", "Notifications", "Chats and sessions", "Updates", "Troubleshooting"}; !slices.Equal(titles, want) {
+		t.Errorf("tabs %q, want %q", titles, want)
 	}
 }

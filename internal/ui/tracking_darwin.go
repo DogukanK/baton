@@ -7,7 +7,7 @@ package ui
 
 static atomic_int baton_menu_is_open;
 
-// Any menu of this process: baton has only the one in the menu bar.
+// Any menu of this process: the one in the menu bar, and those of the pop-up buttons in the Settings window.
 static void baton_watch_menu(void) {
 	NSNotificationCenter *c = [NSNotificationCenter defaultCenter];
 	[c addObserverForName:NSMenuDidBeginTrackingNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
@@ -25,5 +25,5 @@ import "C"
 // watchMenu makes menuOpen work; call it once.
 func watchMenu() { C.baton_watch_menu() }
 
-// menuOpen reports whether the user has the menu open.
+// menuOpen reports whether the user has a menu open.
 func menuOpen() bool { return C.baton_menu_open() != 0 }
