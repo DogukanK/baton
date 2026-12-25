@@ -541,3 +541,53 @@ func TestQuietSetting(t *testing.T) {
 	e.a.idle = func() (time.Duration, error) { return 8 * time.Minute, nil }
 	e.wantTry(t, "waiting for a quiet moment")
 }
+
+// Told in a break, the user comes back before the restart. So that this isn't repeated in every break, the next one has to
+// be twice as long.
+func TestShortBreaksDontBringTheNoticeAgainAndAgain(t *testing.T) {
+	e := newSwitchEnv(t)
+	e.nearLimit(t)
+	e.chat(t, "1", "idle", 24*time.Hour)
+	away := func(minutes int, want string, notes int) {
+		t.Helper()
+		e.a.idle = func() (time.Duration, error) { return time.Duration(minutes) * time.Minute, nil }
+		e.a.notified = nil
+		for range 2 {
+			if e.wantTry(t, want); len(e.notes) != notes {
+				t.Fatalf("%d minutes: notes %q, want %d", minutes, e.notes, notes)
+			}
+		}
+	}
+	const quiet = "waiting for a quiet moment"
+	away(4, quiet, 0)
+	away(5, "switching at ", 1)
+	away(2, quiet, 1)
+	away(9, quiet, 1)
+	away(10, "switching at ", 2)
+	away(2, quiet, 2)
+	away(19, quiet, 2)
+	away(20, "switching at ", 3)
+	away(2, quiet, 3)
+	e.setPct(keyA, 5) // the window is over: that was about the last one
+	away(30, "account still has room", 3)
+	e.setPct(keyA, 97)
+	away(5, "switching at ", 4)
+	away(2, quiet, 4)
+	// full, it needs no quiet moment
+	e.setPct(keyA, 100)
+	away(2, "switching at ", 5)
+	// nor does the next switch start with the count of this one
+	e.setPct(keyA, 97)
+	away(2, quiet, 5)
+	if err := e.a.SwitchCode(context.Background(), keyA); err != nil {
+		t.Fatal(err)
+	}
+	e.autoPendingB(t)
+	e.notes = nil
+	away(5, "switching at ", 1)
+	for range 70 { // however often: no overflow
+		away(2, quiet, 1)
+		e.a.updateState(func(s *state.State) { s.NoticeSince = time.Now() })
+	}
+	away(60, quiet, 1)
+}

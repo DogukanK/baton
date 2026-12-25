@@ -112,7 +112,7 @@ Only when all of these hold:
 - the account Desktop is on has run out and the one it would move to hasn't (only for an automatic switch: when you pick an account, Desktop doesn't wait for this),
 - 2 minutes have passed since baton told you the switch is coming. If a chat is waiting for your answer it is 10 minutes, and baton says so, because its question may not survive the restart.
 
-From the switch point on it doesn't wait until the account is full, if nobody would notice the restart: no keyboard or mouse for 5 minutes, no chat that worked or asked you something in that time, and no command running in the background or in one of Desktop's terminals.
+From the switch point on it doesn't wait until the account is full, if nobody would notice the restart: no keyboard or mouse for 5 minutes, no chat that worked or asked you something in that time, and no command running in the background or in one of Desktop's terminals. If you come back before the restart, the next break has to be twice as long, so you aren't told in every short one.
 
 Desktop goes by the account it is on, also when Claude Code is on another one. An automatic switch doesn't take it to an account baton has no working Desktop login for: Desktop would open at its login page. baton tells you instead. Pick **Switch Desktop now** and sign in there once.
 
@@ -153,7 +153,7 @@ Rest the pointer on a setting in the menu to read what it does. Where the menu o
 
 | In the menu | `baton config` | Default |
 |---|---|---|
-| **Auto-switch**, in the menu itself. Off, nothing is switched by itself, also no Desktop switch that was waiting. Switching by hand always works | `autoswitch` | on |
+| **Auto-switch**, in the menu itself. With it off nothing is switched by itself, not even a Desktop that was waiting for it. Switching by hand always works | `autoswitch` | on |
 | **Switch at**: how full an account gets first | `threshold` | 95% |
 | **Weekly limit**: the 7-day limit's own switch point. `same` follows **Switch at** | `weekly` | same |
 | **Next account**: `best` is the one with the most room, `order` the next one in [your order](#accounts) | `strategy` | best |

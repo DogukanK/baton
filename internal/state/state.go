@@ -105,6 +105,7 @@ type State struct {
 	PendingAsked          bool        `json:"pendingAsked,omitempty"`        // they asked for it now (Switch Desktop now): it goes on whatever the desktop setting is
 	NoticeSince           time.Time   `json:"noticeSince"`                   // when the user was told Desktop would restart: the notice runs from here
 	NoticeAsks            bool        `json:"noticeAsks,omitempty"`          // that was a question, which says nothing about when
+	EarlyTold             int         `json:"earlyTold,omitempty"`           // how often they were told of a restart at a quiet moment that then passed
 	RelaunchDesktop       bool        `json:"relaunchDesktop,omitempty"`     // baton quit Desktop for a switch and owes it a relaunch
 	DesktopHalfRestored   bool        `json:"desktopHalfRestored,omitempty"` // a restore of Desktop's login began and didn't finish: never start Desktop on it
 	LoginCheck            *LoginCheck `json:"loginCheck,omitempty"`
@@ -148,7 +149,7 @@ func (st *State) WantNow() {
 // ClearPending drops the pending Desktop switch and everything that times it.
 func (st *State) ClearPending() {
 	st.PendingDesktop, st.PendingReason, st.PendingSince, st.PostponedUntil, st.PendingManual = nil, "", time.Time{}, time.Time{}, false
-	st.PendingAsked, st.NoticeSince, st.NoticeAsks, st.QuitUnfinished = false, time.Time{}, false, false
+	st.PendingAsked, st.NoticeSince, st.NoticeAsks, st.EarlyTold, st.QuitUnfinished = false, time.Time{}, false, 0, false
 }
 
 type Store struct {

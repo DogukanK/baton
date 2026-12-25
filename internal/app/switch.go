@@ -542,9 +542,14 @@ func (a *App) TryDesktop(ctx context.Context, force bool) (switched bool, reason
 		}
 		early = !in.CurrentLimited
 		// Desktop's account got room back, or the quiet moment passed: the next time the user is told again, not held to
-		// an old notice.
-		if early && !(in.NearLimit && in.Quiet) && !st.NoticeSince.IsZero() {
-			if err := a.updateState(func(s *state.State) { s.NoticeSince = time.Time{} }); err != nil {
+		// an old notice. The count keeps that from happening in every short break.
+		if early && !(in.NearLimit && in.Quiet) && (!st.NoticeSince.IsZero() || st.EarlyTold > 0 && !in.NearLimit) {
+			if err := a.updateState(func(s *state.State) {
+				if s.EarlyTold++; !in.NearLimit {
+					s.EarlyTold = 0
+				}
+				s.NoticeSince = time.Time{}
+			}); err != nil {
 				return false, "", err
 			}
 			st.NoticeSince = time.Time{}
@@ -1257,7 +1262,8 @@ func (a *App) restartInputs(st state.State, set state.Settings, target state.Acc
 		// Before that it may go too, if nobody notices. Once it wouldn't quit for that, it isn't asked again.
 		if early && set.Quiet > 0 && !in.CurrentLimited && st.AutoSwitch && !st.QuitUnfinished && engine.LeavesEarly(u, us[target], set, in.Now) {
 			in.NearLimit, full = true, engine.SwitchPoint(set)
-			in.Quiet = a.quiet(tab, min(d, in.Now.Sub(tab.Changed)) >= set.Quiet)
+			long := set.Quiet << min(st.EarlyTold, 10) // twice as long after each notice that the user came back to
+			in.Quiet = a.quiet(tab, min(d, in.Now.Sub(tab.Changed)) >= long)
 		}
 		in.BackAt = engine.BackSoon(u, full, set.StayWithin, in.Now)
 	}
