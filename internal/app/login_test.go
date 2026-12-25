@@ -320,6 +320,7 @@ func TestSwitchRefusesALoginTheServerSaysIsSomeoneElses(t *testing.T) {
 				}
 				var from *autoFrom
 				if auto {
+					e.autoSwitch(t)
 					from = &autoFrom{keyA, e.state(t).LastSwitch}
 				}
 				err := e.a.switchCode(context.Background(), keyB, from, false)
@@ -519,6 +520,7 @@ func TestRefusedSwitchKeepsTheUnfinishedOne(t *testing.T) {
 			t.Fatalf("err = %v", err)
 		}
 	}
+	e.autoSwitch(t)
 	if err := e.a.switchCode(context.Background(), keyB, &autoFrom{code: keyA}, false); !errors.Is(err, errSwapped) {
 		t.Fatalf("auto-switch: %v", err)
 	}

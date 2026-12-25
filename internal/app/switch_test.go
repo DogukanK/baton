@@ -989,20 +989,25 @@ func TestDesktopNoticeRunsFromTheWarning(t *testing.T) {
 	}
 }
 
-// Auto-switch decides on state read without the lock: a switch made since then wins, silently.
-func TestAutoSwitchYieldsToASwitchMadeMeanwhile(t *testing.T) {
-	e := newSwitchEnv(t)
-	before := e.state(t)
-	e.a.updateState(func(s *state.State) { s.LastSwitch = time.Now() }) // a manual switch landed
-	err := e.a.switchCode(context.Background(), keyB, &autoFrom{code: keyA, lastSwitch: before.LastSwitch}, false)
-	if !errors.Is(err, errMovedMeanwhile) {
-		t.Fatalf("err = %v", err)
-	}
-	if st := e.state(t); *st.ActiveCode != keyA || st.PendingDesktop != nil {
-		t.Fatalf("state = %+v", st)
-	}
-	if !strings.Contains(readFile(t, filepath.Join(e.dir, ".claude.json")), acctA) {
-		t.Fatal("Claude Code moved")
+// Auto-switch decides on state read without the lock: what the user did since then wins, silently.
+func TestAutoSwitchYieldsToTheUser(t *testing.T) {
+	for name, meanwhile := range map[string]func(s *state.State){
+		"switched by hand":       func(s *state.State) { s.LastSwitch = time.Now() },
+		"auto-switch turned off": func(s *state.State) { s.AutoSwitch = false },
+	} {
+		e := newSwitchEnv(t)
+		e.autoSwitch(t)
+		before := e.state(t)
+		e.a.updateState(meanwhile)
+		if err := e.a.switchCode(context.Background(), keyB, &autoFrom{code: keyA, lastSwitch: before.LastSwitch}, false); !errors.Is(err, errOvertaken) {
+			t.Fatalf("%s: err = %v", name, err)
+		}
+		if st := e.state(t); *st.ActiveCode != keyA || st.PendingDesktop != nil {
+			t.Fatalf("%s: state = %+v", name, st)
+		}
+		if !strings.Contains(readFile(t, filepath.Join(e.dir, ".claude.json")), acctA) {
+			t.Fatalf("%s: Claude Code moved", name)
+		}
 	}
 }
 

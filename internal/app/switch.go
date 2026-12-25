@@ -88,11 +88,11 @@ type autoFrom struct {
 	lastSwitch time.Time
 }
 
-// errMovedMeanwhile: Claude Code was switched after auto-switch read the state, so its decision is stale.
-var errMovedMeanwhile = errors.New("Claude Code was switched meanwhile")
+// errOvertaken: after auto-switch read the state, the user switched Claude Code or turned auto-switch off.
+var errOvertaken = errors.New("Claude Code was switched meanwhile, or auto-switch turned off")
 
-// switchCode is SwitchCode, or with auto set an automatic switch: that one goes ahead only if Claude Code is still
-// where auto saw it, and its Desktop switch waits for Desktop's account to run out. now is for SwitchNow.
+// switchCode is SwitchCode, or with auto set an automatic switch: that one goes ahead only if auto-switch is still on and
+// Claude Code where auto saw it, and its Desktop switch waits for Desktop's account to run out. now is for SwitchNow.
 func (a *App) switchCode(ctx context.Context, to state.AccountKey, auto *autoFrom, now bool) error {
 	a.learnLogin(ctx, true)
 	a.settleSpares(ctx, to)
@@ -130,8 +130,8 @@ func (a *App) switchCodeLocked(ctx context.Context, to state.AccountKey, auto *a
 	if st.ActiveCode == nil {
 		return errNoActiveCode
 	}
-	if auto != nil && (*st.ActiveCode != auto.code || !st.LastSwitch.Equal(auto.lastSwitch)) {
-		return errMovedMeanwhile
+	if auto != nil && (!st.AutoSwitch || *st.ActiveCode != auto.code || !st.LastSwitch.Equal(auto.lastSwitch)) {
+		return errOvertaken
 	}
 	if auto == nil { // an automatic switch leaves this to followLive, which repairs a mismatch once it outlasts a tick
 		if err := a.adoptCodeLogin(&st, accts); err != nil {
