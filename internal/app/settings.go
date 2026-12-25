@@ -2,7 +2,6 @@ package app
 
 import (
 	"cmp"
-	"context"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -164,88 +163,136 @@ func ConfigValues(c state.Config) map[string]any {
 	return all
 }
 
-// MenuItem is a line of the Settings menu, for internal/ui to show.
-type MenuItem struct {
-	Name    string // the setting it is about, or what it does: for baton.log
-	Label   string // "" is a line between items
-	Tip     string // shown when the pointer rests on it
-	Checked bool
-	Sub     []MenuItem
-	Click   func(answer string) error // nil: there is nothing to click
-	Ask     string                    // to ask before Click, which gets the answer
-	Answer  string                    // the answer to begin with
-}
-
-// AutoSwitchItem is auto-switch's line in the main menu. mistake is Config's error.
-func (a *App) AutoSwitchItem(c state.Config, mistake error) MenuItem {
+// AutoSwitchItem is auto-switch's line in the menu: what it says, and whether it is on. With a mistake, Config's error,
+// there is nothing to click.
+func AutoSwitchItem(c state.Config, mistake error) (label, tip string, on, click bool) {
 	if mistake != nil {
-		return MenuItem{Label: "Auto-switch is off: settings.json has a mistake"}
+		return "Auto-switch is off: settings.json has a mistake", "", false, false
 	}
 	x, _ := state.FindSetting("autoswitch")
-	return a.settingItem(x, c)
+	return x.Label, sentence(x.Help), c.AutoSwitch, true
 }
 
-// SettingsMenu has all the other settings: those without a group first, then a submenu for each group. With a mistake,
-// Config's error, it has the way to that instead.
-func (a *App) SettingsMenu(c state.Config, st state.State, mistake error) []MenuItem {
-	if mistake != nil {
-		return []MenuItem{{Label: strings.TrimPrefix(mistake.Error(), "settings.json: ")},
-			{Name: "open settings.json", Label: "Open settings.json", Click: func(string) error {
-				_, err := a.runCmd("/usr/bin/open", "-t", filepath.Join(paths.Home(), "settings.json"))
-				return err
-			}}}
-	}
-	var top, groups []MenuItem
-	add := func(group string, items ...MenuItem) {
-		if group == "" {
-			top = append(top, items...)
-			return
-		}
-		i := slices.IndexFunc(groups, func(g MenuItem) bool { return g.Label == group })
+// SettingsTab is a tab of the Settings window. internal/ui hands the tabs to the window as JSON.
+type SettingsTab struct {
+	Title string
+	Icon  string // an SF Symbol
+	Rows  []SettingsRow
+}
+
+// SettingsRow is a line of a tab: a label with what it does below, and one control.
+type SettingsRow struct {
+	Name        string // the setting, or one of the actions below
+	Label, Help string
+	Kind        string         // RowSwitch, RowChoice, RowButton or RowText
+	On          bool           // RowSwitch
+	Value       string         // RowChoice: which of Choices it is on
+	Choices     []state.Choice // RowChoice
+	Type        string         // RowChoice: what to say when the user wants to type a value; "": they can't
+	Button      string         // RowButton: its title
+	Confirm     string         // RowButton: what to ask first
+}
+
+// The kinds of SettingsRow.
+const (
+	RowSwitch = "switch"
+	RowChoice = "choice"
+	RowButton = "button"
+	RowText   = "text"
+)
+
+// What the buttons in the Settings window do. No setting has such a name.
+const (
+	ActAdd          = "add account"
+	ActCheckUpdate  = "check for updates"
+	ActDoctor       = "run doctor"
+	ActOpenLog      = "open log"
+	ActOpenSettings = "open settings.json"
+	ActReset        = "reset settings"
+)
+
+const generalTab, troubleTab = "General", "Troubleshooting"
+
+var tabIcons = map[string]string{
+	generalTab:           "gearshape",
+	"Switching":          "arrow.left.arrow.right",
+	"Claude Desktop":     "macwindow",
+	"Notifications":      "bell",
+	"Chats and sessions": "bubble.left.and.bubble.right",
+	"Updates":            "arrow.down.circle",
+	troubleTab:           "wrench.and.screwdriver",
+}
+
+// SettingsTabs is the Settings window: the settings without a group, then a tab for each group. With a mistake, Config's
+// error, it has the way out of that instead of the settings.
+func (a *App) SettingsTabs(rows []Row, c state.Config, st state.State, mistake error) []SettingsTab {
+	var tabs []SettingsTab
+	add := func(title string, rows ...SettingsRow) {
+		i := slices.IndexFunc(tabs, func(t SettingsTab) bool { return t.Title == title })
 		if i < 0 {
-			i, groups = len(groups), append(groups, MenuItem{Label: group})
+			i, tabs = len(tabs), append(tabs, SettingsTab{Title: title, Icon: tabIcons[title]})
 		}
-		groups[i].Sub = append(groups[i].Sub, items...)
+		tabs[i].Rows = append(tabs[i].Rows, rows...)
+	}
+	names := make([]string, len(rows))
+	for i, r := range rows {
+		names[i] = RowName(r)
+	}
+	accounts := SettingsRow{Name: ActAdd, Label: "Accounts", Kind: RowButton, Button: "Add",
+		Help: cmp.Or(strings.Join(names, ", "), "None yet") + ". Add saves the account Claude Code is logged in to."}
+	reset := SettingsRow{Name: ActReset, Label: "Reset all settings", Help: "Your accounts stay as they are.", Kind: RowButton, Button: "Reset…",
+		Confirm: "Put every setting back to its default?"}
+	doctor := SettingsRow{Name: ActDoctor, Label: "Doctor", Help: "Checks in Terminal whether everything baton needs is in order.", Kind: RowButton, Button: "Run Doctor"}
+	log := SettingsRow{Name: ActOpenLog, Label: "Log", Help: "What baton did and why. It never contains tokens, emails or chat text.", Kind: RowButton, Button: "Open Log"}
+	if mistake != nil {
+		add(generalTab,
+			SettingsRow{Label: "baton can't read your settings", Kind: RowText,
+				Help: "It does nothing by itself until this is fixed: " + strings.TrimPrefix(mistake.Error(), "settings.json: ") + "."},
+			SettingsRow{Name: ActOpenSettings, Label: "Fix it yourself", Help: "The file is ~/.baton/settings.json.", Kind: RowButton, Button: "Open File"},
+			reset, accounts)
+		add(troubleTab, doctor, log)
+		return tabs
 	}
 	for _, x := range state.AllSettings {
-		if x.Name == "autoswitch" {
-			continue
-		}
-		item := a.settingItem(x, c)
-		if x.Group != "" && item.Sub != nil && !x.Open() { // the group is about this one: its few words need no submenu
-			add(x.Group, append(item.Sub, MenuItem{})...)
-			continue
-		}
-		add(x.Group, item)
+		add(cmp.Or(x.Group, generalTab), settingRow(x, c))
 	}
-	add("Updates", MenuItem{},
-		MenuItem{Name: "check for updates", Label: "Check now", Click: func(string) error { return a.CheckUpdate(context.Background(), true) }},
-		MenuItem{Label: lastCheck(st, a.clock())})
-	return slices.Concat(top, []MenuItem{{}}, groups)
+	add(generalTab, accounts)
+	add("Updates", SettingsRow{Name: ActCheckUpdate, Label: "Look for a new version", Help: lastCheck(st, a.clock()) + ".", Kind: RowButton, Button: "Check Now"})
+	add(troubleTab, doctor, log, reset)
+	return tabs
 }
 
-// settingItem is x in a menu: a check mark for on and off, else a submenu with the values to pick from.
-func (a *App) settingItem(x state.Setting, c state.Config) MenuItem {
-	to := func(value string) func(string) error {
-		return func(string) error { return a.Configure(x.Name, value) }
-	}
-	now, tip := x.Text(c), sentence(x.Help)
+// settingRow is x in the Settings window: a switch for on and off, else the values to pick from.
+func settingRow(x state.Setting, c state.Config) SettingsRow {
+	row := SettingsRow{Name: x.Name, Label: x.Label, Help: sentence(x.Help)}
 	if on, ok := x.Value(c).(bool); ok {
-		return MenuItem{Name: x.Name, Label: x.Label, Tip: tip, Checked: on, Click: to(map[bool]string{true: "off", false: "on"}[on])}
+		row.Kind, row.On = RowSwitch, on
+		return row
 	}
-	item, other := MenuItem{Name: x.Name, Label: x.Label + ": " + x.Shown(c), Tip: tip}, true
-	for _, v := range x.Choices() {
-		item.Sub = append(item.Sub, MenuItem{Name: x.Name, Label: v.Label, Tip: tip, Checked: v.Value == now, Click: to(v.Value)})
-		other = other && v.Value != now
+	row.Kind, row.Value, row.Choices = RowChoice, x.Text(c), slices.Clone(x.Choices())
+	if !slices.ContainsFunc(row.Choices, func(v state.Choice) bool { return v.Value == row.Value }) { // the user typed it
+		row.Choices = append(row.Choices, state.Choice{Value: row.Value, Label: x.Shown(c)})
 	}
 	if x.Open() {
-		custom := MenuItem{Name: x.Name, Label: "Custom…", Tip: tip, Checked: other, Answer: now,
-			Ask:   x.Label + ": " + x.Help + ".\n\nType " + x.Takes() + ".",
-			Click: func(answer string) error { return a.Configure(x.Name, answer) }}
-		if other {
-			custom.Label = "Custom (" + x.Shown(c) + ")…"
-		}
-		item.Sub = append(item.Sub, custom)
+		row.Type = "Type " + x.Takes() + "."
 	}
-	return item
+	return row
+}
+
+// CheckSetting tells people what is wrong with value for the setting called name, or "".
+func CheckSetting(name, value string) string {
+	x, err := FindSetting(name)
+	if err == nil {
+		err = x.Set(new(state.Config), value)
+	}
+	if err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+// OpenSettingsFile opens settings.json in the user's text editor.
+func (a *App) OpenSettingsFile() error {
+	_, err := a.runCmd("/usr/bin/open", "-t", filepath.Join(paths.Home(), "settings.json"))
+	return err
 }

@@ -169,7 +169,7 @@ func (a *App) latest(ctx context.Context) (ghRelease, error) {
 }
 
 // CheckUpdate asks GitHub for the latest release and remembers a newer one, which the menu offers to install.
-// manual is the menu's Check now: it also says when there is nothing new.
+// manual is the Settings window's Check Now: it also says when there is nothing new.
 func (a *App) CheckUpdate(ctx context.Context, manual bool) error {
 	if _, ok := semver(a.version); !ok {
 		if manual {
@@ -289,7 +289,7 @@ func (a *App) autoCheckUpdate(ctx context.Context) {
 	}
 }
 
-// lastCheck tells in the menu when baton last looked for a new version.
+// lastCheck tells in the Settings window when baton last looked for a new version.
 func lastCheck(st state.State, now time.Time) string {
 	if st.UpdateCheckedAt.IsZero() {
 		return "Not checked yet"

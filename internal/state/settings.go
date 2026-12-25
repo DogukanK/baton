@@ -79,17 +79,17 @@ type Config struct {
 // Setting is one thing the user can change.
 type Setting struct {
 	Name    string   // in `baton config <name> <value>`
-	Group   string   // the submenu of Settings it is in; "": Settings itself
-	Label   string   // in the menu
+	Group   string   // its tab in the Settings window; "": General
+	Label   string   // in the window
 	Help    string   // what it does, in a line
 	Default string   // as Set takes it
-	Offer   []string // what the menu offers of a number or a time, as Set takes it
+	Offer   []string // what the window offers of a number or a time, as Set takes it
 	values
 	key string // in settings.json; "" when it isn't there
 	at  func(c *Config) any
 }
 
-// AllSettings has them all: settings.json, `baton config` and the menu are made from it, in this order.
+// AllSettings has them all: settings.json, `baton config` and the Settings window are made from it, in this order.
 var AllSettings = []Setting{
 	{Name: "autoswitch", Label: "Auto-switch", Default: "on", values: onOff{},
 		Help: "switch by itself when an account is nearly full",
@@ -97,7 +97,7 @@ var AllSettings = []Setting{
 	{Name: "threshold", Label: "Switch at", Default: "95%", values: percent(20, 100, "", ""), Offer: []string{"80%", "90%", "95%", "98%"},
 		Help: "how full an account gets before baton switches",
 		key:  "thresholdPct", at: func(c *Config) any { return &c.ThresholdPct }},
-	{Name: "weekly", Label: "Weekly limit", Default: "same", values: percent(20, 100, "same", "Same"), Offer: []string{"same", "80%", "90%", "95%", "98%", "100%"},
+	{Name: "weekly", Label: "Weekly limit", Default: "same", values: percent(20, 100, "same", "Same as Switch at"), Offer: []string{"same", "80%", "90%", "95%", "98%", "100%"},
 		Help: "the switch point of the 7-day limit, if it should have its own",
 		key:  "weeklyPct", at: func(c *Config) any { return &c.WeeklyPct }},
 	{Name: "strategy", Label: "Next account", Default: StrategyBest, values: oneOf{{StrategyBest, "The one with the most room"}, {StrategyOrder, "The next one in order"}},
@@ -225,10 +225,10 @@ func (x Setting) Value(c Config) any {
 	return text
 }
 
-// Choice is a value the menu offers: Value as Set takes it, Label as people read it.
+// Choice is a value the window offers: Value as Set takes it, Label as people read it.
 type Choice struct{ Value, Label string }
 
-// Choices are the values the menu offers; none for on or off.
+// Choices are the values the window offers; none for on or off.
 func (x Setting) Choices() (cs []Choice) {
 	if w, ok := x.values.(oneOf); ok {
 		return w
@@ -250,7 +250,7 @@ func (x Setting) Means() string {
 	return w.list(func(c Choice) string { return c.Value + " (" + strings.ToLower(c.Label[:1]) + c.Label[1:] + ")" })
 }
 
-// Shown is the setting's value in c as the menu shows it.
+// Shown is the setting's value in c as the window shows it.
 func (x Setting) Shown(c Config) string { return x.label(x.get(c)) }
 
 // Open reports whether the setting takes any number or time within limits, not only its Choices.
@@ -354,7 +354,7 @@ func (s *Store) SaveSettings(v Settings) error {
 	return s.save("settings.json", file)
 }
 
-// values are what a setting can be: as text, which `baton config` shows and takes, and as label, for the menu.
+// values are what a setting can be: as text, which `baton config` shows and takes, and as label, for the window.
 type values interface {
 	read(text string) (v any, ok bool) // v may be out of range
 	fit(v any) any                     // the one nearest to v; nil when none is
@@ -451,7 +451,7 @@ func readNumber(s string) (float64, bool) {
 
 func number(n float64) string { return strconv.FormatFloat(n, 'f', -1, 64) }
 
-// percent and points are numbers. zero, if it isn't "", is the word for 0, which the menu shows as zeroLabel.
+// percent and points are numbers. zero, if it isn't "", is the word for 0, which the window shows as zeroLabel.
 func percent(min, max float64, zero, zeroLabel string) values {
 	show := func(n float64) string { return number(n) + "%" }
 	return numbers(min, max, Choice{zero, zeroLabel}, show, show)
@@ -465,7 +465,7 @@ func numbers(min, max float64, zero Choice, write, show func(float64) string) va
 	return amount[float64]{min: min, max: max, zero: zero, takes: "a number from " + number(min) + " to " + number(max), number: readNumber, write: write, show: show}
 }
 
-// span is a time. off, if it isn't "", is the word for none at all, which the menu shows as offLabel.
+// span is a time. off, if it isn't "", is the word for none at all, which the window shows as offLabel.
 func span(min, max time.Duration, off, offLabel string) values {
 	short := func(d time.Duration) string {
 		return writeSpan(d, "", func(n string, u unit) string { return n + u.name[:1] })

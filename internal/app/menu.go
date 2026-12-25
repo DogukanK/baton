@@ -128,11 +128,11 @@ func (a *App) AddedText(x state.Account) string {
 	switch {
 	case x.HasDesktop:
 	case DesktopElsewhere(x):
-		return "Added " + name + " for Claude Code. Claude Desktop is on another account, so its login wasn't saved: sign Desktop in to this account and pick Add again."
+		return "Added " + name + " for Claude Code. Claude Desktop is on another account, so its login wasn't saved: sign Desktop in to this account and pick Add in baton's Settings."
 	default:
-		return "Added " + name + " for Claude Code. To add another, log in to Claude Code with it, then pick Add again."
+		return "Added " + name + " for Claude Code. To add another, log in to Claude Code with it, then pick Add in baton's Settings."
 	}
-	return "Added " + name + ". To add another, log in to Claude Code with it, then pick Add again."
+	return "Added " + name + ". To add another, log in to Claude Code with it, then pick Add in baton's Settings."
 }
 
 // MenuBar is the menu bar item: its text by the menubar setting, whether the icon stands before it, and what pointing at
