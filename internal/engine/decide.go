@@ -317,9 +317,10 @@ func Decide(now time.Time, st state.State, set state.Settings, accts []state.Acc
 		accts = slices.DeleteFunc(slices.Clone(accts), func(a state.Account) bool { return !HasRoom(usage[a.Key], model, now) })
 	}
 	var target state.AccountKey
-	ok := false
+	ok, room := false, SwitchPoint(set) // what the active account has to be under again to be worth staying on
 	for _, limit := range targetLimits(cur, set, now) {
 		if target, ok = Next(accts, usage, *st.ActiveCode, limit, now, set); ok {
+			room = Point{max(room.FiveHour, limit.FiveHour), max(room.SevenDay, limit.SevenDay)} // no less than the other one is
 			break
 		}
 	}
@@ -330,7 +331,7 @@ func Decide(now time.Time, st state.State, set state.Settings, accts []state.Acc
 		return Decision{Switch: true, Target: target, Reason: "active account stopped at its " + model + " limit"}
 	}
 	// Claude goes on by itself only where the user left that on. With auto-continue baton wakes the session after a switch.
-	if at := BackSoon(cur, SwitchPoint(set), set.StayWithin, now); !at.IsZero() && !set.AutoContinue {
+	if at := BackSoon(cur, room, set.StayWithin, now); !at.IsZero() && !set.AutoContinue {
 		return Decision{StayUntil: at}
 	}
 	curPct, _ := maxPct(cur, now)

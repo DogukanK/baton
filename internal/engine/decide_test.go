@@ -606,6 +606,20 @@ func TestDecideStaysWhenTheResetIsNear(t *testing.T) {
 	if d.Switch || !d.NotifyAllExhausted || !d.StayUntil.IsZero() {
 		t.Errorf("all full: %+v", d)
 	}
+	// Over a low switch point for the week, the account is no worse after the reset than one that is over it as well
+	low := set
+	low.ThresholdPct = 80
+	cur := state.Usage{FiveHour: win(100, 4*time.Minute), SevenDay: win(85, 48*time.Hour)}
+	for _, c := range []struct {
+		name  string
+		b     state.Usage
+		stays bool
+	}{{"B is over it too", use(90, 40, later), true}, {"B is under it", use(70, 40, later), false}} {
+		d := Decide(now, active(), low, accs, map[state.AccountKey]state.Usage{kA: cur, kB: c.b})
+		if d.Switch == c.stays || d.StayUntil.Equal(now.Add(4*time.Minute)) != c.stays {
+			t.Errorf("%s: %+v, stays %v", c.name, d, c.stays)
+		}
+	}
 }
 
 // "You've hit your Fable limit": every other model still works on the account, so only one with room for Fable helps.
