@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/DogukanK/baton/internal/codeauth"
+	"github.com/DogukanK/baton/internal/doctor"
 	"github.com/DogukanK/baton/internal/engine"
 	"github.com/DogukanK/baton/internal/keychain"
 	"github.com/DogukanK/baton/internal/oauth"
@@ -1635,5 +1636,93 @@ func TestTickStaysWhenTheResetIsNear(t *testing.T) {
 	e.a.autoSwitch(context.Background())
 	if len(e.notes) != 2 {
 		t.Fatalf("notes %q", e.notes)
+	}
+}
+
+// resumeHooks puts both of baton's hooks into Claude Code's settings, as the README has them, and turns auto-continue on.
+func (e *switchEnv) resumeHooks(t *testing.T) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	baton := filepath.Join(t.TempDir(), "baton")
+	if err := os.Symlink(exe, baton); err != nil {
+		t.Fatal(err)
+	}
+	claudeSettings(t, `{"env":{"`+doctor.AccountDialogEnv+`":"1"},"hooks":{"StopFailure":[{"matcher":"rate_limit","hooks":[
+		{"type":"command","command":"`+baton+` hook"},{"type":"command","command":"`+baton+` hook --resume","asyncRewake":true,"timeout":300}]}]}}`)
+	if c := doctor.ClaudeHooks(e.a.DoctorEnv()); !c.OK {
+		t.Fatalf("hooks: %+v", c)
+	}
+	e.set(t, "autocontinue", "on")
+}
+
+// With auto-continue baton leaves an account also shortly before its reset, because the hook wakes the session after the
+// switch. Where nothing would wake it, that only ends Claude's own wait, and what baton says has to be true.
+func TestAutoContinueCountsOnlyWhenItWakesTheSession(t *testing.T) {
+	const wakes, message = "goes on by itself", "goes on when you send it a message"
+	gaveUp := func(t *testing.T, e *switchEnv) {
+		shortResume(t)
+		resumeWait = 20 * time.Millisecond
+		if msg, err := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit)); msg != "" || err != nil {
+			t.Fatalf("%q %v", msg, err)
+		}
+	}
+	for name, c := range map[string]struct {
+		change func(t *testing.T, e *switchEnv)
+		wakes  bool
+	}{
+		"all is set up":        {func(t *testing.T, e *switchEnv) {}, true},
+		"auto-continue is off": {func(t *testing.T, e *switchEnv) { e.set(t, "autocontinue", "off") }, false},
+		"there is no hook":     {func(t *testing.T, e *switchEnv) { claudeSettings(t, `{"env":{"`+doctor.AccountDialogEnv+`":"1"}}`) }, false},
+		"Claude Code asks first": {func(t *testing.T, e *switchEnv) {
+			e.set(t, "sessions", "on")
+			claudeSettings(t, strings.Replace(claudeSettings(t), `"1"`, `"0"`, 1))
+		}, false},
+		"the hook has given up": {gaveUp, false},
+		"it was for an older stop": {func(t *testing.T, e *switchEnv) {
+			gaveUp(t, e)
+			e.a.updateState(func(s *state.State) {
+				s.LastSwitch, s.ResumeGaveUp = time.Now().Add(-time.Hour), time.Now().Add(-2*time.Hour)
+			})
+		}, true},
+		"it has had room since": {func(t *testing.T, e *switchEnv) {
+			gaveUp(t, e)
+			us := e.usage(t)
+			e.setPct(keyA, 10)
+			if err := e.a.autoSwitch(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			e.a.Store.SaveUsage(us)
+		}, true},
+	} {
+		for _, near := range []bool{true, false} { // the reset
+			e := newSwitchEnv(t)
+			e.autoSwitch(t)
+			e.resumeHooks(t)
+			reset := time.Now().Add(4 * time.Hour)
+			if near {
+				reset = time.Now().Add(10 * time.Minute)
+			}
+			e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{
+				keyA: {FetchedAt: time.Now(), FiveHour: &state.Window{Pct: 100, ResetsAt: reset}},
+				keyB: {FetchedAt: time.Now(), FiveHour: &state.Window{Pct: 10, ResetsAt: reset}}})
+			c.change(t, e)
+			e.notes = nil
+			if err := e.a.autoSwitch(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			want, on := "Switched Claude Code from work to home. A session stopped by the limit "+message+".", keyB
+			switch {
+			case c.wakes:
+				want = strings.Replace(want, message, wakes, 1)
+			case near:
+				want, on = "work has room again at "+reset.Format("15:04")+", so baton stays on it. A session stopped by the limit goes on by itself then.", keyA
+			}
+			if *e.state(t).ActiveCode != on || len(e.notes) == 0 || e.notes[0] != want {
+				t.Errorf("%s, near %v: Claude Code on %v, notes %q, want %q", name, near, *e.state(t).ActiveCode, e.notes, want)
+			}
+		}
 	}
 }

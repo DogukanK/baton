@@ -175,7 +175,7 @@ var resumeSettle = 35 * time.Second
 // that wakes the session (the caller prints it to stderr and exits 2). It returns "" to leave the session alone:
 // another event, a session in Desktop's Code tab (it doesn't move with Claude Code, and would only stop again and hold
 // Desktop's own switch back), the autocontinue setting off, no switch within resumeWait, or this session already woken for this
-// switch.
+// switch. The last two leave a note for the daemon: the next switch wakes nobody.
 func (a *App) ResumeAfterSwitch(r io.Reader) (string, error) {
 	ev, ok := readStop(r)
 	if !ok || ev.Session == "" || inDesktop(ev.Session) {
@@ -211,6 +211,9 @@ func (a *App) ResumeAfterSwitch(r io.Reader) (string, error) {
 			}
 		}
 		if !settling && time.Now().After(deadline) {
+			if err := a.updateState(func(s *state.State) { s.ResumeGaveUp = time.Now() }); err != nil {
+				a.logf("baton hook --resume gave up, but couldn't save that: %v", err)
+			}
 			return "", nil
 		}
 	}

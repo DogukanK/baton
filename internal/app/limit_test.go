@@ -327,6 +327,30 @@ func TestResumeLeavesSessionAlone(t *testing.T) {
 	}
 }
 
+// The daemon has to know that the hook gave up: the next switch doesn't make that session go on.
+func TestResumeSaysThatItGaveUp(t *testing.T) {
+	e := newSwitchEnv(t)
+	shortResume(t)
+	resumeWait = 50 * time.Millisecond
+	try := func(what string, wakes, gaveUp bool) {
+		t.Helper()
+		e.a.updateState(func(s *state.State) { s.ResumeGaveUp = time.Time{} })
+		before := time.Now()
+		msg, err := e.a.ResumeAfterSwitch(strings.NewReader(stopRateLimit))
+		if at := e.state(t).ResumeGaveUp; err != nil || (msg != "") != wakes || at.IsZero() == gaveUp || gaveUp && (at.Before(before) || at.After(time.Now())) {
+			t.Errorf("%s: %q, err %v, gave up at %v", what, msg, err, at)
+		}
+	}
+	try("auto-continue off", false, false)
+	e.set(t, "autocontinue", "on")
+	try("no switch", false, true)
+	e.a.updateState(func(s *state.State) { s.LastSwitch = time.Now() })
+	try("the new account is full too", false, true)
+	e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{})
+	try("switched", true, false)
+	try("woken for that switch already", false, true)
+}
+
 func TestLimitHitWithLastSwitchAhead(t *testing.T) {
 	e := newSwitchEnv(t)
 	now := time.Now()

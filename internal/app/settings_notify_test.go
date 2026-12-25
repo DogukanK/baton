@@ -18,12 +18,21 @@ func TestImportantNotificationsOnly(t *testing.T) {
 	usage := func(e *switchEnv, a, b float64, reset time.Time) {
 		e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: a, ResetsAt: reset}}, keyB: {FiveHour: &state.Window{Pct: b, ResetsAt: reset}}})
 	}
+	const switched = "Switched Claude Code from work to home."
+	desktop := []string{"Switching Claude Desktop to home", "Continue a chat from work?"}
 	for name, c := range map[string]struct {
 		do              func(e *switchEnv)
-		news, important []string // how the texts begin
+		news, important []string // how the texts begin; the important ones come first
 	}{
-		"a switch": {func(e *switchEnv) { usage(e, 100, 10, later) },
-			[]string{"Switched Claude Code from work to home.", "Switching Claude Desktop to home", "Continue a chat from work?"}, nil},
+		"a switch in time":                    {func(e *switchEnv) { usage(e, 97, 10, later) }, append([]string{switched}, desktop...), nil},
+		"a switch once a session has stopped": {func(e *switchEnv) { usage(e, 100, 10, later) }, desktop, []string{switched}},
+		"one that stopped at a model's limit": {func(e *switchEnv) {
+			e.a.Store.SaveUsage(map[state.AccountKey]state.Usage{keyA: {FiveHour: &state.Window{Pct: 10}, HitUntil: later, HitModel: "Fable"}, keyB: {FiveHour: &state.Window{Pct: 10}}})
+		}, desktop, []string{switched}},
+		"one that goes on by itself": {func(e *switchEnv) {
+			usage(e, 100, 10, later)
+			e.resumeHooks(t)
+		}, append([]string{switched}, desktop...), nil},
 		"a switch that fails": {func(e *switchEnv) {
 			usage(e, 97, 10, later)
 			e.a.swap = func(keychain.Keychain, state.AccountKey, state.AccountKey, map[string]any) error {
@@ -48,7 +57,7 @@ func TestImportantNotificationsOnly(t *testing.T) {
 			e.a.autoSwitch(context.Background()) // one of them fails on purpose
 			want := c.important
 			if mode == "all" {
-				want = slices.Concat(c.news, c.important)
+				want = slices.Concat(c.important, c.news)
 			}
 			if !slices.EqualFunc(e.notes, want, strings.HasPrefix) {
 				t.Errorf("%s, %s: %q, want %q", name, mode, e.notes, want)

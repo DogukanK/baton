@@ -980,7 +980,10 @@ func (a *App) autoSwitch(ctx context.Context) error {
 	}
 	var errs []error
 	now := a.clock()
-	d := engine.Decide(now, st, set, accts, us)
+	wakes := a.wakesSessions(st, set)
+	code := set
+	code.AutoContinue = wakes
+	d := engine.Decide(now, st, code, accts, us)
 	switch {
 	case d.Switch && now.Sub(a.autoFailAt) < switchRetry: // the last attempt failed
 	case d.Switch:
@@ -997,11 +1000,13 @@ func (a *App) autoSwitch(ctx context.Context) error {
 			errs = append(errs, errors.New("auto-switch: "+logText(err))) // the tick's error goes to baton.log
 			break
 		}
-		goesOn := "goes on when you send it a message"
-		if set.AutoContinue && doctor.ClaudeHooks(a.DoctorEnv()).OK {
+		goesOn, tell := "goes on when you send it a message", a.news
+		if wakes {
 			goesOn = "goes on by itself"
+		} else if engine.Stopped(us[from], now) { // it waits for the user
+			tell = a.notify
 		}
-		a.news(fmt.Sprintf("Switched Claude Code from %s to %s. A session stopped by the limit %s.",
+		tell(fmt.Sprintf("Switched Claude Code from %s to %s. A session stopped by the limit %s.",
 			a.displayName(from), a.displayName(d.Target), goesOn))
 	case d.NotifyAllExhausted:
 		a.logf("all accounts are near their limit")
@@ -1027,11 +1032,20 @@ func (a *App) autoSwitch(ctx context.Context) error {
 	if !d.Switch && st.AutoSwitch && st.ActiveCode != nil {
 		errs = append(errs, a.warnNearing(accts, st, us, set, now))
 	}
+	if !st.ResumeGaveUp.IsZero() && st.ActiveCode != nil && !engine.Stopped(us[*st.ActiveCode], now) { // about a stop that is over
+		errs = append(errs, a.updateState(func(s *state.State) { s.ResumeGaveUp = time.Time{} }))
+	}
 	if ctx.Err() == nil { // else baton quit meanwhile; the switch stays pending for the next start
 		errs = append(errs, a.decideDesktop(accts, us, set, now))
 		_, _, err = a.TryDesktop(ctx, false)
 	}
 	return errors.Join(append(errs, err)...)
+}
+
+// wakesSessions reports whether a session of Claude Code's that a limit stopped goes on by itself after a switch: baton's
+// hook waits for that, it hasn't given up, and Claude Code doesn't ask about the new account first.
+func (a *App) wakesSessions(st state.State, set state.Settings) bool {
+	return set.AutoContinue && !st.ResumeGaveUp.After(st.LastSwitch) && sessionsGoOn() && doctor.ClaudeHooks(a.DoctorEnv()).OK
 }
 
 // decideDesktop makes a Desktop switch pending when Desktop is on another account than Claude Code and runs out there.

@@ -110,6 +110,7 @@ type State struct {
 	DesktopHalfRestored   bool        `json:"desktopHalfRestored,omitempty"` // a restore of Desktop's login began and didn't finish: never start Desktop on it
 	LoginCheck            *LoginCheck `json:"loginCheck,omitempty"`
 	LastSwitch            time.Time   `json:"lastSwitch"`
+	ResumeGaveUp          time.Time   `json:"resumeGaveUp"` // when a `baton hook --resume` last gave up waiting for a switch: its session needs a message now
 	DesktopBackoffUntil   time.Time   `json:"desktopBackoffUntil"`
 	QuitUnfinished        bool        `json:"quitUnfinished,omitempty"` // baton gave up waiting for Desktop to quit: that backoff ends once it has
 	AutoSwitch            bool        `json:"autoSwitch"`
