@@ -34,7 +34,7 @@
 - **Claude Code switches in place.** Running sessions can [keep going](#keep-open-sessions-going) on the new account, and one stopped by the limit can [pick up by itself](#auto-continue-optional).
 - **Claude Desktop follows** when it's safe, without stealing focus, and the Code tab chats the limit stopped [can go on there](#auto-continue-optional) by themselves.
 - **Sessions follow you** across accounts, in the terminal and in Desktop's Code tab.
-- **Menu bar and CLI**, signed and notarized, with one-click or automatic updates. The app is in English and Turkish.
+- **Menu bar and CLI**, signed and notarized, with one-click or automatic updates. The app is in English and Turkish, the CLI in English.
 - **Set it your way.** Every switch point, wait and notification is [a setting](#settings), in a window and in Terminal, with a default that works.
 
 <p align="center"><img src="docs/images/demo.gif" width="760" alt="Claude Code hits the usage limit on one account; baton switches it to the other account and the session continues after one message"></p>
@@ -151,6 +151,8 @@ baton config threshold default    # put it back
 baton config reset                # put them all back
 ```
 
+<p align="center"><img src="docs/images/settings.png" width="760" alt="baton's Settings window on the General tab: auto-switch, the switch points, the next account, the menu bar, the language and a shortcut"></p>
+
 The window says below each setting what it does, and a change counts right away. Where it offers a few numbers or times, **Custom…** takes any other. What few people need is folded away under **Advanced**. A setting that does nothing with the others as they are is grey and says why.
 
 To open the window without the menu, open baton again from Applications.
@@ -226,6 +228,8 @@ The settings are saved in `~/.baton/settings.json`, except for auto-switch and *
 
 ### Accounts
 
+<img src="docs/images/menu.png" width="300" align="right" alt="baton's menu: three accounts with their 5-hour and 7-day usage, Switch to best, Auto-switch, Settings and Quit">
+
 A click on an account in the menu switches to it. From 80% on its row says when that limit resets. **Settings > Accounts** has each account with an **Edit** menu:
 
 | | In Terminal |
@@ -235,6 +239,8 @@ A click on an account in the menu switches to it. From 80% on its row says when 
 | **Leave Out of Auto-Switch** | `baton disable <account>` |
 | **Sign In Again**, when baton says an account needs it. A click on the account in the menu does the same. Terminal opens Claude Code's own sign-in. The account in use stays as it is meanwhile | `baton login <account>` |
 | **Remove…**: not while Claude Code or Desktop is on it | `baton remove <account>` |
+
+<br clear="right">
 
 ## Commands
 
