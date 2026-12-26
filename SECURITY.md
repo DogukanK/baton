@@ -39,7 +39,7 @@ What's in scope, so you know where to look:
 | Backup of the Claude Code login taken on the first `baton add` | login Keychain, service `baton`, item `backup:<time>` | your user, through `/usr/bin/security` |
 | Backups of Claude Desktop's login (cookies, local storage): one on the first `baton add`, and one before baton replaces a Desktop login it has no snapshot of | `~/.baton/backups/<time>/desktop/` and `~/.baton/backups/<time>-unsaved-<account>/`. Unsaved ones are deleted after 30 days, or after what you set as `keep` | your user |
 | Code tab entries of chats that you deleted on one account and baton removed from the others (title, folder, session id; not the conversation) | `~/.baton/backups/<time>-chats/`, deleted after 30 days, or `keep` | your user |
-| Your accounts with their emails, usage readings, settings, state | `~/.baton/*.json` | your user |
+| Your accounts with their emails, usage readings, settings, state, and the last 20 switches with account ids | `~/.baton/*.json` | your user |
 | Chat handoff text | `~/.baton/handoff/<chat>.md`, mode 0600, deleted after 30 days, or `keep`, and the clipboard | your user and any app that reads the clipboard |
 | Log | `~/.baton/baton.log` | your user. It holds ids and error texts, never tokens, cookies, emails or chat text |
 

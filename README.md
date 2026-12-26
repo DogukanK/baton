@@ -34,7 +34,7 @@
 - **Claude Code switches in place.** Running sessions can [keep going](#keep-open-sessions-going) on the new account, and one stopped by the limit can [pick up by itself](#auto-continue-optional).
 - **Claude Desktop follows** when it's safe, without stealing focus, and the Code tab chats the limit stopped [can go on there](#auto-continue-optional) by themselves.
 - **Sessions follow you** across accounts, in the terminal and in Desktop's Code tab.
-- **Menu bar and CLI**, signed and notarized, with one-click or automatic updates.
+- **Menu bar and CLI**, signed and notarized, with one-click or automatic updates. The app is in English and Turkish.
 - **Set it your way.** Every switch point, wait and notification is [a setting](#settings), in a window and in Terminal, with a default that works.
 
 <p align="center"><img src="docs/images/demo.gif" width="760" alt="Claude Code hits the usage limit on one account; baton switches it to the other account and the session continues after one message"></p>
